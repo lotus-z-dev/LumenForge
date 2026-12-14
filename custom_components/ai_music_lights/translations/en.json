@@ -1,0 +1,50 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "LumenForge — Matter Hyper-Engine",
+        "description": "Configure your Matter lights, media sources, optional security alert preemption entities, and zero-cloud choreography engine.",
+        "data": {
+          "light_entities": "Matter Light Entities",
+          "media_entities": "Media Players & Sensors",
+          "preempt_entities": "Security Alert Preemption Entities (optional)",
+          "matter_budget": "Global Matter Bridge Budget (cmd/s)",
+          "security_guard": "Yield immediately to security alert entities",
+          "restore_scene": "Restore previous light state when playback stops",
+          "cinema_auto": "Auto-switch to Cinema Ambient for movies/TV",
+          "allow_hard_blackout": "Allow turn_off blackout strobe (smart bulbs only)",
+          "ollama_url": "Local Ollama URL (loopback/local host only)",
+          "ollama_model": "Preferred Local Ollama Model"
+        }
+      }
+    },
+    "error": {
+      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host (127.0.0.1, localhost, host.containers.internal)."
+    },
+    "abort": {
+      "already_configured": "LumenForge is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "LumenForge Options",
+        "data": {
+          "light_entities": "Matter Light Entities",
+          "media_entities": "Media Players & Sensors",
+          "preempt_entities": "Security Alert Preemption Entities (optional)",
+          "matter_budget": "Global Matter Bridge Budget (cmd/s)",
+          "security_guard": "Yield immediately to security alert entities",
+          "restore_scene": "Restore previous light state when playback stops",
+          "cinema_auto": "Auto-switch to Cinema Ambient for movies/TV",
+          "allow_hard_blackout": "Allow turn_off blackout strobe (smart bulbs only)",
+          "ollama_url": "Local Ollama URL (loopback/local host only)",
+          "ollama_model": "Preferred Local Ollama Model"
+        }
+      }
+    },
+    "error": {
+      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host."
+    }
+  }
+}

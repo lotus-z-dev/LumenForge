@@ -1,0 +1,182 @@
+"""UI ConfigFlow and OptionsFlow for LumenForge (AI Music Lights v2)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.core import callback
+from homeassistant.helpers import selector
+
+from .const import (
+    CONF_ALLOW_HARD_BLACKOUT,
+    CONF_CINEMA_AUTO,
+    CONF_LIGHTS,
+    CONF_MATTER_BUDGET,
+    CONF_MEDIA_ENTITIES,
+    CONF_OLLAMA_MODEL,
+    CONF_OLLAMA_URL,
+    CONF_PREEMPT_ENTITIES,
+    CONF_RESTORE_SCENE,
+    CONF_SECURITY_GUARD,
+    DEFAULT_LIGHTS,
+    DEFAULT_MATTER_BUDGET,
+    DEFAULT_MEDIA_ENTITIES,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_PREEMPT_ENTITIES,
+    DOMAIN,
+    MAX_MATTER_BUDGET,
+    MIN_MATTER_BUDGET,
+)
+from .director import is_safe_local_ollama_url
+
+
+def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_LIGHTS, default=defaults.get(CONF_LIGHTS, list(DEFAULT_LIGHTS))
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="light", multiple=True)
+            ),
+            vol.Required(
+                CONF_MEDIA_ENTITIES,
+                default=defaults.get(CONF_MEDIA_ENTITIES, list(DEFAULT_MEDIA_ENTITIES)),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=["media_player", "sensor"], multiple=True)
+            ),
+            vol.Optional(
+                CONF_PREEMPT_ENTITIES,
+                default=defaults.get(CONF_PREEMPT_ENTITIES, list(DEFAULT_PREEMPT_ENTITIES)),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor"], multiple=True)
+            ),
+            vol.Optional(
+                CONF_MATTER_BUDGET,
+                default=defaults.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=MIN_MATTER_BUDGET,
+                    max=MAX_MATTER_BUDGET,
+                    step=1,
+                    unit_of_measurement="cmd/s",
+                    mode=selector.NumberSelectorMode.SLIDER,
+                )
+            ),
+            vol.Optional(
+                CONF_SECURITY_GUARD, default=defaults.get(CONF_SECURITY_GUARD, True)
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_RESTORE_SCENE, default=defaults.get(CONF_RESTORE_SCENE, True)
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_CINEMA_AUTO, default=defaults.get(CONF_CINEMA_AUTO, True)
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_ALLOW_HARD_BLACKOUT,
+                default=defaults.get(CONF_ALLOW_HARD_BLACKOUT, False),
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_OLLAMA_URL,
+                default=defaults.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL),
+            ): selector.TextSelector(),
+            vol.Optional(
+                CONF_OLLAMA_MODEL,
+                default=defaults.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL),
+            ): selector.TextSelector(),
+        }
+    )
+
+
+class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Single-instance config flow for LumenForge."""
+
+    VERSION = 2
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> AiMusicLightsOptionsFlow:
+        return AiMusicLightsOptionsFlow()
+
+    async def async_step_import(
+        self, import_data: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Auto-create the single ConfigEntry from YAML on first boot."""
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        raw = import_data or {}
+        ollama_url = str(raw.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
+        if not is_safe_local_ollama_url(ollama_url):
+            ollama_url = DEFAULT_OLLAMA_URL
+        data = {
+            CONF_LIGHTS: list(raw.get(CONF_LIGHTS) or DEFAULT_LIGHTS),
+            CONF_MEDIA_ENTITIES: list(raw.get(CONF_MEDIA_ENTITIES) or DEFAULT_MEDIA_ENTITIES),
+            CONF_PREEMPT_ENTITIES: list(raw.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES),
+            CONF_MATTER_BUDGET: int(raw.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET)),
+            CONF_SECURITY_GUARD: bool(raw.get(CONF_SECURITY_GUARD, True)),
+            CONF_RESTORE_SCENE: bool(raw.get(CONF_RESTORE_SCENE, True)),
+            CONF_CINEMA_AUTO: bool(raw.get(CONF_CINEMA_AUTO, True)),
+            CONF_ALLOW_HARD_BLACKOUT: bool(raw.get(CONF_ALLOW_HARD_BLACKOUT, False)),
+            CONF_OLLAMA_URL: ollama_url,
+            CONF_OLLAMA_MODEL: str(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+        }
+        return self.async_create_entry(title="LumenForge", data=data)
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle manual UI setup."""
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
+            if not is_safe_local_ollama_url(ollama_url):
+                errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
+            else:
+                cleaned = {
+                    **user_input,
+                    CONF_OLLAMA_URL: ollama_url,
+                    CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                }
+                return self.async_create_entry(title="LumenForge", data=cleaned)
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=_build_schema(user_input or {}),
+            errors=errors,
+        )
+
+
+class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
+    """Options flow allowing live light/media/preemption/budget tuning from the UI."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        current = {**self.config_entry.data, **self.config_entry.options}
+
+        if user_input is not None:
+            ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
+            if not is_safe_local_ollama_url(ollama_url):
+                errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
+            else:
+                cleaned = {
+                    **user_input,
+                    CONF_OLLAMA_URL: ollama_url,
+                    CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                }
+                return self.async_create_entry(title="", data=cleaned)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=_build_schema(user_input or current),
+            errors=errors,
+        )

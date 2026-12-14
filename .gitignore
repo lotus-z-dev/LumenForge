@@ -1,0 +1,20 @@
+# Private / site-specific scripts and legacy prototype
+deploy-*.sh
+preflight-*.sh
+list-ha-entities.sh
+ai_music_lights.py
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+
+# Secrets, backups, logs, OS junk
+.env
+.env.*
+*.bak*
+*.log
+*.tmp
+.DS_Store

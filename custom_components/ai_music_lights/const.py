@@ -1,0 +1,82 @@
+"""Constants and public defaults for LumenForge (AI Music Lights v2)."""
+
+from __future__ import annotations
+
+DOMAIN = "ai_music_lights"
+BRAND_NAME = "LumenForge"
+VERSION = "2.0.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=2.0.0"
+
+SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
+SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
+
+# Generic public defaults — users pick their own entities via UI ConfigFlow or YAML import.
+DEFAULT_LIGHTS: tuple[str, ...] = ()
+DEFAULT_MEDIA_ENTITIES: tuple[str, ...] = ()
+DEFAULT_PREEMPT_ENTITIES: tuple[str, ...] = ()
+
+EFFECTS: tuple[str, ...] = (
+    "ai_director",
+    "spatial_strobe",
+    "hyper_strobe",
+    "bass_reactor",
+    "color_chase",
+    "cyberpunk_overdrive",
+    "aurora_borealis",
+    "inferno_ember",
+    "cinema_ambient",
+    "concert_drop",
+)
+
+LIGHT_ROLES: tuple[str, ...] = (
+    "lead_strobe",
+    "bass_punch",
+    "color_wave",
+    "ambient_wash",
+    "sparkle_high",
+)
+
+# Vivid native Matter Hue (0..360) and Saturation (0..100) palettes.
+PALETTE_PRESETS: dict[str, tuple[tuple[float, float], ...]] = {
+    "ai_auto": ((335.0, 100.0), (190.0, 100.0), (42.0, 100.0), (275.0, 100.0)),
+    "cyberpunk": ((328.0, 100.0), (185.0, 100.0), (272.0, 100.0), (140.0, 100.0)),
+    "aurora": ((155.0, 95.0), (195.0, 100.0), (260.0, 95.0), (175.0, 90.0)),
+    "inferno": ((8.0, 100.0), (24.0, 100.0), (40.0, 96.0), (355.0, 100.0)),
+    "club_neon": ((300.0, 100.0), (195.0, 100.0), (55.0, 100.0), (0.0, 100.0)),
+    "sunset_vapor": ((340.0, 95.0), (28.0, 100.0), (285.0, 90.0), (195.0, 85.0)),
+    "deep_ocean": ((215.0, 100.0), (188.0, 98.0), (248.0, 92.0), (168.0, 95.0)),
+    "monochrome_strobe": ((210.0, 15.0), (210.0, 5.0), (35.0, 10.0), (210.0, 10.0)),
+}
+
+PALETTE_OPTIONS: tuple[str, ...] = tuple(PALETTE_PRESETS.keys())
+
+CONF_LIGHTS = "light_entities"
+CONF_MEDIA_ENTITIES = "media_entities"
+CONF_PREEMPT_ENTITIES = "preempt_entities"
+CONF_OLLAMA_URL = "ollama_url"
+CONF_OLLAMA_MODEL = "ollama_model"
+CONF_MATTER_BUDGET = "matter_budget"
+CONF_SECURITY_GUARD = "security_guard"
+CONF_CINEMA_AUTO = "cinema_auto"
+CONF_ALLOW_HARD_BLACKOUT = "allow_hard_blackout"
+CONF_RESTORE_SCENE = "restore_scene"
+
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
+PREFERRED_OLLAMA_MODELS: tuple[str, ...] = ("qwen2.5:3b", "llama3.1:8b", "qwen2.5-coder:3b")
+
+MIN_MATTER_BUDGET = 8
+MAX_MATTER_BUDGET = 40
+DEFAULT_MATTER_BUDGET = 28
+
+WS_AUDIO_MAX_HZ = 20.0
+WS_AUDIO_TIMEOUT_SEC = 2.5
+
+LLM_COOLDOWN_SEC = 20.0
+LLM_MAX_PER_HOUR = 30
+LLM_MAX_CACHE = 256
+LLM_BREAKER_FAILURES = 3
+LLM_BREAKER_COOLDOWN_SEC = 600.0
+MAINTENANCE_WINDOW = (3, 30, 5, 30)  # Local 03:30 - 05:30 maintenance pause window.
+
+STATUS_THROTTLE_SEC = 5.0

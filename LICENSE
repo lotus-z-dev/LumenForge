@@ -1,0 +1,39 @@
+LumenForge Source-Available Noncommercial & Domestic Use License (v1.0)
+
+Copyright (c) 2026 lotus-z-dev. All rights reserved.
+
+## 1. Purpose and Source Availability
+
+The source code of **LumenForge** is made publicly available for transparency, independent security auditing, personal learning, community improvement, and noncommercial domestic home automation.
+
+## 2. Permitted Domestic & Noncommercial Rights
+
+Subject to full compliance with every term of this License, the Licensor (`lotus-z-dev`) grants you a personal, non-exclusive, non-transferable, revocable license to:
+
+1. **Audit & Inspect:** Read, analyze, and perform security audits on the source code.
+2. **Domestic Personal Use:** Install, run, and modify this software solely for personal, noncommercial, at-home (domestic) use.
+3. **Contribute & Share Noncommercially:** Modify, improve, and share copies or improvements of this software strictly for noncommercial domestic use, provided that every distributed copy retains this complete `LICENSE` file and all copyright notices intact.
+
+## 3. Strict Prohibition of Commercialization
+
+Any commercial use, monetization, or commercialization of LumenForge (in whole or in part, modified or unmodified) is **strictly prohibited** without the prior explicit **written agreement** of the Licensor (`lotus-z-dev`). Prohibited commercial activities include, without limitation:
+
+- Selling, licensing for a fee, or offering LumenForge as part of any paid product, smart-home appliance, hardware bundle, or commercial service.
+- Deploying or operating LumenForge in commercial venues, retail spaces, hospitality, events, enterprise environments, or paid customer installations.
+- Providing hosted SaaS, paid installation, or paid support services built upon or bundling LumenForge.
+
+## 4. Ownership of Shared Commits & Contributions (Assignment & Exclusive Rights)
+
+By submitting, pushing, opening a pull request, or otherwise sharing any commit, patch, code modification, documentation, or improvement ("Contribution") to this repository or project, you ("Contributor") irrevocably agree that:
+
+1. **Ownership Assignment:** All intellectual property rights, title, and ownership in and to the submitted Contribution are hereby irrevocably assigned and transferred exclusively to the Licensor (`lotus-z-dev`) upon submission, to the fullest extent permitted by applicable law.
+2. **Backup Perpetual License:** Where any applicable law restricts full assignment (such as non-waivable moral rights), you grant `lotus-z-dev` an irrevocable, perpetual, worldwide, exclusive, royalty-free, transferable, and sublicensable license to own, use, reproduce, modify, distribute, commercialize, and relicense the Contribution under any terms (open-source, source-available, or proprietary commercial) without attribution, notice, or compensation.
+3. **Originality Warranty:** You warrant that your Contribution is your original work and that you hold full authority to assign these rights free of third-party claims.
+
+## 5. Third-Party Libraries
+
+Integration interfaces interact with upstream open-source ecosystems (such as Home Assistant core libraries and browser Web Audio APIs) governed by their own respective upstream licenses.
+
+## 6. No Warranty & Limitation of Liability
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR NON-INFRINGEMENT. IN NO EVENT SHALL THE LICENSOR (`lotus-z-dev`) BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES ARISING FROM THE USE OF THIS SOFTWARE.

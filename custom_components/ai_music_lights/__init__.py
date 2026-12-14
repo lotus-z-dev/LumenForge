@@ -1,0 +1,523 @@
+"""Home Assistant integration: LumenForge (AI Music Lights v2 — Matter Hyper-Engine)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import logging
+import time
+from typing import Any
+
+import voluptuous as vol
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.typing import ConfigType
+
+from .audio_ws import AudioFrameStore, async_register_ws_commands
+from .const import (
+    BRAND_NAME,
+    CONF_ALLOW_HARD_BLACKOUT,
+    CONF_CINEMA_AUTO,
+    CONF_LIGHTS,
+    CONF_MATTER_BUDGET,
+    CONF_MEDIA_ENTITIES,
+    CONF_OLLAMA_MODEL,
+    CONF_OLLAMA_URL,
+    CONF_PREEMPT_ENTITIES,
+    CONF_RESTORE_SCENE,
+    CONF_SECURITY_GUARD,
+    DEFAULT_LIGHTS,
+    DEFAULT_MATTER_BUDGET,
+    DEFAULT_MEDIA_ENTITIES,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_PREEMPT_ENTITIES,
+    DOMAIN,
+    EFFECTS,
+    FRONTEND_CARD_URL,
+    MAX_MATTER_BUDGET,
+    MIN_MATTER_BUDGET,
+    SIGNAL_STATE_UPDATE,
+    STATUS_THROTTLE_SEC,
+    VERSION,
+)
+from .director import AiLightingDirector
+from .effects import ChoreographyPlan, compute_choreography_tick
+from .media_watcher import MediaSnapshot, MediaWatcher
+from .preemption import PreemptionManager
+from .scheduler import MatterHyperScheduler
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS: list[Platform] = [
+    Platform.SWITCH,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.BUTTON,
+    Platform.SENSOR,
+]
+
+CONFIG_SCHEMA = vol.Schema(
+    {vol.Optional(DOMAIN): vol.Any(None, dict)},
+    extra=vol.ALLOW_EXTRA,
+)
+
+
+def device_info_for_entry(entry_id: str) -> DeviceInfo:
+    """Return shared Home Assistant DeviceInfo for all LumenForge entities."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry_id)},
+        name="AI Music Lights",
+        manufacturer=BRAND_NAME,
+        model="LumenForge Matter Hyper-Engine v2",
+        sw_version=VERSION,
+    )
+
+
+class AiMusicLightsRuntime:
+    """Central runtime coordinating watchers, AI director, audio DSP, and Matter Hyper-Scheduler."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        cfg = {**entry.data, **entry.options}
+
+        self.light_entities: list[str] = list(cfg.get(CONF_LIGHTS) or DEFAULT_LIGHTS)
+        self.media_entities: list[str] = list(cfg.get(CONF_MEDIA_ENTITIES) or DEFAULT_MEDIA_ENTITIES)
+        self.preempt_entities: list[str] = list(cfg.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES)
+        self.allow_hard_blackout = bool(cfg.get(CONF_ALLOW_HARD_BLACKOUT, False))
+        self.cinema_auto = bool(cfg.get(CONF_CINEMA_AUTO, True))
+
+        self.enabled = True
+        self.force_show = False
+        self.effect_mode = "ai_director"
+        self.palette_name = "ai_auto"
+        self.intensity_pct = 95.0
+        self.speed_mult = 1.0
+        self.matter_budget = float(
+            max(MIN_MATTER_BUDGET, min(MAX_MATTER_BUDGET, int(cfg.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET))))
+        )
+
+        self.audio_store = AudioFrameStore()
+        self._state_lock = asyncio.Lock()
+
+        async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
+            await hass.services.async_call("light", service_name, payload, blocking=True)
+
+        self.scheduler = MatterHyperScheduler(
+            self.light_entities,
+            _call_light,
+            hass.states.get,
+            budget_cmd_per_sec=self.matter_budget,
+        )
+
+        try:
+            session = async_get_clientsession(hass)
+        except Exception:
+            session = None
+
+        self.director = AiLightingDirector(
+            session,
+            str(cfg.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)),
+            str(cfg.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)),
+            self.light_entities,
+            cinema_auto=self.cinema_auto,
+        )
+
+        self.media_watcher = MediaWatcher(hass, self.media_entities, self._on_media_change)
+        self.preemption = PreemptionManager(
+            hass,
+            self._on_preempt_change,
+            preempt_entities=self.preempt_entities,
+            security_guard=bool(cfg.get(CONF_SECURITY_GUARD, True)),
+            restore_scene=bool(cfg.get(CONF_RESTORE_SCENE, True)),
+        )
+
+        self._media_snapshot = MediaSnapshot(False, "", "", "music", "", False)
+        self._active_plan: ChoreographyPlan = self.director.get_initial_plan("", "", "music")
+        self._last_track_key: tuple[str, str, str] = ("", "", "")
+        self._bg_ai_task: asyncio.Task[None] | None = None
+        self._main_task: asyncio.Task[None] | None = None
+        self._wakeup = asyncio.Event()
+        self._running = False
+        self._last_dispatch_ts = 0.0
+        self._idle_since: float | None = None
+        self._status_label = "idle"
+        self._start_ts = time.monotonic()
+
+    def _notify_ui(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or (now - self._last_dispatch_ts) >= STATUS_THROTTLE_SEC:
+            self._last_dispatch_ts = now
+            async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE)
+
+    def _on_media_change(self, snap: MediaSnapshot) -> None:
+        self._media_snapshot = snap
+        self._wakeup.set()
+
+    async def _on_preempt_change(self, preempted: bool) -> None:
+        async with self._state_lock:
+            if preempted or self.preemption.is_preempted():
+                await self.scheduler.async_pause_and_drain()
+                await self.preemption.async_end_session(skip_restore=True)
+                self._status_label = "preempted_by_security"
+                _LOGGER.info("LumenForge yielded immediately to active security alert")
+            else:
+                if self.enabled:
+                    self.scheduler.resume()
+                self._status_label = "idle" if self.enabled else "disabled"
+        self._wakeup.set()
+        self._notify_ui(force=True)
+
+    async def async_start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self.scheduler.async_start()
+        self.media_watcher.start()
+        self.preemption.start()
+        self._media_snapshot = self.media_watcher.get_active_snapshot()
+
+        self.hass.async_create_task(self._async_probe_and_notify())
+        self._main_task = self.hass.async_create_task(self._choreography_loop())
+        self._notify_ui(force=True)
+
+    async def _async_probe_and_notify(self) -> None:
+        await self.director.async_probe_ollama()
+        self._notify_ui(force=True)
+
+    async def async_stop(self) -> None:
+        self._running = False
+        self._wakeup.set()
+        if self._bg_ai_task is not None:
+            self._bg_ai_task.cancel()
+        if self._main_task is not None:
+            self._main_task.cancel()
+            await asyncio.gather(self._main_task, return_exceptions=True)
+            self._main_task = None
+        self.media_watcher.stop()
+        self.preemption.stop()
+        await self.scheduler.async_stop()
+        await self.preemption.async_end_session()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.hass.async_create_task(self._handle_disable_async())
+        else:
+            if not self.preemption.is_preempted():
+                self.scheduler.resume()
+            self._wakeup.set()
+        self._notify_ui(force=True)
+
+    async def _handle_disable_async(self) -> None:
+        async with self._state_lock:
+            if self.enabled:
+                return
+            await self.scheduler.async_pause_and_drain()
+            self.scheduler.reset_session_cache()
+            await self.preemption.async_end_session()
+            self._status_label = "disabled"
+        self._notify_ui(force=True)
+
+    def set_force_show(self, force_show: bool) -> None:
+        self.force_show = bool(force_show)
+        self._wakeup.set()
+        self._notify_ui(force=True)
+
+    def set_effect_mode(self, effect_mode: str) -> None:
+        if effect_mode in EFFECTS:
+            self.effect_mode = effect_mode
+            self._wakeup.set()
+            self._notify_ui(force=True)
+
+    def set_palette_name(self, palette_name: str) -> None:
+        self.palette_name = palette_name
+        self._wakeup.set()
+        self._notify_ui(force=True)
+
+    def set_intensity(self, pct: float) -> None:
+        self.intensity_pct = max(10.0, min(100.0, float(pct)))
+        self._notify_ui(force=True)
+
+    def set_speed(self, speed: float) -> None:
+        self.speed_mult = max(0.5, min(2.5, float(speed)))
+        self._notify_ui(force=True)
+
+    def set_matter_budget(self, cmd_per_sec: float) -> None:
+        self.matter_budget = max(float(MIN_MATTER_BUDGET), min(float(MAX_MATTER_BUDGET), float(cmd_per_sec)))
+        self.scheduler.set_budget(self.matter_budget)
+        self._notify_ui(force=True)
+
+    async def async_calibrate(self) -> dict[str, Any]:
+        async with self._state_lock:
+            if self.preemption.is_preempted():
+                raise HomeAssistantError("Calibration blocked during active security alert preemption.")
+            if not self.enabled:
+                raise HomeAssistantError("Enable LumenForge before calibrating lights.")
+            await self.preemption.async_begin_session(self.light_entities)
+            self._status_label = "calibrating"
+            self._notify_ui(force=True)
+            try:
+                res = await self.scheduler.async_calibrate(should_abort_fn=self.preemption.is_preempted)
+            finally:
+                if self.preemption.is_preempted():
+                    await self.preemption.async_end_session(skip_restore=True)
+                    self._status_label = "preempted_by_security"
+                else:
+                    snap = self.media_watcher.get_active_snapshot()
+                    if not (snap.is_playing or self.force_show):
+                        await self.preemption.async_end_session()
+                    self._status_label = "idle"
+                self._wakeup.set()
+                self._notify_ui(force=True)
+            return res
+
+    def _refresh_plan_if_needed(self, title: str, artist: str, media_type: str) -> None:
+        track_key = (artist, title, media_type)
+        if track_key == self._last_track_key:
+            return
+        self._last_track_key = track_key
+        self._active_plan = self.director.get_initial_plan(title, artist, media_type)
+        if self.director.ollama_available and self._active_plan.source != "ollama":
+            if self._bg_ai_task is not None and not self._bg_ai_task.done():
+                self._bg_ai_task.cancel()
+            base = self._active_plan
+            self._bg_ai_task = self.hass.async_create_task(
+                self._async_update_ai_plan(title, artist, media_type, base)
+            )
+
+    async def _async_update_ai_plan(
+        self, title: str, artist: str, media_type: str, base: ChoreographyPlan
+    ) -> None:
+        refined = await self.director.async_refine_with_ollama(title, artist, media_type, base)
+        if (artist, title, media_type) == self._last_track_key:
+            self._active_plan = refined
+            self._notify_ui(force=True)
+
+    async def _choreography_loop(self) -> None:
+        step_idx = 0
+        while self._running:
+            try:
+                if not self.enabled:
+                    self._status_label = "disabled"
+                    self.scheduler.update_room_hz(0.0)
+                    self._notify_ui()
+                    self._wakeup.clear()
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                if self.preemption.is_preempted():
+                    await self.scheduler.async_pause_and_drain()
+                    await self.preemption.async_end_session(skip_restore=True)
+                    self._status_label = "preempted_by_security"
+                    self.scheduler.update_room_hz(0.0)
+                    self._notify_ui()
+                    self._wakeup.clear()
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                snap = self.media_watcher.get_active_snapshot()
+                audio = self.audio_store.get_active_frame()
+                active = snap.is_playing or self.force_show or (audio is not None)
+
+                if not active or not self.light_entities:
+                    self.scheduler.update_room_hz(0.0)
+                    if self._idle_since is None:
+                        self._idle_since = time.monotonic()
+                    elif (time.monotonic() - self._idle_since) >= 4.0:
+                        self.scheduler.reset_session_cache()
+                        await self.preemption.async_end_session()
+                    self._status_label = "idle"
+                    self._notify_ui()
+                    self._wakeup.clear()
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                self._idle_since = None
+                session_ok = await self.preemption.async_begin_session(self.light_entities)
+                if not session_ok or self.preemption.is_preempted() or not self.enabled:
+                    continue
+                self.scheduler.resume()
+
+                if snap.is_playing:
+                    self._refresh_plan_if_needed(snap.title, snap.artist, snap.media_type)
+                    self._status_label = "cinema" if (self.cinema_auto and snap.is_cinema) else "playing"
+                elif audio is not None:
+                    self._refresh_plan_if_needed("Live Audio Spectrum", f"Source {audio.source}", "music")
+                    self._status_label = f"live_audio_{audio.source}"
+                else:
+                    self._refresh_plan_if_needed("Matter Hyper-Show", BRAND_NAME, "music")
+                    self._status_label = "live_show"
+
+                effective_mode = self.effect_mode
+                if self.cinema_auto and snap.is_cinema and effective_mode == "ai_director":
+                    effective_mode = "cinema_ambient"
+
+                lead_times = {
+                    eid: self.scheduler.get_lead_time_sec(eid)
+                    for eid in self.light_entities
+                }
+                targets, sleep_sec, room_hz = compute_choreography_tick(
+                    self.light_entities,
+                    effective_mode,
+                    self.palette_name,
+                    self._active_plan,
+                    audio,
+                    step_idx=step_idx,
+                    elapsed_sec=time.monotonic() - self._start_ts,
+                    intensity_pct=self.intensity_pct,
+                    speed_mult=self.speed_mult,
+                    min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
+                    lead_times=lead_times,
+                )
+                self.scheduler.update_room_hz(room_hz)
+
+                for tgt in targets:
+                    self.scheduler.enqueue_frame(
+                        tgt.entity_id,
+                        tgt.hs_color,
+                        tgt.brightness_pct,
+                        tgt.transition_sec,
+                        allow_hard_blackout=self.allow_hard_blackout,
+                        is_fast_effect=tgt.is_fast_effect,
+                    )
+
+                step_idx += 1
+                self._notify_ui()
+                await asyncio.sleep(sleep_sec)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _LOGGER.warning("LumenForge choreography loop error: %s", exc)
+                await asyncio.sleep(1.0)
+
+    def get_telemetry_snapshot(self) -> dict[str, Any]:
+        sched = self.scheduler.get_telemetry()
+        audio = self.audio_store.get_active_frame()
+        return {
+            "status": self._status_label,
+            "enabled": self.enabled,
+            "force_show": self.force_show,
+            "effect": self.effect_mode,
+            "palette": self.palette_name,
+            "intensity_pct": self.intensity_pct,
+            "speed_mult": self.speed_mult,
+            "mood": self._active_plan.mood,
+            "bpm": round(audio.bpm if audio else self._active_plan.bpm, 1),
+            "ai_backend": self.director.backend_status,
+            "track_title": self._media_snapshot.title,
+            "track_artist": self._media_snapshot.artist,
+            "audio_source": audio.source if audio else "none",
+            "security_preempted": self.preemption.is_preempted(),
+            **sched,
+        }
+
+
+async def _require_admin_or_system(hass: HomeAssistant, call: ServiceCall) -> AiMusicLightsRuntime:
+    if call.context.user_id is not None:
+        user = await hass.auth.async_get_user(call.context.user_id)
+        if not user or not user.is_admin:
+            raise HomeAssistantError("LumenForge control requires an administrator account.")
+    runtime = hass.data.get(DOMAIN, {}).get("runtime")
+    if runtime is None:
+        raise HomeAssistantError("LumenForge is not initialized.")
+    return runtime
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register WebSocket commands, frontend card, services, and import YAML entry."""
+    hass.data.setdefault(DOMAIN, {})
+    async_register_ws_commands(hass)
+
+    try:
+        from homeassistant.components.frontend import add_extra_js_url
+        add_extra_js_url(hass, FRONTEND_CARD_URL)
+    except Exception as exc:
+        _LOGGER.debug("Skipping frontend extra JS registration: %s", exc)
+
+    if not hass.data[DOMAIN].get("services_registered"):
+        async def _svc_enable(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            rt.set_enabled(True)
+
+        async def _svc_disable(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            rt.set_enabled(False)
+
+        async def _svc_calibrate(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            await rt.async_calibrate()
+
+        async def _svc_set_effect(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            effect = str(call.data.get("effect", "")).strip().lower()
+            if effect not in EFFECTS:
+                raise HomeAssistantError(f"Invalid effect: {effect}")
+            rt.set_effect_mode(effect)
+
+        hass.services.async_register(DOMAIN, "enable", _svc_enable)
+        hass.services.async_register(DOMAIN, "disable", _svc_disable)
+        hass.services.async_register(DOMAIN, "calibrate_lights", _svc_calibrate)
+        hass.services.async_register(
+            DOMAIN,
+            "set_effect",
+            _svc_set_effect,
+            schema=vol.Schema({vol.Required("effect"): vol.In(EFFECTS)}),
+        )
+        hass.data[DOMAIN]["services_registered"] = True
+
+    if DOMAIN in config and not hass.config_entries.async_entries(DOMAIN):
+        hass.async_create_task(
+            hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": config_entries.SOURCE_IMPORT},
+                data=config.get(DOMAIN) or {},
+            )
+        )
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up LumenForge from a ConfigEntry."""
+    async_register_ws_commands(hass)
+    runtime = AiMusicLightsRuntime(hass, entry)
+    hass.data.setdefault(DOMAIN, {})["runtime"] = runtime
+
+    await runtime.async_start()
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def _on_stop(event: Event) -> None:
+        await runtime.async_stop()
+
+    stop_unsub: Callable[[], None] = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop)
+    entry.async_on_unload(stop_unsub)
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    return True
+
+
+async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Cleanly stop all tasks and unload LumenForge platforms."""
+    runtime: AiMusicLightsRuntime | None = hass.data.get(DOMAIN, {}).pop("runtime", None)
+    if runtime is not None:
+        await runtime.async_stop()
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
