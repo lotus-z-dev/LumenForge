@@ -175,6 +175,14 @@ class AiMusicLightsRuntime:
         self._wakeup.set()
         self._notify_ui(force=True)
 
+    def _spawn_background(self, coro: Any, name: str) -> asyncio.Task[Any]:
+        """Spawn a background task that does not block Home Assistant startup bootstrap."""
+        if hasattr(self.entry, "async_create_background_task"):
+            return self.entry.async_create_background_task(self.hass, coro, name=name)
+        if hasattr(self.hass, "async_create_background_task"):
+            return self.hass.async_create_background_task(coro, name=name)
+        return asyncio.create_task(coro)
+
     async def async_start(self) -> None:
         if self._running:
             return
@@ -184,8 +192,8 @@ class AiMusicLightsRuntime:
         self.preemption.start()
         self._media_snapshot = self.media_watcher.get_active_snapshot()
 
-        self.hass.async_create_task(self._async_probe_and_notify())
-        self._main_task = self.hass.async_create_task(self._choreography_loop())
+        self._spawn_background(self._async_probe_and_notify(), "lumenforge_ollama_probe")
+        self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
         self._notify_ui(force=True)
 
     async def _async_probe_and_notify(self) -> None:
@@ -305,6 +313,9 @@ class AiMusicLightsRuntime:
         step_idx = 0
         while self._running:
             try:
+                if not getattr(self.hass, "is_running", True):
+                    await asyncio.sleep(0.5)
+                    continue
                 if not self.enabled:
                     self._status_label = "disabled"
                     self.scheduler.update_room_hz(0.0)

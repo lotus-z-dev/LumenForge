@@ -105,6 +105,7 @@ class MatterHyperScheduler:
         budget_cmd_per_sec: float = 28.0,
         circuit_breaker_sec: float = 15.0,
         max_consecutive_errors: int = 3,
+        call_timeout_sec: float = 2.5,
     ) -> None:
         self._entity_ids = list(dict.fromkeys(entity_ids))
         self._call_light = call_light_fn
@@ -112,6 +113,7 @@ class MatterHyperScheduler:
         self._bucket = GlobalTokenBucket(rate_per_sec=budget_cmd_per_sec)
         self._circuit_breaker_sec = circuit_breaker_sec
         self._max_errors = max_consecutive_errors
+        self._call_timeout_sec = max(0.02, float(call_timeout_sec))
 
         self._queues: dict[str, asyncio.Queue[BulbCommand]] = {
             eid: asyncio.Queue(maxsize=1) for eid in self._entity_ids
@@ -277,7 +279,10 @@ class MatterHyperScheduler:
                     continue
 
                 t0 = time.monotonic()
-                await self._call_light(svc_name, payload)
+                await asyncio.wait_for(
+                    self._call_light(svc_name, payload),
+                    timeout=self._call_timeout_sec,
+                )
                 dt = max(0.002, time.monotonic() - t0)
 
                 # AIMD RTT update: rapid backoff on spikes, smooth decay on fast ACKs.

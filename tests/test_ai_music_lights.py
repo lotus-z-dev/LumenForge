@@ -301,6 +301,41 @@ class TestMatterHyperScheduler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [])
         self.assertTrue(sched._paused)
 
+    async def test_hung_bulb_rpc_times_out_and_trips_circuit_breaker(self) -> None:
+        states = {
+            "light.hung": FakeState("on", {"supported_color_modes": ["hs"]}),
+            "light.fast": FakeState("on", {"supported_color_modes": ["hs"]}),
+        }
+        fast_sent: list[int] = []
+
+        async def _call(svc: str, payload: dict) -> None:
+            if payload["entity_id"] == "light.hung":
+                await asyncio.sleep(5.0)
+            else:
+                fast_sent.append(payload.get("brightness_pct", -1))
+
+        sched = MatterHyperScheduler(
+            ["light.hung", "light.fast"],
+            _call,
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=40.0,
+            circuit_breaker_sec=10.0,
+            max_consecutive_errors=3,
+            call_timeout_sec=0.05,
+        )
+        sched.async_start()
+        try:
+            for step in range(4):
+                sched.enqueue_frame("light.hung", (180.0, 100.0), 20 + step * 10, 0.0, is_fast_effect=True)
+                sched.enqueue_frame("light.fast", (180.0, 100.0), 20 + step * 10, 0.0, is_fast_effect=True)
+                await asyncio.sleep(0.07)
+        finally:
+            await sched.async_stop()
+
+        self.assertGreaterEqual(len(fast_sent), 3)
+        hung_stat = next(b for b in sched.get_telemetry()["bulbs"] if b["entity_id"] == "light.hung")
+        self.assertTrue(hung_stat["circuit_open"])
+
     async def test_global_token_bucket_cap(self) -> None:
         bucket = GlobalTokenBucket(rate_per_sec=20.0, burst=2.0)
         t0 = asyncio.get_running_loop().time()
