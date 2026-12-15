@@ -579,6 +579,55 @@ class TestEffectsAndSpatialStrobe(unittest.TestCase):
 
 
 class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_tracks_entity_and_device_room_assignments(self) -> None:
+        hass = FakeHass()
+        entry_lamp, inherited_lamp, unassigned_lamp = TEST_LIGHTS[:3]
+        config = types.SimpleNamespace(
+            entry_id="room_tracking",
+            data={"light_entities": [entry_lamp, inherited_lamp, unassigned_lamp],
+                  "transport_mode": "universal"}, options={},
+        )
+        entity_entries = {
+            entry_lamp: types.SimpleNamespace(area_id="entry", device_id="device"),
+            inherited_lamp: types.SimpleNamespace(area_id=None, device_id="device"),
+        }
+        device = types.SimpleNamespace(area_id="living_room")
+        er = types.ModuleType("homeassistant.helpers.entity_registry")
+        er.EVENT_ENTITY_REGISTRY_UPDATED = "entity_registry_updated"
+        er.async_get = lambda hass: types.SimpleNamespace(async_get=entity_entries.get)
+        dr = types.ModuleType("homeassistant.helpers.device_registry")
+        dr.EVENT_DEVICE_REGISTRY_UPDATED = "device_registry_updated"
+        dr.async_get = lambda hass: types.SimpleNamespace(async_get=lambda device_id: device)
+        listeners = {}
+
+        def listen(event_type, handler):
+            listeners[event_type] = handler
+            return lambda: listeners.pop(event_type)
+
+        hass.bus = types.SimpleNamespace(async_listen=listen)
+        with mock.patch.dict(sys.modules, {er.__name__: er, dr.__name__: dr}):
+            runtime = AiMusicLightsRuntime(hass, config)
+            await runtime.async_start()
+            try:
+                self.assertEqual(runtime._room_ids, {entry_lamp: "entry", inherited_lamp: "living_room"})
+                self.assertEqual(runtime.get_telemetry_snapshot()["unassigned_light_count"], 1)
+                device.area_id = "hall"
+                listeners[dr.EVENT_DEVICE_REGISTRY_UPDATED](types.SimpleNamespace(
+                    event_type=dr.EVENT_DEVICE_REGISTRY_UPDATED, data={"device_id": "device"}
+                ))
+                self.assertEqual(runtime._room_ids[inherited_lamp], "hall")
+                self.assertEqual(runtime._room_ids[entry_lamp], "entry")
+
+                entity_entries[entry_lamp].area_id = None
+                listeners[er.EVENT_ENTITY_REGISTRY_UPDATED](types.SimpleNamespace(
+                    event_type=er.EVENT_ENTITY_REGISTRY_UPDATED, data={"entity_id": entry_lamp}
+                ))
+                self.assertEqual(runtime._room_ids[entry_lamp], "hall")
+                self.assertEqual(runtime.get_telemetry_snapshot()["ha_room_count"], 1)
+            finally:
+                await runtime.async_stop()
+            self.assertFalse(listeners)
+
     async def test_master_switch_repairs_only_empty_area_name(self) -> None:
         hass = FakeHass()
         runtime = AiMusicLightsRuntime(hass, types.SimpleNamespace(entry_id="name", data={}, options={}))
@@ -1294,6 +1343,31 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
         counterpoint = render("chromatic_counterpoint", 0.0)
         self.assertEqual(len({lamp.brightness_pct for lamp in counterpoint}), 1)
         self.assertEqual(len({lamp.hs_color for lamp in counterpoint}), 2)
+
+    def test_room_relay_uses_assigned_rooms_and_groups_a_single_room(self) -> None:
+        lights = ["light.same_prefix_one", "light.same_prefix_two", "light.other_prefix_three",
+                  "light.other_prefix_four"]
+        plan = AiLightingDirector(None, "", "", lights).get_initial_plan("", "", "music")
+        rooms = {lights[0]: "entry", lights[1]: "living_room", lights[2]: "entry"}
+
+        def levels(assignments, elapsed=0.0):
+            targets, _, _ = compute_choreography_tick(
+                lights, "room_relay", "aurora", plan, None, step_idx=0,
+                elapsed_sec=elapsed, room_ids=assignments,
+            )
+            return [target.brightness_pct for target in targets]
+
+        entry_levels = levels(rooms)
+        self.assertEqual(entry_levels[0], entry_levels[2])
+        self.assertGreater(entry_levels[0], entry_levels[1])
+        self.assertEqual(entry_levels[1], entry_levels[3])
+
+        living_room_levels = levels(rooms, 60.0 / plan.bpm + 0.01)
+        self.assertGreater(living_room_levels[1], living_room_levels[0])
+        unassigned_levels = levels(rooms, 120.0 / plan.bpm + 0.01)
+        self.assertGreater(unassigned_levels[3], unassigned_levels[1])
+        self.assertEqual(len(set(levels(dict.fromkeys(lights, "entry")))), 1)
+        self.assertEqual(len(set(levels({})[:2])), 2)
 
     def test_photosensitive_guard_cannot_be_bypassed_by_new_effects(self) -> None:
         guard = PhotosensitiveGuard(max_flash_hz=2.5)

@@ -9,7 +9,7 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.1";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto", label_fr: "Auto" },
@@ -57,7 +57,9 @@ const I18N = {
     btn_export: "Download Anonymized Diagnostics (JSON)",
     sec_mood: "Mood & Choreography",
     sec_palette: "Color Palette",
-    sec_preview: "Virtual Room Canvas Preview",
+    sec_preview: "Home Assistant Room Layout",
+    rooms: "Rooms",
+    unassigned_lights: "Unassigned lights",
     sec_perf: "Adaptive Performance Profile",
     sec_telemetry: "Engine & Matter Instrumentation",
     sec_wizard: "11-Step First-Use Setup Wizard",
@@ -88,7 +90,9 @@ const I18N = {
     btn_export: "Télécharger Diagnostic Anonymisé (JSON)",
     sec_mood: "Ambiance et Chorégraphie",
     sec_palette: "Palette de Couleurs",
-    sec_preview: "Prévisualisation Virtuelle de la Pièce",
+    sec_preview: "Pièces Home Assistant",
+    rooms: "Pièces",
+    unassigned_lights: "Lumières sans pièce",
     sec_perf: "Profil de Performance Adaptatif",
     sec_telemetry: "Instrumentation Moteur et Matter",
     sec_wizard: "Assistant de Première Utilisation (11 Étapes)",
@@ -119,7 +123,7 @@ export function buildSetupWizardSteps(lang = "en", context = {}) {
       { step: 3, title: "3. Sélection des lumières", body: "Choisissez vos ampoules Matter dans Paramètres -> Appareils et services -> LumenForge -> Configurer." },
       { step: 4, title: "4. Vérification de compatibilité", body: `Transport actif : ${mode}. Les ampoules sans couleurs restent sûres (luminosité ou blanc) et les interrupteurs ne clignotent jamais.` },
       { step: 5, title: "5. Source audio", body: `Source actuelle : ${audioSource}. Onglet Chromium (PC), Micro local (téléphone) ou pont monitor Linux (PipeWire/Pulse sans micro).` },
-      { step: 6, title: "6. Organisation de la pièce", body: "Les lumières sont regroupées par préfixe de zone sur le canevas virtuel 2D." },
+      { step: 6, title: "6. Organisation de la pièce", body: "Les éclairages sélectionnés sont regroupés selon leurs pièces dans Home Assistant. Une lumière sans pièce reste indépendante." },
       { step: 7, title: "7. Transitions douces & sécurité visuelle", body: "Le limiteur optionnel atténue les changements rapides de couleur et de luminosité. Les effets peuvent encore clignoter." },
       { step: 8, title: "8. Calibration temporelle", body: "Appuyez sur 'Calibrer' pour mesurer la latence réelle de chaque ampoule, puis ajustez le curseur en langage simple." },
       { step: 9, title: "9. Choix d'une ambiance", body: "Sélectionnez 'Flux Ambiant' ou 'Aurore' pour un rendu soyeux, ou 'Ambiance Auto' pour suivre vos morceaux." },
@@ -134,7 +138,7 @@ export function buildSetupWizardSteps(lang = "en", context = {}) {
     { step: 3, title: "3. Select Lights", body: "Pick your Matter bulbs under Settings -> Devices & Services -> LumenForge -> Configure." },
     { step: 4, title: "4. Compatibility Check", body: `Active transport: ${mode}. Monochrome/CT bulbs gracefully use safe curves and switches/relays are protected from strobing.` },
     { step: 5, title: "5. Audio Source", body: `Current source: ${audioSource}. Use Chromium Tab Audio (desktop), local Room Mic, or linux_audio_bridge.py (monitor-only).` },
-    { step: 6, title: "6. Room Layout", body: "Lights are mapped across the Virtual Room Canvas by logical zone." },
+    { step: 6, title: "6. Room Layout", body: "Selected lights are grouped by their Home Assistant areas. A light without an area is handled individually." },
     { step: 7, title: "7. Smooth Transitions & Visual Safety", body: "The optional limiter dampens rapid color and brightness changes. Effects may still flash." },
     { step: 8, title: "8. Time Calibration", body: "Press 'Calibrate' to probe real bulb response times, then fine-tune if lights feel ahead or behind the beat." },
     { step: 9, title: "9. Choose a Mood", body: "Try 'Ambient Flow' or 'Aurora' for silky transitions, or 'Auto Mood' for automatic track matching." },
@@ -620,7 +624,7 @@ export class AiMusicLightsCard extends BaseElement {
     pAdv.hidden = true;
     this._els.lblPreview = this._el("div", "sec-lbl", tr.sec_preview);
     const advBox = this._el("div", "card-box");
-    this._els.roomPreview = this._el("div", "sub", "Virtual zones synced to OKLab/OKLCH clock.");
+    this._els.roomPreview = this._el("div", "sub", "");
     advBox.appendChild(this._els.roomPreview);
     pAdv.append(this._els.lblPreview, advBox);
 
@@ -881,8 +885,11 @@ export class AiMusicLightsCard extends BaseElement {
           this._els.mDelta.textContent = `${t.delta_savings_pct ?? 0}%`;
           this._els.mBpm.textContent = t.bpm ? `${t.bpm} BPM` : "--";
           this._els.nixBanner.className = t.security_preempted ? "banner nixsoc" : "banner";
+          const tr = getLocalizedStrings(this._lang);
+          const rooms = t.ha_room_count === undefined ? "" :
+            `${tr.rooms} ${t.ha_room_count} | ${tr.unassigned_lights} ${t.unassigned_light_count} | `;
           this._els.roomPreview.textContent =
-            `Lights: ${t.online_lights ?? 0}/${t.total_lights ?? 0} | Transport: ${t.matter_native?.mode_active || "universal"} | Suppress: ${t.render_optimizer?.suppression_pct ?? 0}%`;
+            `${rooms}Lights: ${t.online_lights ?? 0}/${t.total_lights ?? 0} | Transport: ${t.matter_native?.mode_active || "universal"} | Suppress: ${t.render_optimizer?.suppression_pct ?? 0}%`;
           if (this._activeTier === "lab") {
             this._els.labPre.textContent = JSON.stringify(
               {

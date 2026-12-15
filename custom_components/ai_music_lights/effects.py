@@ -76,7 +76,7 @@ def room_group_of(
     entity_id: str,
     zone_map: dict[str, str] | None = None,
 ) -> str:
-    """Derive generic logical zone bucket from explicit zone_map or entity prefix."""
+    """Resolve a synthetic room for standalone renders without Home Assistant."""
     if zone_map and entity_id in zone_map:
         return str(zone_map[entity_id])
     name = entity_id.lower().split(".", 1)[-1]
@@ -222,6 +222,7 @@ def compute_choreography_tick(
     min_bulb_interval: float = 0.22,
     lead_times: dict[str, float] | None = None,
     clock_snap: ClockSnapshot | None = None,
+    room_ids: dict[str, str] | None = None,
 ) -> tuple[list[LightTarget], float, float]:
     """Compute per-bulb targets and optimal next sleep interval via LumenRender."""
     from .lumen_render import render_musical_scene
@@ -239,4 +240,5 @@ def compute_choreography_tick(
         speed_mult=speed_mult,
         min_bulb_interval=min_bulb_interval,
         lead_times=lead_times,
+        room_ids=room_ids,
     )

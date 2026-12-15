@@ -4,6 +4,8 @@ Welcome! You do **not** need to know anything about Matter clusters, digital sig
 
 ---
 
+For **Room Relay** and other spatial shows, assign the selected lights or their devices to Home Assistant **Areas**, such as Entry or Living Room. An entity's own area takes priority over its device's area. Unassigned lights play as individual steps. LumenStudio's Advanced view shows the number of rooms and unassigned lights. [Home Assistant Areas](https://www.home-assistant.io/docs/organizing/areas/)
+
 ## 1. What LumenForge Does (In Plain Words)
 
 Traditional music light controllers fire rapid bursts of raw commands at every bulb, clogging encrypted Wi-Fi/Thread smart bulbs and making lights stutter.

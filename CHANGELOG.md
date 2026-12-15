@@ -1,5 +1,10 @@
 # Changelog
 
+## `v3.4.1`
+
+- Group the selected lights by their Home Assistant areas. An entity assignment takes priority over its device's area. Unassigned lights animate individually and area changes apply without an integration reload.
+- Show the number of rooms and unassigned lights in LumenStudio.
+
 ## `v3.4.0`
 
 - Master Stop cancels queued work, fences calibration, and drops the saved scene so lighting cannot restart through restoration. A light turned off externally yields for the current show. An active audio capture can stop choreography on detected silence even when a Cast entity still says it is playing.

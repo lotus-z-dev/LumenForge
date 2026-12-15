@@ -4,6 +4,8 @@ Bienvenue ! Vous n'avez **aucune** connaissance à avoir en protocole Matter, en
 
 ---
 
+Pour le **Relais entre les pièces** et les autres effets spatiaux, assignez les éclairages sélectionnés à vos **pièces** dans Home Assistant, par exemple Entrée ou Salon. La pièce de l’entité a priorité sur celle de l’appareil. Chaque lumière sans pièce joue individuellement. L’onglet **Avancé** de LumenStudio indique le nombre de pièces et de lumières sans pièce. [Pièces dans Home Assistant](https://www.home-assistant.io/docs/organizing/areas/)
+
 ## 1. Comment LumenForge fonctionne (en mots simples)
 
 La plupart des effets lumineux envoient des dizaines d'ordres bruts par seconde à vos ampoules. Sur **Matter** (où chaque message Wi-Fi ou Thread est chiffré pour protéger votre maison), envoyer trop de commandes brutes ralentit le réseau et donne des saccades.

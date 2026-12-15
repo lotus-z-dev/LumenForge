@@ -15,7 +15,12 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.4.0` sur `main`.
+- **Version de travail** `3.4.1` sur `main`.
+
+## Regroupement par pièces v3.4.1
+
+- **PASS local.** LumenForge résout la pièce de chaque lumière sélectionnée dans les registres Home Assistant. La pièce de l’entité prime sur celle de l’appareil. Une lumière sans pièce reste indépendante. Le canevas prend en compte les changements d’affectation sans recharger l’intégration, et LumenStudio expose les comptes de pièces et de lumières sans pièce.
+- **UNKNOWN sur nixcenter.** Déploiement et placements réels à vérifier. Le diagnostic de perte de communication Matter v3.4.0 demeure distinct.
 
 ## Incident Matter et reprise v3.4.0 (15 décembre 2026)
 

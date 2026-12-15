@@ -260,6 +260,8 @@ class AiMusicLightsRuntime:
         self._show_active = False
         self._manual_off: set[str] = set()
         self._light_unsub: Callable[[], None] | None = None
+        self._room_ids: dict[str, str] = {}
+        self._room_unsubs: list[Callable[[], None]] = []
         self._status_label = "idle"
         self._show_started_ts = time.monotonic()
         self._next_harmony_sample = 0.0
@@ -299,6 +301,51 @@ class AiMusicLightsRuntime:
     def _on_media_change(self, snap: MediaSnapshot) -> None:
         self._media_snapshot = snap
         self._wakeup.set()
+
+    def _start_room_tracking(self) -> None:
+        """Keep the renderer's room assignments in sync with Home Assistant."""
+        if not self.light_entities:
+            return
+        try:
+            from homeassistant.helpers import device_registry as dr, entity_registry as er
+        except ImportError:
+            return
+
+        entities = er.async_get(self.hass)
+        devices = dr.async_get(self.hass)
+        effective_area = getattr(er, "async_get_effective_area_id", None)
+        light_ids = frozenset(self.light_entities)
+
+        @callback
+        def refresh_rooms(event: Event | None = None) -> None:
+            if event is not None and event.event_type == er.EVENT_ENTITY_REGISTRY_UPDATED:
+                if light_ids.isdisjoint((event.data.get("entity_id"), event.data.get("old_entity_id"))):
+                    return
+            rooms: dict[str, str] = {}
+            for entity_id in light_ids:
+                entry = entities.async_get(entity_id)
+                if entry is None:
+                    continue
+                if effective_area is not None:
+                    area_id = effective_area(self.hass, entry)
+                else:
+                    # Older Core versions expose the assignments directly.
+                    area_id = entry.area_id
+                    if area_id is None and entry.device_id is not None:
+                        device = devices.async_get(entry.device_id)
+                        area_id = device.area_id if device is not None else None
+                if area_id:
+                    rooms[entity_id] = area_id
+            if rooms != self._room_ids:
+                self._room_ids = rooms
+                self.predictor.reset()
+                self._wakeup.set()
+
+        refresh_rooms()
+        self._room_unsubs = [
+            self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, refresh_rooms),
+            self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, refresh_rooms),
+        ]
 
     @callback
     def _on_light_state_change(self, event: Event) -> None:
@@ -375,6 +422,7 @@ class AiMusicLightsRuntime:
         self._stopping = False
         self.scheduler.async_start()
         self.media_watcher.start()
+        self._start_room_tracking()
         if self.light_entities:
             self._light_unsub = async_track_state_change_event(
                 self.hass, self.light_entities, self._on_light_state_change
@@ -513,6 +561,9 @@ class AiMusicLightsRuntime:
             if self._security_stop_task is not None:
                 await asyncio.gather(self._security_stop_task, return_exceptions=True)
             self.media_watcher.stop()
+            for unsubscribe in self._room_unsubs:
+                unsubscribe()
+            self._room_unsubs.clear()
             if self._light_unsub is not None:
                 self._light_unsub()
                 self._light_unsub = None
@@ -816,6 +867,7 @@ class AiMusicLightsRuntime:
                     min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
                     lead_times=lead_times,
                     clock_snap=clock_snap,
+                    room_ids=self._room_ids,
                 )
                 self.scheduler.update_room_hz(room_hz)
 
@@ -898,6 +950,8 @@ class AiMusicLightsRuntime:
             "sync_offset_ms": self.sync_offset_ms,
             "clock": self.clock.get_telemetry(),
             "render_optimizer": self.predictor.get_telemetry(),
+            "ha_room_count": len(set(self._room_ids.values())),
+            "unassigned_light_count": len(set(self.light_entities) - self._room_ids.keys()),
             "matter_native": self.matter_bridge.get_telemetry(),
             "groupcast": self.group_manager.get_telemetry(),
             "adaptive": {

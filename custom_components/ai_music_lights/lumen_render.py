@@ -226,7 +226,7 @@ class SpatialLightNode:
     entity_id: str
     x: float
     y: float
-    zone: str
+    room_group: tuple[str, str]
     role: str
 
 
@@ -238,46 +238,51 @@ class VirtualCanvas:
         entity_ids: list[str],
         roles: dict[str, str] | None = None,
         coords_override: dict[str, tuple[float, float]] | None = None,
+        *,
+        room_ids: dict[str, str] | None = None,
     ) -> None:
         self.nodes: list[SpatialLightNode] = []
-        zone_buckets: dict[str, list[str]] = {}
+        groups: dict[tuple[str, str], list[str]] = {}
+        group_by_entity: dict[str, tuple[str, str]] = {}
         for eid in entity_ids:
-            z = room_group_of(eid)
-            zone_buckets.setdefault(z, []).append(eid)
+            if room_ids is None:
+                group = ("room", room_group_of(eid))
+            elif area_id := room_ids.get(eid):
+                group = ("room", area_id)
+            else:
+                group = ("light", eid)
+            group_by_entity[eid] = group
+            groups.setdefault(group, []).append(eid)
 
-        zone_names = list(zone_buckets.keys())
-        num_zones = max(1, len(zone_names))
-        pos_map: dict[str, tuple[float, float]] = {}
-        for z_idx, z in enumerate(zone_names):
-            bulbs = zone_buckets[z]
-            y_pos = 0.5 if num_zones == 1 else z_idx / float(num_zones - 1)
-            for b_idx, eid in enumerate(bulbs):
-                x_pos = 0.5 if len(bulbs) == 1 else b_idx / float(len(bulbs) - 1)
-                pos_map[eid] = (round(x_pos, 4), round(y_pos, 4))
+        positions: dict[str, tuple[float, float]] = {}
+        for row, bulbs in enumerate(groups.values()):
+            y = row / (len(groups) - 1) if len(groups) > 1 else 0.5
+            for column, eid in enumerate(bulbs):
+                x = column / (len(bulbs) - 1) if len(bulbs) > 1 else 0.5
+                positions[eid] = (round(x, 4), round(y, 4))
 
         for eid in entity_ids:
-            x, y = (
-                coords_override[eid]
-                if coords_override and eid in coords_override
-                else pos_map[eid]
-            )
-            role = roles.get(eid, "color_wave") if roles else "color_wave"
+            x, y = coords_override.get(eid, positions[eid]) if coords_override else positions[eid]
             self.nodes.append(
                 SpatialLightNode(
                     entity_id=eid,
                     x=max(0.0, min(1.0, float(x))),
                     y=max(0.0, min(1.0, float(y))),
-                    zone=room_group_of(eid),
-                    role=role,
+                    room_group=group_by_entity[eid],
+                    role=(roles or {}).get(eid, "color_wave"),
                 )
             )
 
 
 @lru_cache(maxsize=128)
 def _canvas_nodes(
-    entities: tuple[str, ...], roles: tuple[tuple[str, str], ...]
+    entities: tuple[str, ...],
+    roles: tuple[tuple[str, str], ...],
+    rooms: tuple[tuple[str, str], ...] | None,
 ) -> tuple[SpatialLightNode, ...]:
-    return tuple(VirtualCanvas(list(entities), roles=dict(roles)).nodes)
+    return tuple(VirtualCanvas(
+        list(entities), roles=dict(roles), room_ids=None if rooms is None else dict(rooms)
+    ).nodes)
 
 
 @lru_cache(maxsize=128)
@@ -298,6 +303,8 @@ def _render_show(
     speed: float,
     intensity: float,
     interval_floor: float,
+    *,
+    use_rooms: bool,
 ) -> tuple[list[LightTarget], float, float]:
     """Render sparse keyframes whose in-between motion runs on the lamps."""
     beat_sec = 60.0 / max(40.0, min(230.0, bpm))
@@ -305,12 +312,6 @@ def _render_show(
     beat_in_bar = (
         clock_snap.beat_in_bar if clock_snap and clock_snap.is_synced else int(elapsed / beat_sec) % 4
     )
-    zones = tuple(dict.fromkeys(node.zone for node in nodes))
-    lane_by_node = {node.entity_id: zones.index(node.zone) for node in nodes} if len(zones) > 1 else {
-        node.entity_id: index for index, node in enumerate(nodes)
-    }
-    lane_count = max(lane_by_node.values()) + 1
-
     if effect == "color_tide":
         # Follow a moving crest made of continuous hardware fades between sparse endpoints.
         span = max(1.0, 2.4 / speed)
@@ -329,6 +330,14 @@ def _render_show(
             targets.append(LightTarget(node.entity_id, hs, max(3, int(level * intensity)), move, False))
         return targets, cadence, round(1.0 / cadence, 1)
 
+    if effect in ("room_relay", "chromatic_counterpoint"):
+        rooms = dict.fromkeys(node.room_group for node in nodes)
+        lanes = {room: index for index, room in enumerate(rooms)}
+        lane_by_entity = {
+            node.entity_id: lanes[node.room_group] if use_rooms or len(rooms) > 1 else index
+            for index, node in enumerate(nodes)
+        }
+
     if effect == "chromatic_counterpoint":
         # An even/odd split answers a change in harmony at stable room luminance.
         harmony = audio.dominant_chroma if audio and audio.confidence >= 0.35 else 0
@@ -339,7 +348,7 @@ def _render_show(
         voices = (oklch_to_hs(*left), oklch_to_hs(*right))
         cadence = max(interval_floor, min(0.65, beat_sec))
         return [
-            LightTarget(node.entity_id, voices[(lane_by_node[node.entity_id] + phrase) % 2],
+            LightTarget(node.entity_id, voices[(lane_by_entity[node.entity_id] + phrase) % 2],
                         max(4, int(58 * intensity)), 1.0, False)
             for node in nodes
         ], cadence, round(1.0 / cadence, 1)
@@ -349,10 +358,11 @@ def _render_show(
         # One pool hands the lead to the next. Only the entering and departing lanes change level.
         cue_period = max(0.34, beat_sec / speed)
         cue = int(elapsed / cue_period)
+        lane_count = max(lane_by_entity.values()) + 1
         active = cue % lane_count
         targets = [
-            LightTarget(node.entity_id, colors[lane_by_node[node.entity_id] % len(colors)],
-                        max(3, int((84 if lane_by_node[node.entity_id] == active else 16) * intensity)),
+            LightTarget(node.entity_id, colors[lane_by_entity[node.entity_id] % len(colors)],
+                        max(3, int((84 if lane_by_entity[node.entity_id] == active else 16) * intensity)),
                         min(0.5, cue_period * 0.62), False)
             for node in nodes
         ]
@@ -423,6 +433,7 @@ def render_musical_scene(
     speed_mult: float = 1.0,
     min_bulb_interval: float = 0.22,
     lead_times: dict[str, float] | None = None,
+    room_ids: dict[str, str] | None = None,
 ) -> tuple[list[LightTarget], float, float]:
     """Compute perceptual OKLab/OKLCH light targets synchronized to LumenClock + audio."""
     n = len(entity_ids)
@@ -444,7 +455,8 @@ def render_musical_scene(
     speed = max(0.5, min(2.5, float(speed_mult)))
     live_audio = audio is not None and audio.source != "none"
 
-    nodes = _canvas_nodes(tuple(entity_ids), tuple(sorted(plan.roles.items())))
+    rooms = None if room_ids is None else tuple(sorted(room_ids.items()))
+    nodes = _canvas_nodes(tuple(entity_ids), tuple(sorted(plan.roles.items())), rooms)
     colors = tuple(colors) or PALETTE_PRESETS["ai_auto"]
     oklch_palette = _perceptual_palette(colors)
 
@@ -456,7 +468,7 @@ def render_musical_scene(
     )
     if effect in SHOW_EFFECTS and effect != "cinema_ambient" and not (audio and audio.is_silent):
         return _render_show(effect, nodes, colors, audio, clock_snap, elapsed_sec,
-                            bpm, speed, scale, min_bulb_interval)
+                            bpm, speed, scale, min_bulb_interval, use_rooms=room_ids is not None)
     beat_phase = (
         clock_snap.beat_phase
         if clock_snap and clock_snap.is_synced
