@@ -11,6 +11,8 @@
  *   to pause canvas rendering and telemetry polling when off-screen.
  */
 
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=2.4.0-dev";
+
 const EFFECTS = [
   { id: "ai_director", label: "AI Director" },
   { id: "spatial_strobe", label: "Spatial Strobe" },
@@ -141,6 +143,7 @@ export class AiMusicLightsCard extends BaseElement {
     // Local Web Audio DSP state
     this._audioCtx = null;
     this._analyser = null;
+    this._workletNode = null;
     this._mediaStream = null;
     this._audioSourceMode = "none";
     this._dspTimer = null;
@@ -657,16 +660,12 @@ export class AiMusicLightsCard extends BaseElement {
     }
   }
 
-  _attachDspStream(stream, mode) {
+  async _attachDspStream(stream, mode) {
     this._mediaStream = stream;
     this._audioSourceMode = mode;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this._audioCtx = new AudioCtx();
     const src = this._audioCtx.createMediaStreamSource(stream);
-    this._analyser = this._audioCtx.createAnalyser();
-    this._analyser.fftSize = 2048;
-    this._analyser.smoothingTimeConstant = 0.55;
-    src.connect(this._analyser);
 
     this._els.btnStopAudio.style.display = "inline-block";
     this._els.btnTabAudio.classList.toggle("active", mode === "tab");
@@ -677,16 +676,45 @@ export class AiMusicLightsCard extends BaseElement {
       track.addEventListener("ended", () => this._stopAudioCapture());
     }
 
+    // Prefer off-main-thread AudioWorklet LumenDSP + NeuralBeat when supported.
+    if (this._audioCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+      try {
+        await this._audioCtx.audioWorklet.addModule(WORKLET_URL);
+        if (!this._audioCtx || this._audioSourceMode !== mode) return;
+        const worklet = new AudioWorkletNode(this._audioCtx, "lumen-dsp-worklet");
+        worklet.port.onmessage = (ev) => {
+          if (ev && ev.data) this._sendDspTelemetry(ev.data);
+        };
+        src.connect(worklet);
+        this._workletNode = worklet;
+        return;
+      } catch (_err) {
+        // Clean automatic fallback to AnalyserNode if AudioWorklet is unavailable.
+      }
+    }
+
+    this._analyser = this._audioCtx.createAnalyser();
+    this._analyser.fftSize = 2048;
+    this._analyser.smoothingTimeConstant = 0.55;
+    src.connect(this._analyser);
+
     const binCount = this._analyser.frequencyBinCount;
     const bins = new Uint8Array(binCount);
     this._prevSpectrum = new Float32Array(binCount);
-    this._dspTimer = setInterval(() => this._processDspFrame(bins), 66); // ~15 Hz bounded
+    this._dspTimer = setInterval(() => this._processDspFrame(bins), 66); // ~15 Hz bounded fallback
   }
 
   _stopAudioCapture() {
     if (this._dspTimer) {
       clearInterval(this._dspTimer);
       this._dspTimer = null;
+    }
+    if (this._workletNode) {
+      try {
+        this._workletNode.port.onmessage = null;
+        this._workletNode.disconnect();
+      } catch (_e) {}
+      this._workletNode = null;
     }
     if (this._mediaStream) {
       for (const tr of this._mediaStream.getTracks()) tr.stop();
@@ -706,6 +734,56 @@ export class AiMusicLightsCard extends BaseElement {
       this._els.btnMicAudio.classList.remove("active");
       this._els.micBanner.className = "banner";
     }
+  }
+
+  _sendDspTelemetry(res) {
+    if (!this._hass?.connection || this._audioSourceMode === "none") return;
+    const now = performance.now();
+    this._bands = {
+      bass: res.bass ?? 0,
+      mid: res.mid ?? 0,
+      high: res.high ?? 0,
+      energy: res.energy ?? 0,
+      beat: Boolean(res.beat),
+    };
+    this._frameSeq += 1;
+    const payload = {
+      type: "ai_music_lights/audio_frame",
+      bass: Number((res.bass ?? 0).toFixed(3)),
+      mid: Number((res.mid ?? 0).toFixed(3)),
+      high: Number((res.high ?? 0).toFixed(3)),
+      energy: Number((res.energy ?? 0).toFixed(3)),
+      beat: Boolean(res.beat),
+      bpm: Number(res.bpm ?? 122),
+      next_beat_ms: Math.round(res.next_beat_ms ?? 0),
+      source: this._audioSourceMode,
+      source_ts_ms: Math.round(now),
+      seq: this._frameSeq,
+      session_id: this._sessionId,
+      confidence: Number((res.bpm_confidence ?? 0).toFixed(3)),
+    };
+    if (res.beat_phase !== undefined) {
+      payload.beat_phase = Number(res.beat_phase);
+      payload.downbeat = Boolean(res.downbeat);
+      payload.beat_in_bar = Number(res.beat_in_bar ?? 0);
+      payload.onset_strength = Number(res.onset_strength ?? 0);
+      payload.spectral_centroid = Number(res.spectral_centroid ?? 0);
+      payload.spectral_rolloff = Number(res.spectral_rolloff ?? 0);
+      payload.harmonic_change = Number(res.harmonic_change ?? 0);
+      payload.dominant_chroma = Number(res.dominant_chroma ?? 0);
+      payload.section_change = Number(res.section_change ?? 0);
+      payload.is_silent = Boolean(res.is_silent);
+      payload.loudness = Number(res.loudness ?? 0);
+    }
+
+    this._hass.connection.sendMessagePromise(payload).catch((err) => {
+      if (err && err.code === "unauthorized") {
+        this._setError(
+          "Audio stream rejected (unauthorized). Grant admin or add this user to LumenForge 'audio_allowed_users'."
+        );
+        this._stopAudioCapture();
+      }
+    });
   }
 
   _processDspFrame(bins) {
@@ -738,34 +816,18 @@ export class AiMusicLightsCard extends BaseElement {
       }
     }
 
-    this._bands = { bass, mid, high, energy, beat };
     const beatIntervalMs = 60000 / Math.max(60, this._bpm);
     const nextBeatMs = Math.max(0, Math.min(2000, beatIntervalMs - (now - this._lastBeatTime)));
-    this._frameSeq += 1;
-
-    this._hass.connection
-      .sendMessagePromise({
-        type: "ai_music_lights/audio_frame",
-        bass: Number(bass.toFixed(3)),
-        mid: Number(mid.toFixed(3)),
-        high: Number(high.toFixed(3)),
-        energy: Number(energy.toFixed(3)),
-        beat,
-        bpm: this._bpm,
-        next_beat_ms: Math.round(nextBeatMs),
-        source: this._audioSourceMode,
-        source_ts_ms: Math.round(now),
-        seq: this._frameSeq,
-        session_id: this._sessionId,
-      })
-      .catch((err) => {
-        if (err && err.code === "unauthorized") {
-          this._setError(
-            "Audio stream rejected (unauthorized). Grant admin or add this user to LumenForge 'audio_allowed_users'."
-          );
-          this._stopAudioCapture();
-        }
-      });
+    this._sendDspTelemetry({
+      bass,
+      mid,
+      high,
+      energy,
+      beat,
+      bpm: this._bpm,
+      next_beat_ms: nextBeatMs,
+      bpm_confidence: this._beatTimestamps.length >= 3 ? 0.5 : 0.0,
+    });
   }
 
   _startCanvasLoop() {

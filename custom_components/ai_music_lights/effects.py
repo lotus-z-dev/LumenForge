@@ -46,6 +46,17 @@ class AudioFrame:
     seq: int = 0
     session_id: str = ""
     confidence: float = 0.0
+    beat_phase: float = 0.0
+    downbeat: bool = False
+    beat_in_bar: int = 0
+    onset_strength: float = 0.0
+    spectral_centroid: float = 0.0
+    spectral_rolloff: float = 0.0
+    harmonic_change: float = 0.0
+    dominant_chroma: int = 0
+    section_change: float = 0.0
+    is_silent: bool = False
+    loudness: float = 0.0
 
 
 @dataclass(frozen=True)

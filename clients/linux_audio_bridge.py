@@ -15,9 +15,11 @@ import asyncio
 import base64
 import cmath
 import hashlib
+import importlib.util
 import json
 import math
 import os
+import pathlib
 import shutil
 import ssl
 import struct
@@ -30,6 +32,23 @@ import uuid
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _DEFAULT_SAMPLE_RATE = 44100
+
+
+def _load_lumen_dsp_engine():
+    """Load LumenDspEngine from sibling custom_components/ai_music_lights/lumen_dsp.py without HA deps."""
+    dsp_path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "ai_music_lights"
+        / "lumen_dsp.py"
+    )
+    spec = importlib.util.spec_from_file_location("lumenforge_dsp_engine", str(dsp_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load LumenDSP module at {dsp_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod.LumenDspEngine
 
 
 def build_ws_url(ha_url: str) -> str:
@@ -418,21 +437,20 @@ async def stream_loopback(
     explicit_source: str | None = None,
     sample_rate: int = _DEFAULT_SAMPLE_RATE,
 ) -> None:
-    """Connect to Home Assistant WebSocket and stream 6-float DSP frames from a verified monitor."""
+    """Connect to Home Assistant WebSocket and stream LumenDSP + NeuralBeat frames from a verified monitor."""
+    dsp_cls = _load_lumen_dsp_engine()
+    engine = dsp_cls(sample_rate=sample_rate, fft_size=1024, hop_size=512)
     ws_url = build_ws_url(ha_url)
     cmd, chosen_label = detect_monitor_command(explicit_source=explicit_source, sample_rate=sample_rate)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    prev_mags: list[float] | None = None
-    flux_history: list[float] = []
-    beat_timestamps: list[float] = []
-    last_beat = 0.0
-    bpm = 122.0
     msg_id = 1
     seq = 0
     session_id = uuid.uuid4().hex[:12]
-    # 2048 samples @ 44.1kHz (~46 ms)
-    chunk_bytes = 4096
+    last_send_ts = 0.0
+    min_send_interval = 1.0 / 18.0
+    # 512 mono s16le samples per hop (~11.6 ms @ 44.1 kHz)
+    chunk_bytes = 512 * 2
 
     try:
         async with _StdlibWsClient(ws_url) as ws:
@@ -442,55 +460,49 @@ async def stream_loopback(
             if auth_resp.get("type") != "auth_ok":
                 raise RuntimeError("Home Assistant WebSocket authentication failed.")
 
-            print(f"Connected to {ws_url}; streaming verified monitor '{chosen_label}' (zero microphone).")
+            print(f"Connected to {ws_url}; streaming verified monitor '{chosen_label}' (LumenDSP active, zero microphone).")
             while proc.stdout is not None:
                 raw = await asyncio.to_thread(proc.stdout.read, chunk_bytes)
                 if not raw:
                     break
-                bass, mid, high, energy, flux, prev_mags = compute_dsp_metrics(
-                    raw, sample_rate=sample_rate, prev_mags=prev_mags
-                )
-                flux_history.append(flux)
-                if len(flux_history) > 24:
-                    flux_history.pop(0)
-                mean_flux = sum(flux_history) / len(flux_history)
-
                 now = time.monotonic()
-                beat = flux > max(0.05, mean_flux * 1.85) and (now - last_beat) > 0.22
-                if beat:
-                    last_beat = now
-                    beat_timestamps.append(now)
-                    if len(beat_timestamps) > 8:
-                        beat_timestamps.pop(0)
-                    if len(beat_timestamps) >= 3:
-                        span = beat_timestamps[-1] - beat_timestamps[0]
-                        avg_dt = span / (len(beat_timestamps) - 1)
-                        if 0.25 <= avg_dt <= 1.5:
-                            bpm = round(60.0 / avg_dt, 1)
-
-                beat_interval_ms = 60000.0 / max(40.0, bpm)
-                next_beat_ms = max(0.0, min(2000.0, beat_interval_ms - (now - last_beat) * 1000.0))
-                seq += 1
-
-                await ws.send(
-                    json.dumps({
-                        "id": msg_id,
-                        "type": "ai_music_lights/audio_frame",
-                        "bass": bass,
-                        "mid": mid,
-                        "high": high,
-                        "energy": energy,
-                        "beat": beat,
-                        "bpm": bpm,
-                        "next_beat_ms": round(next_beat_ms),
-                        "source": "linux",
-                        "source_ts_ms": round(now * 1000.0, 2),
-                        "seq": seq,
-                        "session_id": session_id,
-                    })
-                )
-                msg_id += 1
-                await ws.recv()
+                results = engine.process_pcm_s16le(raw, timestamp_sec=now)
+                for res in results:
+                    if not (res.beat or res.downbeat or (now - last_send_ts) >= min_send_interval):
+                        continue
+                    last_send_ts = now
+                    seq += 1
+                    await ws.send(
+                        json.dumps({
+                            "id": msg_id,
+                            "type": "ai_music_lights/audio_frame",
+                            "bass": res.bass,
+                            "mid": res.mid,
+                            "high": res.high,
+                            "energy": res.energy,
+                            "loudness": res.loudness,
+                            "spectral_centroid": res.spectral_centroid,
+                            "spectral_rolloff": res.spectral_rolloff,
+                            "dominant_chroma": res.dominant_chroma,
+                            "harmonic_change": res.harmonic_change,
+                            "section_change": res.section_change,
+                            "onset_strength": res.onset_strength,
+                            "beat": res.beat,
+                            "downbeat": res.downbeat,
+                            "beat_in_bar": res.beat_in_bar,
+                            "beat_phase": res.beat_phase,
+                            "bpm": res.bpm,
+                            "confidence": res.bpm_confidence,
+                            "next_beat_ms": res.next_beat_ms,
+                            "is_silent": res.is_silent,
+                            "source": "linux",
+                            "source_ts_ms": round(now * 1000.0, 2),
+                            "seq": seq,
+                            "session_id": session_id,
+                        })
+                    )
+                    msg_id += 1
+                    await ws.recv()
     finally:
         proc.terminate()
         try:

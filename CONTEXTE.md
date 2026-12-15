@@ -1,11 +1,12 @@
 # LumenForge — Passation & Suivi de Projet (CONTEXTE.md)
 
 - **Dépôt local :** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`)
-- **Branche active :** `feat/nextgen-phase1-foundation` (créée depuis `main` @ `1c5ede1`)
-- **Tag & Archive de secours (v2.0.0) :**
-  - Tag Git local : `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
+- **Branche active :** `feat/nextgen-phases-2-4` (créée depuis `checkpoint/phase1-foundation` @ `b6b1633`; `main` @ `1c5ede1` intact)
+- **Tags & Archive de secours :**
+  - `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
+  - `checkpoint/phase1-foundation` (`b6b1633`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.1.0-dev` (Phase 1 — Foundation complétée hors-ligne, en attente de validation Maître avant merge dans `main` / déploiement `nixcenter`).
+- **Version courante :** `2.2.0-dev` (Phase 2 — Audio Intelligence complétée hors-ligne; en cours vers Phases 3 et 4 avant arrêt à l'entrée de Phase 5)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -27,7 +28,13 @@
    - `python3 benchmarks/run_baseline.py` : 0% perte de beats à 25 Hz, 0% livraison de commandes périmées sous contention, <= 2.5 Hz plafond photosensible, 0 écriture Recorder volatile.
    - **Limitation restante :** aucune validation sur matériel réel Matter / `nixcenter` effectuée à ce stade (statut matériel réel : `UNKNOWN`).
 
+4. **Phase 2 — Audio Intelligence (`v2.2.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**
+   - `lumen_dsp.py` + `www/lumen-dsp-core.js` + `www/lumen-dsp-worklet.js` : moteur DSP causal sans dépendances tierces (FFT Radix-2 + fenêtre de Hann avec tables précalculées, bancs Mel 24 bandes, SuperFlux multi-trames anti-vibrato, centroïde/rolloff/chroma/nouveauté structurelle, plancher de bruit adaptatif et détection silence `0.9 s`, autocorrélation + PLL NeuralBeat `60..190 BPM`).
+   - `audio_ws.py` + `effects.py` : extension stricte de `AudioFrame` (`beat_phase`, `downbeat`, `beat_in_bar`, `onset_strength`, `spectral_*`, `harmonic_change`, `dominant_chroma`, `section_change`, `is_silent`, `loudness`) et verrouillage sans perte des `beat` et `downbeat` sous plafond 20 Hz.
+   - `clients/linux_audio_bridge.py` + `www/ai-music-lights-card.js` : pont Linux et carte Lovelace unifiés sur `LumenDspEngine` (`AudioWorkletNode` hors thread UI avec repli automatique `AnalyserNode`).
+
 ## Prochaines étapes prioritaires
 
-1. Validation par Maître du bilan Phase 1 (merge sur `main` / test contrôlé sur `nixcenter` ou poursuite vers Phase 2).
-2. Phase 2 — Audio Intelligence (`AudioWorklet`, bancs Mel, SuperFlux causal, NeuralBeat PLL/autocorrélation et score de confiance).
+1. Phase 3 — Temporal Engine (`LumenClock`, compensation de dérive et latence multi-étapes).
+2. Phase 4 — Adaptive Rendering (`LumenRender` OKLab/OKLCH + `LumenPredict` transitions matérielles).
+3. Phase 5 — Matter Native Mode (vérification de `matterjs-server` sur `nixcenter` après accord et bascule tailnet de Maître).

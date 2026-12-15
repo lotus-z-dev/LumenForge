@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 import time
 from typing import Any
@@ -31,7 +32,30 @@ _ALLOWED_MSG_KEYS = frozenset({
     "seq",
     "session_id",
     "confidence",
+    "beat_phase",
+    "downbeat",
+    "beat_in_bar",
+    "onset_strength",
+    "spectral_centroid",
+    "spectral_rolloff",
+    "harmonic_change",
+    "dominant_chroma",
+    "section_change",
+    "is_silent",
+    "loudness",
 })
+
+
+def _validate_int_range(val: Any, lo: int, hi: int, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid {name} value")
+    try:
+        iv = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {name} value") from exc
+    if iv < lo or iv > hi:
+        raise ValueError(f"Out-of-range {name} value")
+    return iv
 
 
 def validate_audio_frame(msg: dict[str, Any], now: float | None = None) -> AudioFrame:
@@ -48,6 +72,22 @@ def validate_audio_frame(msg: dict[str, Any], now: float | None = None) -> Audio
     bpm = validate_finite_float(msg.get("bpm", 122.0), 40.0, 240.0, "bpm")
     next_beat_ms = validate_finite_float(msg.get("next_beat_ms", 0.0), 0.0, 2000.0, "next_beat_ms")
     confidence = validate_finite_float(msg.get("confidence", 0.0), 0.0, 1.0, "confidence")
+
+    beat_phase = validate_finite_float(msg.get("beat_phase", 0.0), 0.0, 1.0, "beat_phase")
+    downbeat = bool(msg.get("downbeat", False))
+    beat_in_bar = _validate_int_range(msg.get("beat_in_bar", 0), 0, 3, "beat_in_bar")
+    onset_strength = validate_finite_float(msg.get("onset_strength", 0.0), 0.0, 1.0, "onset_strength")
+    spectral_centroid = validate_finite_float(
+        msg.get("spectral_centroid", 0.0), 0.0, 1.0, "spectral_centroid"
+    )
+    spectral_rolloff = validate_finite_float(
+        msg.get("spectral_rolloff", 0.0), 0.0, 1.0, "spectral_rolloff"
+    )
+    harmonic_change = validate_finite_float(msg.get("harmonic_change", 0.0), 0.0, 1.0, "harmonic_change")
+    dominant_chroma = _validate_int_range(msg.get("dominant_chroma", 0), 0, 11, "dominant_chroma")
+    section_change = validate_finite_float(msg.get("section_change", 0.0), 0.0, 1.0, "section_change")
+    is_silent = bool(msg.get("is_silent", False))
+    loudness = validate_finite_float(msg.get("loudness", 0.0), 0.0, 1.0, "loudness")
 
     raw_source_ts = msg.get("source_ts_ms")
     source_ts_ms: float | None = None
@@ -84,11 +124,22 @@ def validate_audio_frame(msg: dict[str, Any], now: float | None = None) -> Audio
         seq=seq,
         session_id=session_id,
         confidence=confidence,
+        beat_phase=beat_phase,
+        downbeat=downbeat,
+        beat_in_bar=beat_in_bar,
+        onset_strength=onset_strength,
+        spectral_centroid=spectral_centroid,
+        spectral_rolloff=spectral_rolloff,
+        harmonic_change=harmonic_change,
+        dominant_chroma=dominant_chroma,
+        section_change=section_change,
+        is_silent=is_silent,
+        loudness=loudness,
     )
 
 
 class AudioFrameStore:
-    """In-memory rate-capped audio telemetry store with zero-loss beat latching."""
+    """In-memory rate-capped audio telemetry store with zero-loss beat & downbeat latching."""
 
     def __init__(
         self,
@@ -102,6 +153,7 @@ class AudioFrameStore:
         self._latest: AudioFrame | None = None
         self._last_accept_ts = 0.0
         self._pending_beat_until = 0.0
+        self._pending_downbeat_until = 0.0
         self._last_session_id = ""
         self._last_seq = 0
         self.accepted_frames = 0
@@ -121,28 +173,36 @@ class AudioFrameStore:
             self._last_session_id = frame.session_id
             self._last_seq = frame.seq
 
-        # Always latch beat events even if the scalar energy payload hits the 20 Hz rate cap!
+        # Always latch beat and downbeat events even if the scalar payload hits the 20 Hz rate cap.
         if frame.beat:
             self._pending_beat_until = max(self._pending_beat_until, t + self._beat_latch_ttl_sec)
             self.latched_beats += 1
+        if frame.downbeat:
+            self._pending_downbeat_until = max(
+                self._pending_downbeat_until, t + self._beat_latch_ttl_sec
+            )
 
         if (t - self._last_accept_ts) < self._min_interval:
             self.rate_dropped_frames += 1
-            if frame.beat and self._latest is not None:
-                self._latest = AudioFrame(
+            if (frame.beat or frame.downbeat) and self._latest is not None:
+                self._latest = replace(
+                    self._latest,
                     bass=max(self._latest.bass, frame.bass),
-                    mid=self._latest.mid,
-                    high=self._latest.high,
                     energy=max(self._latest.energy, frame.energy),
-                    beat=True,
+                    beat=self._latest.beat or frame.beat,
+                    downbeat=self._latest.downbeat or frame.downbeat,
                     bpm=frame.bpm,
                     next_beat_ms=frame.next_beat_ms,
+                    beat_phase=frame.beat_phase,
+                    beat_in_bar=frame.beat_in_bar,
+                    onset_strength=max(self._latest.onset_strength, frame.onset_strength),
                     source=frame.source,
                     timestamp=t,
                     source_ts_ms=frame.source_ts_ms,
                     seq=frame.seq or self._latest.seq,
                     session_id=frame.session_id or self._latest.session_id,
                     confidence=frame.confidence,
+                    is_silent=frame.is_silent,
                 )
             return False
 
@@ -154,50 +214,26 @@ class AudioFrameStore:
     def get_active_frame(
         self, now: float | None = None, *, consume_beat: bool = False
     ) -> AudioFrame | None:
-        """Return latest fresh frame (< 2.5s old), preserving latched beat events."""
+        """Return latest fresh frame (< 2.5s old), preserving latched beat & downbeat events."""
         if self._latest is None:
             return None
         t = time.monotonic() if now is None else now
         if (t - self._latest.timestamp) > self._timeout_sec:
             return None
 
-        latched = t <= self._pending_beat_until
+        latched_beat = t <= self._pending_beat_until
+        latched_downbeat = t <= self._pending_downbeat_until
         frame = self._latest
-        has_beat = latched or frame.beat
-        if has_beat and not frame.beat:
-            frame = AudioFrame(
-                bass=frame.bass,
-                mid=frame.mid,
-                high=frame.high,
-                energy=frame.energy,
-                beat=True,
-                bpm=frame.bpm,
-                next_beat_ms=frame.next_beat_ms,
-                source=frame.source,
-                timestamp=frame.timestamp,
-                source_ts_ms=frame.source_ts_ms,
-                seq=frame.seq,
-                session_id=frame.session_id,
-                confidence=frame.confidence,
-            )
-        if consume_beat and has_beat:
+        has_beat = latched_beat or frame.beat
+        has_downbeat = latched_downbeat or frame.downbeat
+        if (has_beat and not frame.beat) or (has_downbeat and not frame.downbeat):
+            frame = replace(frame, beat=has_beat, downbeat=has_downbeat)
+
+        if consume_beat and (has_beat or has_downbeat):
             self._pending_beat_until = 0.0
-            if self._latest.beat:
-                self._latest = AudioFrame(
-                    bass=self._latest.bass,
-                    mid=self._latest.mid,
-                    high=self._latest.high,
-                    energy=self._latest.energy,
-                    beat=False,
-                    bpm=self._latest.bpm,
-                    next_beat_ms=self._latest.next_beat_ms,
-                    source=self._latest.source,
-                    timestamp=self._latest.timestamp,
-                    source_ts_ms=self._latest.source_ts_ms,
-                    seq=self._latest.seq,
-                    session_id=self._latest.session_id,
-                    confidence=self._latest.confidence,
-                )
+            self._pending_downbeat_until = 0.0
+            if self._latest.beat or self._latest.downbeat:
+                self._latest = replace(self._latest, beat=False, downbeat=False)
         return frame
 
 
@@ -233,6 +269,17 @@ def is_authorized_audio_user(connection: Any, runtime: Any) -> bool:
         vol.Optional("seq", default=0): vol.Coerce(int),
         vol.Optional("session_id", default=""): str,
         vol.Optional("confidence", default=0.0): vol.Coerce(float),
+        vol.Optional("beat_phase", default=0.0): vol.Coerce(float),
+        vol.Optional("downbeat", default=False): bool,
+        vol.Optional("beat_in_bar", default=0): vol.Coerce(int),
+        vol.Optional("onset_strength", default=0.0): vol.Coerce(float),
+        vol.Optional("spectral_centroid", default=0.0): vol.Coerce(float),
+        vol.Optional("spectral_rolloff", default=0.0): vol.Coerce(float),
+        vol.Optional("harmonic_change", default=0.0): vol.Coerce(float),
+        vol.Optional("dominant_chroma", default=0): vol.Coerce(int),
+        vol.Optional("section_change", default=0.0): vol.Coerce(float),
+        vol.Optional("is_silent", default=False): bool,
+        vol.Optional("loudness", default=0.0): vol.Coerce(float),
     }
 )
 @callback
