@@ -171,13 +171,32 @@ from ai_music_lights.effects import (  # noqa: E402
     compute_choreography_tick,
     room_group_of,
 )
+from ai_music_lights.lumen_clock import LatencyBreakdown, LumenClock  # noqa: E402
+from ai_music_lights.lumen_dsp import LumenDspEngine  # noqa: E402
 from ai_music_lights.lumen_guard import PhotosensitiveGuard  # noqa: E402
+from ai_music_lights.lumen_predict import PredictiveTransitionOptimizer  # noqa: E402
+from ai_music_lights.lumen_render import (  # noqa: E402
+    VirtualCanvas,
+    gamut_clip_oklch,
+    hs_to_oklch,
+    hs_to_srgb,
+    interpolate_oklch,
+    oklab_delta_e,
+    oklab_to_linear_srgb,
+    oklab_to_srgb,
+    oklch_to_hs,
+    oklch_to_oklab,
+    oklch_to_xy,
+    srgb_to_oklab,
+)
 from ai_music_lights.media_watcher import inspect_media_entity  # noqa: E402
+from ai_music_lights.number import AiMusicLightsSyncOffsetNumber  # noqa: E402
 from ai_music_lights.preemption import PreemptionManager  # noqa: E402
 from ai_music_lights.scheduler import GlobalTokenBucket, MatterHyperScheduler  # noqa: E402
 from ai_music_lights.sensor import AiMusicLightsStatusSensor  # noqa: E402
 from ai_music_lights.switch import AiMusicLightsMasterSwitch  # noqa: E402
 from linux_audio_bridge import (  # noqa: E402
+    _load_lumen_dsp_engine,
     build_ws_url,
     compute_dsp_metrics,
     detect_monitor_command,
@@ -699,6 +718,296 @@ class TestMediaWatcherParsing(unittest.TestCase):
         tv = FakeState("playing", {"media_title": "Space Odyssey", "media_content_type": "movie"})
         tv_snap = inspect_media_entity("media_player.living_room_projector", tv)
         self.assertTrue(tv_snap.is_cinema)
+
+
+class TestPhase2LumenDspAndNeuralBeat(unittest.TestCase):
+    @staticmethod
+    def _synth_kick(bpm: float, sr: int = 44100, seconds: float = 8.0) -> list[float]:
+        n = int(sr * seconds)
+        period = 60.0 / bpm
+        out = [0.0] * n
+        for i in range(n):
+            pos = (i / sr) % period
+            if pos < 0.06:
+                env = math.exp(-pos * 45.0)
+                freq = 55.0 + 95.0 * math.exp(-pos * 60.0)
+                out[i] = 0.85 * env * math.sin(2.0 * math.pi * freq * pos)
+        return out
+
+    def test_neuralbeat_locks_120_and_140_bpm_and_decays_on_silence(self) -> None:
+        for target_bpm in (120.0, 140.0):
+            eng = LumenDspEngine(sample_rate=44100, fft_size=1024, hop_size=512)
+            res = eng.process_samples(self._synth_kick(target_bpm))
+            self.assertGreater(len(res), 100)
+            last = res[-1]
+            self.assertAlmostEqual(last.bpm, target_bpm, delta=3.0)
+            self.assertGreaterEqual(last.bpm_confidence, 0.50)
+            self.assertFalse(last.is_silent)
+
+        sil_res = eng.process_samples([0.0] * int(44100 * 1.5))
+        self.assertTrue(sil_res[-1].is_silent)
+        self.assertLess(sil_res[-1].bpm_confidence, 0.1)
+
+    def test_superflux_vibrato_immunity_zero_false_beats(self) -> None:
+        sr = 44100
+        eng = LumenDspEngine(sample_rate=sr, fft_size=1024, hop_size=512)
+        phase = 0.0
+        vib: list[float] = []
+        for i in range(int(sr * 4.0)):
+            t = i / sr
+            inst_f = 440.0 + 18.0 * math.sin(2.0 * math.pi * 6.0 * t)
+            phase += 2.0 * math.pi * inst_f / sr
+            vib.append(0.4 * math.sin(phase))
+        res = eng.process_samples(vib)
+        false_beats = sum(1 for r in res[20:] if r.beat)
+        self.assertEqual(false_beats, 0)
+
+    def test_audio_ws_validates_phase2_fields_and_latches_downbeat(self) -> None:
+        store = AudioFrameStore(max_hz=20.0, timeout_sec=2.5)
+        self.assertTrue(
+            store.ingest(
+                {
+                    "bass": 0.9,
+                    "mid": 0.4,
+                    "high": 0.2,
+                    "energy": 0.7,
+                    "beat": True,
+                    "downbeat": True,
+                    "beat_in_bar": 0,
+                    "beat_phase": 0.02,
+                    "onset_strength": 0.85,
+                    "spectral_centroid": 0.22,
+                    "spectral_rolloff": 0.48,
+                    "harmonic_change": 0.31,
+                    "dominant_chroma": 7,
+                    "section_change": 0.15,
+                    "is_silent": False,
+                    "loudness": 0.8,
+                    "bpm": 128.0,
+                    "confidence": 0.92,
+                    "source": "linux",
+                    "session_id": "s_phase2",
+                    "seq": 1,
+                },
+                now=100.0,
+            )
+        )
+        # Immediate non-beat packet inside 50ms cap is rate-dropped, then beat packet latches downbeat too
+        self.assertFalse(
+            store.ingest(
+                {"bass": 0.1, "mid": 0.1, "high": 0.1, "energy": 0.1, "beat": False, "source": "linux", "session_id": "s_phase2", "seq": 2},
+                now=100.01,
+            )
+        )
+        active = store.get_active_frame(now=100.02, consume_beat=True)
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertTrue(active.beat)
+        self.assertTrue(active.downbeat)
+        self.assertEqual(active.dominant_chroma, 7)
+
+        with self.assertRaises(ValueError):
+            validate_audio_frame({"bass": 0.5, "mid": 0.5, "high": 0.5, "dominant_chroma": 15})
+        with self.assertRaises(ValueError):
+            validate_audio_frame({"bass": 0.5, "mid": 0.5, "high": 0.5, "unknown_field": 1})
+
+        loaded_cls = _load_lumen_dsp_engine()
+        self.assertIsNotNone(loaded_cls)
+
+
+class TestPhase3LumenClock(unittest.TestCase):
+    def test_ntp_min_delay_offset_drift_and_reset_resilience(self) -> None:
+        clock = LumenClock(user_sync_offset_ms=0.0, max_late_ms=250.0, discontinuity_ms=500.0)
+        # True sender clock runs +420.0 ms behind HA monotonic, +40 ppm drift, +/- 15 ms jitter
+        true_offset = 420.0
+        for step in range(40):
+            src_ms = step * 100.0
+            jitter_ms = (step % 7) * 5.0  # non-negative network delay 0..30 ms (+15 ms avg +/-15 ms)
+            drift_ms = src_ms * 40e-6
+            rx_ms = src_ms + true_offset + drift_ms + jitter_ms
+            frame = AudioFrame(
+                bass=0.6,
+                energy=0.6,
+                beat=(step % 5 == 0),
+                bpm=120.0,
+                confidence=0.9,
+                source="tab",
+                timestamp=rx_ms / 1000.0,
+                source_ts_ms=src_ms,
+                seq=step + 1,
+                session_id="clk_sess_1",
+            )
+            self.assertTrue(clock.ingest_audio(frame, now_monotonic=rx_ms / 1000.0))
+
+        snap = clock.get_snapshot(now_monotonic=5.0)
+        self.assertTrue(snap.is_synced)
+        self.assertAlmostEqual(snap.clock_offset_ms, true_offset, delta=6.0)
+
+        # Late packet (> 250ms older than expected) must be dropped cleanly
+        late_rx_s = (4000.0 + true_offset + 320.0) / 1000.0
+        late_frame = AudioFrame(
+            bass=0.8,
+            energy=0.8,
+            beat=True,
+            bpm=120.0,
+            confidence=0.9,
+            source="tab",
+            timestamp=late_rx_s,
+            source_ts_ms=4000.0,
+            seq=41,
+            session_id="clk_sess_1",
+        )
+        self.assertFalse(clock.ingest_audio(late_frame, now_monotonic=late_rx_s))
+        self.assertGreaterEqual(clock.get_snapshot(late_rx_s).late_events_dropped, 1)
+
+        # Sudden >500ms discontinuity must trigger clean sync reset
+        jump_rx_s = 12.0
+        jump_frame = AudioFrame(
+            bass=0.7,
+            energy=0.7,
+            beat=True,
+            bpm=124.0,
+            confidence=0.9,
+            source="tab",
+            timestamp=jump_rx_s,
+            source_ts_ms=5000.0,
+            seq=42,
+            session_id="clk_sess_1",
+        )
+        self.assertTrue(clock.ingest_audio(jump_frame, now_monotonic=jump_rx_s))
+        self.assertGreaterEqual(clock.get_snapshot(jump_rx_s).sync_resets, 1)
+
+    def test_latency_breakdown_and_sync_offset_number_bounds(self) -> None:
+        clock = LumenClock(user_sync_offset_ms=-30.0)
+        bd = clock.get_latency_breakdown(45.0)
+        self.assertIsInstance(bd, LatencyBreakdown)
+        # 11.6 + 2.0 + 8.0 + 5.0 + 45.0 + 15.0 = 86.6 ms; -30 ms = 56.6 ms
+        self.assertAlmostEqual(bd.pipeline_ms, 86.6, places=1)
+        self.assertAlmostEqual(bd.effective_lead_ms, 56.6, places=1)
+        self.assertEqual(clock.set_user_sync_offset_ms(999.0), 250.0)
+        self.assertEqual(clock.set_user_sync_offset_ms(-999.0), -250.0)
+
+        hass = FakeHass()
+        entry = types.SimpleNamespace(
+            entry_id="e_sync",
+            data={"light_entities": [], "media_entities": [], "preempt_entities": [], "sync_offset_ms": -40},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+        num = AiMusicLightsSyncOffsetNumber(rt, "e_sync")
+        self.assertEqual(num.native_value, -40.0)
+        self.assertEqual(num._attr_native_min_value, -250.0)
+        self.assertEqual(num._attr_native_max_value, 250.0)
+
+
+class TestPhase4LumenRenderAndPredict(unittest.TestCase):
+    def test_oklab_oklch_roundtrip_gamut_clipping_and_delta_e(self) -> None:
+        for h in (0.0, 60.0, 145.0, 210.0, 315.0):
+            r, g, b = hs_to_srgb(h, 95.0, 0.9)
+            lab = srgb_to_oklab(r, g, b)
+            rr, gg, bb = oklab_to_srgb(*lab)
+            self.assertAlmostEqual(r, rr, delta=0.02)
+            self.assertAlmostEqual(g, gg, delta=0.02)
+            self.assertAlmostEqual(b, bb, delta=0.02)
+
+            L, C, hh = hs_to_oklch(h, 100.0, 0.85)
+            # Out-of-gamut high chroma must clip cleanly inside [0, 1] linear sRGB
+            gl, gc, gh = gamut_clip_oklch(L, 0.45, hh)
+            lr, lg, lb = oklab_to_linear_srgb(*oklch_to_oklab(gl, gc, gh))
+            self.assertTrue(-1e-4 <= lr <= 1.0001 and -1e-4 <= lg <= 1.0001 and -1e-4 <= lb <= 1.0001)
+            hs_out = oklch_to_hs(gl, gc, gh)
+            self.assertTrue(0.0 <= hs_out[0] <= 360.0 and 0.0 <= hs_out[1] <= 100.0)
+
+        x, y = oklch_to_xy(0.7, 0.15, 220.0)
+        self.assertTrue(0.0 < x < 1.0 and 0.0 < y < 1.0)
+
+        # Shortest arc from 350 deg to 10 deg goes through 0 deg, not 180 deg!
+        _, _, h_mid = interpolate_oklch((0.7, 0.12, 350.0), (0.7, 0.12, 10.0), 0.5)
+        self.assertTrue(h_mid < 15.0 or h_mid > 345.0)
+
+        self.assertGreater(
+            oklab_delta_e(srgb_to_oklab(1.0, 0.0, 0.0), srgb_to_oklab(0.0, 1.0, 0.0)),
+            0.25,
+        )
+
+    def test_virtual_canvas_and_confidence_gated_fallback(self) -> None:
+        vc = VirtualCanvas(TEST_LIGHTS)
+        self.assertEqual(len(vc.nodes), len(TEST_LIGHTS))
+
+        plan = classify_track_deterministic("Track", "Artist", "music", TEST_LIGHTS)
+        uncertain_audio = AudioFrame(
+            bass=0.3,
+            mid=0.4,
+            high=0.2,
+            energy=0.35,
+            beat=False,
+            bpm=120.0,
+            next_beat_ms=300.0,
+            confidence=0.10,
+            onset_strength=0.10,
+            is_silent=False,
+            source="tab",
+        )
+        targets, _, _ = compute_choreography_tick(
+            TEST_LIGHTS,
+            "hyper_strobe",
+            "ai_auto",
+            plan,
+            uncertain_audio,
+            step_idx=0,
+            elapsed_sec=2.0,
+        )
+        self.assertTrue(all((not t.is_fast_effect and t.transition_sec >= 0.6) for t in targets))
+
+        silent_audio = AudioFrame(is_silent=True, source="tab", confidence=0.9)
+        s_targets, _, _ = compute_choreography_tick(
+            TEST_LIGHTS,
+            "spatial_strobe",
+            "ai_auto",
+            plan,
+            silent_audio,
+            step_idx=0,
+            elapsed_sec=3.0,
+        )
+        self.assertTrue(all((not t.is_fast_effect and t.transition_sec >= 0.8) for t in s_targets))
+
+    def test_predictive_optimizer_suppresses_imperceptible_and_quantizes_transitions(self) -> None:
+        opt = PredictiveTransitionOptimizer(delta_e_threshold=0.015, min_brightness_delta_pct=2)
+        t1 = opt.optimize_target("light.a", (200.0, 90.0), 80, 0.84, now=10.0)
+        self.assertFalse(t1.suppressed)
+        self.assertEqual(t1.transition_sec, 0.8)
+
+        # Tiny sub-threshold jitter should be suppressed
+        t2 = opt.optimize_target("light.a", (200.2, 90.0), 80, 0.84, now=10.1)
+        self.assertTrue(t2.suppressed)
+
+        # Noticeable shift or beat accent passes through
+        t3 = opt.optimize_target("light.a", (40.0, 95.0), 80, 0.5, now=10.2)
+        self.assertFalse(t3.suppressed)
+
+    def test_photosensitive_guard_cannot_be_bypassed_by_new_effects(self) -> None:
+        guard = PhotosensitiveGuard(max_flash_hz=2.5)
+        plan = classify_track_deterministic("EDM Bang", "DJ", "music", TEST_LIGHTS)
+        high_contrast = 0
+        prev_b = 100
+        audio = AudioFrame(bass=0.95, energy=0.95, beat=True, bpm=170.0, confidence=0.95, source="tab")
+        for i in range(40):
+            targets, _, _ = compute_choreography_tick(
+                TEST_LIGHTS,
+                "electronic",
+                "ai_auto",
+                plan,
+                audio,
+                step_idx=i,
+                elapsed_sec=i * 0.1,
+                intensity_pct=100.0,
+            )
+            res = guard.enforce(TEST_LIGHTS[0], 100 if i % 2 == 0 else 1, 0.0, prev_brightness_pct=prev_b, now=i * 0.1)
+            if abs(res.brightness_pct - prev_b) >= 25 and res.transition_sec < 0.25:
+                high_contrast += 1
+            prev_b = res.brightness_pct
+            self.assertEqual(len(targets), len(TEST_LIGHTS))
+        self.assertLessEqual(high_contrast / 4.0, 2.5)
 
 
 if __name__ == "__main__":

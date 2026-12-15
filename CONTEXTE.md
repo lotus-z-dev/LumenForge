@@ -24,10 +24,11 @@
    - `__init__.py` + `sensor.py`/`switch.py`/`select.py`/`number.py` : boucle à échéance monotone anti-dérive, suppression des attributs volatils sur `sensor.ai_music_lights_status` et déduplication des écritures d'état (0 écriture Recorder volatile en régime permanent).
    - `effects.py` + `media_watcher.py` + `www/ai-music-lights-card.js` : suppression des noms de pièces personnels et `entity_id` codés en dur, découverte dynamique des entités, calcul de bins adapté au `sampleRate` réel, vrai Spectral Flux multi-bins, bannière d'erreur explicite.
 
-3. **Validation & Baseline (`SIMULATED_OFFLINE` uniquement) :**
-   - `python3 -m unittest discover -s tests -v` : 19/19 PASS.
-   - `node --check www/ai-music-lights-card.js` + `node --test tests/test_card_dsp.mjs` : 3/3 PASS.
-   - `python3 benchmarks/run_baseline.py` : 0% perte de beats à 25 Hz, 0% livraison de commandes périmées sous contention, <= 2.5 Hz plafond photosensible, 0 écriture Recorder volatile.
+3. **Validation & Baseline (`SIMULATED_OFFLINE` uniquement — Phases 1 à 4) :**
+   - `python3 -m unittest discover -s tests -v` : 28/28 PASS.
+   - `node --check` sur `www/{lumen-dsp-core,lumen-dsp-worklet,ai-music-lights-card}.js` : PASS.
+   - `node --test tests/test_card_dsp.mjs` : 4/4 PASS (parité Python/JS confirmée).
+   - `python3 benchmarks/run_baseline.py` (`benchmarks/results/phase1_4_baseline_simulated.{json,csv,md}`) : 0% perte de beats à 25 Hz, 0% livraison de commandes périmées, 1.75 Hz <= 2.5 Hz plafond photosensible, 0 écriture Recorder volatile, `lumen_dsp_120bpm` à 1.087 ms/hop (`0.2 BPM` d'erreur, 0 faux beats vibrato), `lumen_clock_jitter` à `0.5 ms` d'erreur d'écart, `75.8%` de suppression prédictive imperceptible.
    - **Limitation restante :** aucune validation sur matériel réel Matter / `nixcenter` effectuée à ce stade (statut matériel réel : `UNKNOWN`).
 
 4. **Phase 2 — Audio Intelligence (`v2.2.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**

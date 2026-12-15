@@ -1,10 +1,27 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import {
   computeSpectrumFeatures,
   discoverLumenForgeEntities,
   hzToBin,
 } from "../www/ai-music-lights-card.js";
+import { LumenDspEngine } from "../www/lumen-dsp-core.js";
+
+function makeSynthKick(bpm, sr = 44100, seconds = 8.0) {
+  const n = Math.floor(sr * seconds);
+  const period = 60.0 / bpm;
+  const s = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const pos = (i / sr) % period;
+    if (pos < 0.06) {
+      const env = Math.exp(-pos * 45.0);
+      const freq = 55.0 + 95.0 * Math.exp(-pos * 60.0);
+      s[i] = 0.85 * env * Math.sin(2.0 * Math.PI * freq * pos);
+    }
+  }
+  return s;
+}
 
 test("hzToBin adapts accurately across 44.1kHz, 48kHz, and 96kHz sample rates", () => {
   assert.equal(hzToBin(1000, 48000, 2048), 43);
@@ -38,7 +55,7 @@ test("computeSpectrumFeatures separates bass/high bands and computes multi-bin s
   assert.ok(f3.flux > 0, "high-frequency transient must register in multi-bin spectral flux");
 });
 
-test("discoverLumenForgeEntities finds entities dynamically and honors overrides", () => {
+test("discoverLumenForgeEntities finds entities dynamically including sync_offset_number and honors overrides", () => {
   const states = {
     "switch.lumenforge_master": { state: "on", attributes: {} },
     "switch.lumenforge_live_show_mode": { state: "off", attributes: {} },
@@ -48,6 +65,7 @@ test("discoverLumenForgeEntities finds entities dynamically and honors overrides
     "number.lumenforge_intensity": { state: "90", attributes: {} },
     "number.lumenforge_speed": { state: "1.2", attributes: {} },
     "number.lumenforge_matter_budget": { state: "28", attributes: {} },
+    "number.lumenforge_music_sync_offset": { state: "0", attributes: {} },
     "sensor.custom_music_status": {
       state: "idle",
       attributes: { ai_backend: "deterministic_local", security_preempted: false },
@@ -62,8 +80,64 @@ test("discoverLumenForgeEntities finds entities dynamically and honors overrides
   assert.equal(found.intensity_number, "number.lumenforge_intensity");
   assert.equal(found.speed_number, "number.lumenforge_speed");
   assert.equal(found.budget_number, "number.lumenforge_matter_budget");
+  assert.equal(found.sync_offset_number, "number.lumenforge_music_sync_offset");
   assert.equal(found.status_sensor, "sensor.custom_music_status");
 
   const overridden = discoverLumenForgeEntities(states, { master_switch: "switch.my_override" });
   assert.equal(overridden.master_switch, "switch.my_override");
+});
+
+test("LumenDspEngine JS tracks 120/140 BPM, suppresses FM vibrato, detects silence, and matches Python", () => {
+  for (const targetBpm of [120, 140]) {
+    const eng = new LumenDspEngine({ sampleRate: 44100 });
+    const res = eng.processSamples(makeSynthKick(targetBpm));
+    const last = res[res.length - 1];
+    assert.ok(Math.abs(last.bpm - targetBpm) <= 3.0, `Expected ${targetBpm}, got ${last.bpm}`);
+    assert.ok(last.bpm_confidence >= 0.5, `Expected conf >= 0.5, got ${last.bpm_confidence}`);
+    assert.equal(last.is_silent, false);
+  }
+
+  // True phase-integrated FM vibrato -> 0 false beats after initial warmup
+  const sr = 44100;
+  const vibEng = new LumenDspEngine({ sampleRate: sr });
+  const vib = new Float32Array(sr * 4);
+  let phase = 0;
+  for (let i = 0; i < vib.length; i++) {
+    const t = i / sr;
+    const f = 440 + 18 * Math.sin(2 * Math.PI * 6 * t);
+    phase += (2 * Math.PI * f) / sr;
+    vib[i] = 0.4 * Math.sin(phase);
+  }
+  const vibRes = vibEng.processSamples(vib);
+  const falseBeats = vibRes.slice(20).filter((r) => r.beat).length;
+  assert.equal(falseBeats, 0);
+
+  // Silence hysteresis -> is_silent true & confidence decays < 0.1
+  const silEng = new LumenDspEngine({ sampleRate: sr });
+  silEng.processSamples(makeSynthKick(120, sr, 4.0));
+  const silRes = silEng.processSamples(new Float32Array(sr * 1.5));
+  const silLast = silRes[silRes.length - 1];
+  assert.equal(silLast.is_silent, true);
+  assert.ok(silLast.bpm_confidence < 0.1);
+
+  // Algorithmic parity against Python LumenDspEngine on identical 120 BPM track
+  const pyOut = JSON.parse(
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        "import json, math, sys; sys.path.insert(0, 'custom_components/ai_music_lights'); "
+          + "from lumen_dsp import LumenDspEngine; sr=44100; n=int(sr*6.0); per=0.5; "
+          + "sig=[0.85*math.exp(-((i/sr)%per)*45.0)*math.sin(2*math.pi*(55.0+95.0*math.exp(-((i/sr)%per)*60.0))*((i/sr)%per)) if ((i/sr)%per)<0.06 else 0.0 for i in range(n)]; "
+          + "r=LumenDspEngine(sr).process_samples(sig)[-1]; "
+          + "print(json.dumps({'bpm':r.bpm,'conf':r.bpm_confidence,'energy':r.energy}))",
+      ],
+      { cwd: new URL("..", import.meta.url).pathname, encoding: "utf8" }
+    )
+  );
+  const jsRes = new LumenDspEngine({ sampleRate: sr }).processSamples(makeSynthKick(120, sr, 6.0));
+  const jsLast = jsRes[jsRes.length - 1];
+  assert.ok(Math.abs(jsLast.bpm - pyOut.bpm) <= 0.5, `JS=${jsLast.bpm} vs Py=${pyOut.bpm}`);
+  assert.ok(Math.abs(jsLast.bpm_confidence - pyOut.conf) <= 0.05);
+  assert.ok(Math.abs(jsLast.energy - pyOut.energy) <= 0.02);
 });

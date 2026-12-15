@@ -12,6 +12,7 @@ import asyncio
 import csv
 from datetime import datetime, timezone
 import json
+import math
 import pathlib
 import statistics
 import sys
@@ -27,8 +28,11 @@ sys.path.insert(0, str(TESTS_DIR))
 import test_ai_music_lights as t  # noqa: E402
 from ai_music_lights import AiMusicLightsRuntime  # noqa: E402
 from ai_music_lights.audio_ws import AudioFrameStore  # noqa: E402
-from ai_music_lights.effects import classify_track_deterministic, compute_choreography_tick  # noqa: E402
+from ai_music_lights.effects import AudioFrame, classify_track_deterministic, compute_choreography_tick  # noqa: E402
+from ai_music_lights.lumen_clock import LumenClock  # noqa: E402
+from ai_music_lights.lumen_dsp import LumenDspEngine  # noqa: E402
 from ai_music_lights.lumen_guard import PhotosensitiveGuard  # noqa: E402
+from ai_music_lights.lumen_predict import PredictiveTransitionOptimizer  # noqa: E402
 from ai_music_lights.scheduler import MatterHyperScheduler  # noqa: E402
 from ai_music_lights.sensor import AiMusicLightsStatusSensor  # noqa: E402
 
@@ -209,6 +213,77 @@ def _bench_recorder_writes() -> dict[str, object]:
     }
 
 
+def _bench_lumen_dsp() -> dict[str, object]:
+    sr = 44100
+    n = int(sr * 8.0)
+    period = 0.5  # 120 BPM
+    samples = [
+        (0.85 * math.exp(-((i / sr) % period) * 45.0) * math.sin(2.0 * math.pi * (55.0 + 95.0 * math.exp(-((i / sr) % period) * 60.0)) * ((i / sr) % period)))
+        if ((i / sr) % period) < 0.06
+        else 0.0
+        for i in range(n)
+    ]
+    eng = LumenDspEngine(sample_rate=sr, fft_size=1024, hop_size=512)
+    t0 = time.perf_counter()
+    res = eng.process_samples(samples)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    last = res[-1]
+
+    # Phase-integrated vibrato false beat check
+    vib_eng = LumenDspEngine(sample_rate=sr, fft_size=1024, hop_size=512)
+    phase = 0.0
+    vib = []
+    for i in range(int(sr * 4.0)):
+        inst_f = 440.0 + 18.0 * math.sin(2.0 * math.pi * 6.0 * (i / sr))
+        phase += 2.0 * math.pi * inst_f / sr
+        vib.append(0.4 * math.sin(phase))
+    vib_res = vib_eng.process_samples(vib)
+    false_beats = sum(1 for r in vib_res[20:] if r.beat)
+    return {
+        "hops": len(res),
+        "total_ms": round(elapsed_ms, 2),
+        "ms_per_hop": round(elapsed_ms / max(1, len(res)), 3),
+        "est_bpm": last.bpm,
+        "bpm_error": round(abs(last.bpm - 120.0), 2),
+        "bpm_confidence": last.bpm_confidence,
+        "vibrato_false_beats": false_beats,
+    }
+
+
+def _bench_lumen_clock() -> dict[str, object]:
+    clock = LumenClock(user_sync_offset_ms=0.0)
+    true_offset = 350.0
+    for step in range(40):
+        src_ms = step * 100.0
+        jitter_ms = (step % 7) * 5.0  # 0..30 ms (+15 ms center +/- 15 ms jitter)
+        rx_ms = src_ms + true_offset + jitter_ms
+        clock.ingest_audio(
+            AudioFrame(bass=0.7, energy=0.7, beat=(step % 5 == 0), bpm=120.0, confidence=0.9, source="tab", timestamp=rx_ms / 1000.0, source_ts_ms=src_ms, seq=step + 1, session_id="clk_bench"),
+            now_monotonic=rx_ms / 1000.0,
+        )
+    snap = clock.get_snapshot(now_monotonic=4.5)
+    return {
+        "true_offset_ms": true_offset,
+        "estimated_offset_ms": snap.clock_offset_ms,
+        "offset_error_ms": round(abs(snap.clock_offset_ms - true_offset), 2),
+        "drift_ppm": snap.clock_drift_ppm,
+    }
+
+
+def _bench_lumen_predict() -> dict[str, object]:
+    opt = PredictiveTransitionOptimizer(delta_e_threshold=0.015, min_brightness_delta_pct=2)
+    for i in range(120):
+        # Mix steady low-motion frames (micro-jitter) with periodic musical changes
+        if i % 4 == 0:
+            hue = (180.0 + i * 3.0) % 360.0
+            bri = 82
+        else:
+            hue = (180.0 + (i // 4) * 12.0 + 0.15) % 360.0
+            bri = 82
+        opt.optimize_target("light.sim_0", (hue, 92.0), bri, 0.8, now=10.0 + i * 0.05)
+    return opt.get_telemetry()
+
+
 def main() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -219,10 +294,13 @@ def main() -> int:
     hetero = asyncio.run(_bench_scheduler_heterogeneous())
     guard = _bench_photosensitive_guard()
     recorder = _bench_recorder_writes()
+    dsp = _bench_lumen_dsp()
+    clock = _bench_lumen_clock()
+    predict = _bench_lumen_predict()
 
     report = {
         "benchmark_type": "SIMULATED_OFFLINE_HARNESS_NOT_REAL_HARDWARE",
-        "phase": "Phase 1 — Foundation (v2.1.0-dev)",
+        "phase": "Phases 1-4 (v2.4.0-dev)",
         "generated_utc": ts,
         "metrics": {
             "choreography_cpu": cpu,
@@ -231,12 +309,15 @@ def main() -> int:
             "scheduler_heterogeneous_1x350ms": hetero,
             "photosensitive_guard": guard,
             "recorder_churn": recorder,
+            "lumen_dsp_120bpm": dsp,
+            "lumen_clock_jitter": clock,
+            "lumen_predict_savings": predict,
         },
     }
 
-    json_path = RESULTS_DIR / "phase1_baseline_simulated.json"
-    csv_path = RESULTS_DIR / "phase1_baseline_simulated.csv"
-    md_path = RESULTS_DIR / "phase1_baseline_simulated.md"
+    json_path = RESULTS_DIR / "phase1_4_baseline_simulated.json"
+    csv_path = RESULTS_DIR / "phase1_4_baseline_simulated.csv"
+    md_path = RESULTS_DIR / "phase1_4_baseline_simulated.md"
 
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
@@ -249,19 +330,24 @@ def main() -> int:
         ("photosensitive_high_contrast_hz", "10.0 (unbounded)", str(guard["observed_high_contrast_hz"]), "Hz", "SIMULATED"),
         ("volatile_recorder_writes_100_ticks", "up to 100", str(recorder["volatile_writes_after_init"]), "writes", "SIMULATED"),
         ("choreography_1000_ticks_ms", "46.23", str(cpu["total_ms"]), "ms", "SIMULATED"),
+        ("lumen_dsp_ms_per_hop", "n/a", str(dsp["ms_per_hop"]), "ms", "SIMULATED"),
+        ("lumen_dsp_120bpm_error", "n/a", str(dsp["bpm_error"]), "BPM", "SIMULATED"),
+        ("lumen_dsp_vibrato_false_beats", "n/a", str(dsp["vibrato_false_beats"]), "beats", "SIMULATED"),
+        ("lumen_clock_offset_error_ms", "n/a", str(clock["offset_error_ms"]), "ms", "SIMULATED"),
+        ("lumen_predict_suppression_pct", "0.0", str(predict["suppression_pct"]), "%", "SIMULATED"),
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["metric", "v2_0_0_baseline", "phase1_measured", "unit", "evidence_tier"])
+        writer.writerow(["metric", "v2_0_0_baseline", "phase1_4_measured", "unit", "evidence_tier"])
         writer.writerows(rows)
 
     md_lines = [
-        "# LumenForge Phase 1 Simulated Baseline Report",
+        "# LumenForge Phases 1-4 Simulated Baseline Report",
         "",
         f"- **Generated (UTC):** {ts}",
         "- **Evidence Tier:** `SIMULATED_OFFLINE_HARNESS_NOT_REAL_HARDWARE`",
         "",
-        "| Metric | v2.0.0 Baseline | Phase 1 Measured | Unit |",
+        "| Metric | v2.0.0 Baseline | Phases 1-4 Measured | Unit |",
         "| :--- | :--- | :--- | :--- |",
     ]
     for m, b, p, u, _ in rows:
@@ -278,6 +364,9 @@ def main() -> int:
     assert contention["stale_command_delivered"] == 0, "Stale command was delivered under contention"
     assert guard["observed_high_contrast_hz"] <= 2.5, "Photosensitive guard exceeded 2.5 Hz ceiling"
     assert recorder["volatile_writes_after_init"] == 0, "Unexpected volatile Recorder writes"
+    assert dsp["bpm_error"] <= 3.0 and dsp["vibrato_false_beats"] == 0
+    assert clock["offset_error_ms"] <= 6.0
+    assert predict["suppression_pct"] >= 50.0
     return 0
 
 
