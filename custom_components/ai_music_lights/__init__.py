@@ -32,6 +32,7 @@ from .const import (
     CONF_OLLAMA_ENABLED,
     CONF_OLLAMA_MODEL,
     CONF_OLLAMA_URL,
+    CONF_PERF_PROFILE,
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    DEFAULT_PERF_PROFILE,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
     DEFAULT_TRANSPORT_MODE,
@@ -55,13 +57,16 @@ from .const import (
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
     MIN_SYNC_OFFSET_MS,
+    PERF_PROFILES,
     SIGNAL_STATE_UPDATE,
     VERSION,
 )
 from .director import AiLightingDirector
 from .effects import ChoreographyPlan, compute_choreography_tick
+from .lumen_adaptive import LumenAdaptiveGovernor, ResourceTelemetry
 from .lumen_clock import LumenClock
 from .lumen_guard import PhotosensitiveGuard
+from .lumen_hardware import HardwareProfileRegistry
 from .lumen_predict import PredictiveTransitionOptimizer
 from .matter_groupcast import MatterGroupManager
 from .matter_native import (
@@ -142,6 +147,11 @@ class AiMusicLightsRuntime:
         self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
         self.guard = PhotosensitiveGuard()
         self.predictor = PredictiveTransitionOptimizer()
+        self.hardware_registry = HardwareProfileRegistry()
+        self.perf_profile = str(cfg.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE))
+        if self.perf_profile not in PERF_PROFILES:
+            self.perf_profile = DEFAULT_PERF_PROFILE
+        self.adaptive = LumenAdaptiveGovernor(profile=self.perf_profile)
         self.matter_bridge = MatterNativeBridge(
             self.light_entities,
             ws_url=str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL)),
@@ -371,6 +381,10 @@ class AiMusicLightsRuntime:
         self.sync_offset_ms = self.clock.set_user_sync_offset_ms(offset_ms)
         self._notify_ui(force=True)
 
+    def set_perf_profile(self, profile: str) -> None:
+        self.perf_profile = self.adaptive.set_profile(profile)
+        self._notify_ui(force=True)
+
     async def async_calibrate(self) -> dict[str, Any]:
         async with self._state_lock:
             if self.preemption.is_preempted():
@@ -572,6 +586,14 @@ class AiMusicLightsRuntime:
     def get_telemetry_snapshot(self) -> dict[str, Any]:
         sched = self.scheduler.get_telemetry()
         audio = self.audio_store.get_active_frame()
+        decision = self.adaptive.evaluate(
+            ResourceTelemetry(
+                matter_p95_ms=sched.get("ha_call_latency_p95_ms", 40.0),
+                ha_available=True,
+                matter_available=self._status_label != "preempted_by_security",
+                is_active=self.enabled and self._status_label != "idle",
+            )
+        )
         return {
             "status": self._status_label,
             "enabled": self.enabled,
@@ -580,11 +602,21 @@ class AiMusicLightsRuntime:
             "palette": self.palette_name,
             "intensity_pct": self.intensity_pct,
             "speed_mult": self.speed_mult,
+            "perf_profile": self.perf_profile,
             "sync_offset_ms": self.sync_offset_ms,
             "clock": self.clock.get_telemetry(),
             "render_optimizer": self.predictor.get_telemetry(),
             "matter_native": self.matter_bridge.get_telemetry(),
             "groupcast": self.group_manager.get_telemetry(),
+            "adaptive": {
+                "profile": decision.profile,
+                "tick_scale": decision.tick_scale,
+                "suspend_ollama": decision.suspend_ollama,
+                "degradation_level": decision.degradation_level,
+                "reason": decision.reason,
+                "security_intact": decision.security_intact,
+            },
+            "hardware_profiles": len(self.hardware_registry.get_compatibility_matrix()),
             "mood": self._active_plan.mood,
             "bpm": round(audio.bpm, 1) if audio else None,
             "tempo_hint_bpm": round(self._active_plan.bpm, 1),
@@ -595,6 +627,33 @@ class AiMusicLightsRuntime:
             "security_preempted": self.preemption.is_preempted(),
             "preemption_reason": self.preemption.preemption_reason,
             **sched,
+        }
+
+    def get_anonymized_diagnostics(self) -> dict[str, Any]:
+        """Return anonymized local compatibility matrix and redacted telemetry for manual export."""
+        snap = self.get_telemetry_snapshot()
+        redacted_bulbs = [
+            {
+                "mode": b.get("mode"),
+                "available": b.get("available"),
+                "p50_ms": b.get("p50_ms"),
+                "p95_ms": b.get("p95_ms"),
+                "jitter_ms": b.get("jitter_ms"),
+                "circuit_open": b.get("circuit_open"),
+            }
+            for b in snap.get("bulbs", [])
+        ]
+        return {
+            "version": VERSION,
+            "hardware_compatibility_json": self.hardware_registry.export_anonymized_json(),
+            "summary": {
+                "effect": snap["effect"],
+                "perf_profile": snap["perf_profile"],
+                "actual_tx_rate_hz": snap.get("actual_tx_rate_hz"),
+                "delta_savings_pct": snap.get("delta_savings_pct"),
+                "matter_native_mode": snap["matter_native"]["mode_active"],
+                "bulbs_anonymized": redacted_bulbs,
+            },
         }
 
 

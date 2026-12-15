@@ -9,7 +9,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AiMusicLightsRuntime, device_info_for_entry
-from .const import DOMAIN, EFFECTS, PALETTE_OPTIONS, SIGNAL_STATE_UPDATE
+from .const import DOMAIN, EFFECTS, PALETTE_OPTIONS, PERF_PROFILES, SIGNAL_STATE_UPDATE
 
 
 async def async_setup_entry(
@@ -22,6 +22,7 @@ async def async_setup_entry(
     async_add_entities([
         AiMusicLightsEffectSelect(runtime, entry.entry_id),
         AiMusicLightsPaletteSelect(runtime, entry.entry_id),
+        AiMusicLightsPerfProfileSelect(runtime, entry.entry_id),
     ])
 
 
@@ -75,3 +76,19 @@ class AiMusicLightsPaletteSelect(_BaseSelect):
 
     async def async_select_option(self, option: str) -> None:
         self._runtime.set_palette_name(option)
+
+
+class AiMusicLightsPerfProfileSelect(_BaseSelect):
+    """Adaptive resource/performance profile selector."""
+
+    _attr_name = "Performance Profile"
+    _attr_unique_id = "ai_music_lights_perf_profile_select"
+    _attr_icon = "mdi:tune-variant"
+    _attr_options = list(PERF_PROFILES)
+
+    @property
+    def current_option(self) -> str:
+        return self._runtime.perf_profile
+
+    async def async_select_option(self, option: str) -> None:
+        self._runtime.set_perf_profile(option)

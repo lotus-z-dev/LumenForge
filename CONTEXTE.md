@@ -10,8 +10,9 @@
   - `checkpoint/phase4-render` (`7e5335e`)
   - `checkpoint/phase5-matter-native` (`d90195d`)
   - `checkpoint/phase6-groupcast` (`3865928`)
+  - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.7.0-dev` (Phase 7 — `LumenBench` complétée hors-ligne)
+- **Version courante :** `2.8.0-dev` (Phase 8 — `LumenHardware` & `LumenAdaptive` complétées hors-ligne)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -59,7 +60,11 @@
 9. **Phase 7 — `LumenBench` (`v2.7.0-dev`, `PASS` hors-ligne simulé / optique réel `UNKNOWN`) :**
    - `benchmarks/lumen_bench.py` : comparaison reproductible des 6 architectures (HA séquentiel, v2.0.0 historique, Universal optimisé, Matter Native Unicast `batched_device_commands` avec réduction mesurée de 50.0% des invocations WS par changement double, modèle théorique Groupcast, et contraste honnête avec WLED), exports JSON/CSV/MD strictement étiquetés par niveau de preuve.
 
+10. **Phase 8 — `LumenHardware` & `LumenAdaptive` (`v2.8.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**
+    - `lumen_hardware.py` : profilage local par appareil avec invalidation automatique sur changement de firmware/FeatureMap et export JSON anonymisé manuel (`export_anonymized_json`, aucune donnée nominative, aucun upload automatique).
+    - `lumen_adaptive.py` + `select.py` (`AiMusicLightsPerfProfileSelect`) + `audio_ws.py` (`export_diagnostics` admin uniquement) : gouverneur de charge `eco`/`balanced`/`quality`/`adaptive` sacrifiant Ollama facultatif en premier sous pression sans jamais désactiver la sécurité.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 8 — `LumenHardware` & `LumenAdaptive`.
-2. Phases 9 et 10 — `LumenStudio`, documentation bilingue vulgarisée, audit de sécurité complet et release `v3.0.0`.
+1. Phase 9 — `LumenStudio` interface 3 niveaux + assistant 11 étapes + EN/FR + accessibilité.
+2. Phase 10 — Documentation vulgarisée bilingue complète (`matter.js` à pleine capacité), packaging HACS/SBOM, audit de sécurité complet et release `v3.0.0`.

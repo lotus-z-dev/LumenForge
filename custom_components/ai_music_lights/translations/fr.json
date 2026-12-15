@@ -18,6 +18,7 @@
           "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
           "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
           "ollama_model": "Modèle Ollama local préféré",
+          "perf_profile": "Profil de performance (eco / balanced / quality / adaptive)",
           "transport_mode": "Mode de transport Matter (auto / universal / matter_native / research)",
           "matter_ws_url": "URL WebSocket optionnelle du serveur Matter local (ws://...)"
         }
@@ -49,6 +50,7 @@
           "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
           "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
           "ollama_model": "Modèle Ollama local préféré",
+          "perf_profile": "Profil de performance (eco / balanced / quality / adaptive)",
           "transport_mode": "Mode de transport Matter (auto / universal / matter_native / research)",
           "matter_ws_url": "URL WebSocket optionnelle du serveur Matter local (ws://...)"
         }

@@ -319,6 +319,22 @@ def ws_telemetry(
     connection.send_result(msg["id"], runtime.get_telemetry_snapshot())
 
 
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/export_diagnostics"})
+@callback
+def ws_export_diagnostics(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Export anonymized hardware compatibility matrix & local diagnostics (admin only, manual)."""
+    runtime = hass.data.get(DOMAIN, {}).get("runtime")
+    if runtime is None:
+        connection.send_error(msg["id"], "not_ready", "AI Music Lights runtime not active")
+        return
+    connection.send_result(msg["id"], runtime.get_anonymized_diagnostics())
+
+
 def async_register_ws_commands(hass: HomeAssistant) -> None:
     """Register WebSocket commands once per Home Assistant instance."""
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -326,4 +342,5 @@ def async_register_ws_commands(hass: HomeAssistant) -> None:
         return
     websocket_api.async_register_command(hass, ws_audio_frame)
     websocket_api.async_register_command(hass, ws_telemetry)
+    websocket_api.async_register_command(hass, ws_export_diagnostics)
     domain_data["ws_registered"] = True

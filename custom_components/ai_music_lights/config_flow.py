@@ -22,6 +22,7 @@ from .const import (
     CONF_OLLAMA_MODEL,
     CONF_OLLAMA_URL,
     CONF_PREEMPT_ENTITIES,
+    CONF_PERF_PROFILE,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
     CONF_SYNC_OFFSET_MS,
@@ -34,6 +35,7 @@ from .const import (
     DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    DEFAULT_PERF_PROFILE,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
     DEFAULT_TRANSPORT_MODE,
@@ -42,6 +44,7 @@ from .const import (
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
     MIN_SYNC_OFFSET_MS,
+    PERF_PROFILES,
     TRANSPORT_MODES,
 )
 from .director import is_safe_local_ollama_url
@@ -122,6 +125,14 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
                 default=defaults.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL),
             ): selector.TextSelector(),
             vol.Optional(
+                CONF_PERF_PROFILE,
+                default=defaults.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=list(PERF_PROFILES))
+            )
+            if hasattr(selector, "SelectSelector")
+            else vol.In(PERF_PROFILES),
+            vol.Optional(
                 CONF_TRANSPORT_MODE,
                 default=defaults.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE),
             ): selector.SelectSelector(
@@ -179,6 +190,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_OLLAMA_ENABLED: ollama_enabled,
             CONF_OLLAMA_URL: ollama_url,
             CONF_OLLAMA_MODEL: str(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+            CONF_PERF_PROFILE: str(raw.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE)).strip() or DEFAULT_PERF_PROFILE,
             CONF_TRANSPORT_MODE: str(raw.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)).strip() or DEFAULT_TRANSPORT_MODE,
             CONF_MATTER_WS_URL: (
                 str(raw.get(CONF_MATTER_WS_URL, "")).strip()

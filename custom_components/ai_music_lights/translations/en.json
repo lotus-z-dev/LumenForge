@@ -18,6 +18,7 @@
           "ollama_enabled": "Enable optional local Ollama AI palette director",
           "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
           "ollama_model": "Preferred Local Ollama Model",
+          "perf_profile": "Performance Profile (eco / balanced / quality / adaptive)",
           "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
           "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
         }
@@ -49,6 +50,7 @@
           "ollama_enabled": "Enable optional local Ollama AI palette director",
           "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
           "ollama_model": "Preferred Local Ollama Model",
+          "perf_profile": "Performance Profile (eco / balanced / quality / adaptive)",
           "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
           "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
         }
