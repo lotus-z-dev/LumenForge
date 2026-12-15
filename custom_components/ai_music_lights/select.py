@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import AiMusicLightsRuntime, device_info_for_entry
+from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for_entry
 from .const import DOMAIN, EFFECTS, PALETTE_OPTIONS, PERF_PROFILES, SIGNAL_STATE_UPDATE
 
 
@@ -59,6 +59,9 @@ class AiMusicLightsEffectSelect(_BaseSelect):
         return self._runtime.effect_mode
 
     async def async_select_option(self, option: str) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_effect_mode(option)
 
 
@@ -75,6 +78,9 @@ class AiMusicLightsPaletteSelect(_BaseSelect):
         return self._runtime.palette_name
 
     async def async_select_option(self, option: str) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_palette_name(option)
 
 
@@ -91,4 +97,7 @@ class AiMusicLightsPerfProfileSelect(_BaseSelect):
         return self._runtime.perf_profile
 
     async def async_select_option(self, option: str) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_perf_profile(option)

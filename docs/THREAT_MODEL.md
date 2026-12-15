@@ -8,4 +8,4 @@
 | **Admin token theft on shared household device** | HA administrative control | Dedicated `audio_allowed_users` allowlist; non-admin users cannot call telemetry/diagnostics/services. | Low (HA user token still must stay protected). |
 | **Audio WS spoofing / replay / flood** | Matter bridge & CPU | Per-session monotonic `seq` check, strict finite range & key validation, 20 Hz cap with beat latching. | Low. |
 | **Security alert suppressed by light show** | Physical safety / NIX-SOC visual cue | Fail-closed `PreemptionManager`, mutex lock, generation fence, in-flight RPC cancel, `StopWithOnOff`, stale-scene deletion. | Low (Do not rely on LumenForge as sole security alarm). |
-| **Photosensitive strobe hazard** | Occupant health | Centralized `PhotosensitiveGuard` (`<= 2.5 Hz` high-contrast cap) non-bypassable by effects or `quality` profile. | Low (Measured `1.75 Hz` in 10 Hz stress test). |
+| **Photosensitive strobe hazard** | Occupant health | Optional command damping for brightness and color changes. Disable the show around people sensitive to flashes. | Actual risk depends on fixtures, patterns, and environment. |

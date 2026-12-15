@@ -25,14 +25,15 @@ Most music-lighting tools treat smart bulbs like dumb Christmas lights: they sho
    - **Feature-Map Respect (`FeatureMap`):** Every commercial bulb advertises a capabilities card (`FeatureMap`). For example, commercial Wi-Fi bulbs tested live support `LevelControl` transitions (`FeatureMap = 3`) and `HueSaturation` + `XY` + `ColorTemperature` (`FeatureMap = 25`), without `EnhancedHue`. LumenForge reads those bits first and only sends commands your exact bulb actually understands natively.
    - **Delta Channel Splitting:** If only brightness pulses on a beat, LumenForge skips resending color altogether (Universal Mode compatibility + bandwidth savings).
    - **Latest-Wins Mailboxes & Slow-Bulb Isolation:** Each bulb has a 1-slot inbox popped *after* waiting for network airtime, with strict expiration deadlines. If one distant bulb takes 350 ms to answer, fast bulbs stay snappy instead of stalling the whole room.
-   - **Safety First (`PhotosensitiveGuard` & NIX-SOC Fail-Closed Preemption):** A non-bypassable ceiling (`<= 2.5 Hz` high-contrast transitions) protects against harsh strobing, and security alerts pre-empt all animations immediately (`StopWithOnOff` + fail-closed state).
+   - **NIX-SOC preemption:** Configured security alerts block choreography, interrupt local calibration and scene restoration, and request `StopWithOnOff` for connected native Matter lights.
+   - **Photosensitive Guard:** An optional limiter dampens rapid brightness and saturated color changes. Effects can still flash. Keep shows off around people sensitive to flashing lights. [Epilepsy Foundation](https://www.epilepsy.com/what-is-epilepsy/seizure-triggers/photosensitivity)
 
 ```mermaid
 flowchart LR
     A["Local Audio Source<br/>(Browser Tab / Mic / Linux Monitor)"] --> B["LumenDSP + NeuralBeat<br/>(100% RAM, Zero Cloud)"]
     B --> C["LumenClock<br/>(Offset, Drift & Stage Delays)"]
     C --> D["LumenRender + LumenPredict<br/>(OKLab/OKLCH + Delta-E Filter)"]
-    D --> E["MatterHyperScheduler<br/>(PhotosensitiveGuard <= 2.5 Hz<br/>1-Slot Mailboxes + AIMD)"]
+    D --> E["MatterHyperScheduler<br/>(Optional Photosensitive Guard<br/>1-Slot Mailboxes + AIMD)"]
     E -->|"Universal Mode"| F["Home Assistant light.turn_on"]
     E -->|"Matter Native Mode (Schema 15)"| G["matter.js / matterjs-server<br/>batched_device_commands"]
     G --> H["Commercial Matter Bulbs<br/>Hardware TransitionTime PWM"]

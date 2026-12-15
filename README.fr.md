@@ -22,7 +22,8 @@ La plupart des logiciels de « lumières musicales » crient des dizaines d'ordr
    - **Deux ordres dans une seule enveloppe (`batched_device_commands`) :** Sur `matterjs-server` Schema 14/15 (`matter.js/0.18.1`), changer la luminosité *et* la couleur coûte normalement 2 requêtes chiffrées. En mode natif, LumenForge regroupe les deux dans un **seul `InvokeRequest` atomique** (`50.0%` d'invocations WebSocket économisées en test protocolaire).
    - **Respect strict de la carte d'identité (`FeatureMap`) :** LumenForge vérifie ce que chaque ampoule supporte réellement (ex. transitions matérielles `LevelControl`, couleurs HS/XY/Température, absence d'`EnhancedHue` sur certains modèles) avant de construire ses commandes.
    - **Boîte à 1 place (« dernier gagnant ») et isolation des ampoules lentes :** Chaque ampoule a sa propre file d'attente à 1 place vidée *après* l'obtention d'un jeton réseau, avec date d'expiration. Une ampoule plus lente ne bloque jamais les autres.
-   - **Sécurité non négociable (`PhotosensitiveGuard` et préemption NIX-SOC) :** Une barrière centralisée plafonne les flashs rapides à `<= 2.5 Hz`, et en cas d'alerte de sécurité, LumenForge coupe instantanément les animations (`StopWithOnOff`, politique *fail-closed*).
+   - **Préemption NIX-SOC.** Une alerte configurée bloque les animations, interrompt la calibration et la restauration locales, et demande l’arrêt des transitions aux ampoules Matter natives connectées.
+   - **Limiteur photosensible.** Ce réglage facultatif atténue les changements rapides de luminosité et de couleur. Les effets peuvent encore clignoter. Laissez les animations éteintes en présence de personnes sensibles aux flashs. [Epilepsy Foundation](https://www.epilepsy.com/what-is-epilepsy/seizure-triggers/photosensitivity)
 
 ---
 

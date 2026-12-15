@@ -61,8 +61,11 @@ class PredictiveTransitionOptimizer:
         r, g, b = hs_to_srgb(hs_color[0], hs_color[1], v=b_clamped / 100.0)
         oklab = srgb_to_oklab(r, g, b)
 
-        # Quantize transition time to native Matter ZCL 0.1s deciseconds.
-        q_trans = round(max(0.0, min(10.0, float(transition_sec))), 1)
+        # Quantize transition time to native Matter ZCL 0.1s deciseconds (never round 0.25s down to 0.2s).
+        raw_t = max(0.0, min(10.0, float(transition_sec)))
+        q_trans = round(raw_t, 1)
+        if raw_t >= 0.25 and q_trans < 0.3:
+            q_trans = 0.3
         if q_trans >= 0.2:
             self.hardware_transitions_delegated += 1
 

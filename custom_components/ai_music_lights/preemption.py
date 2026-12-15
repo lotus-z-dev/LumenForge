@@ -43,6 +43,8 @@ class PreemptionManager:
         self._preempted_since_snapshot = False
         self._yielded = False
         self._preemption_reason = "none"
+        self._alert_generation = 0
+        self._restore_task: asyncio.Task[None] | None = None
 
     @property
     def yielded_to_security(self) -> bool:
@@ -75,13 +77,21 @@ class PreemptionManager:
 
         return (False, "none")
 
+    def _latch_alert(self) -> None:
+        if self._snapshot_active:
+            self._preempted_since_snapshot = True
+        if self._restore_task is not None and not self._restore_task.done():
+            self._restore_task.cancel()
+
     def is_preempted(self) -> bool:
         """Fail-closed check across all configured security alert entities."""
         preempted, reason = self._evaluate_entities()
+        if preempted and not self._yielded:
+            self._alert_generation += 1
         self._yielded = preempted
         self._preemption_reason = reason
-        if preempted and self._snapshot_active:
-            self._preempted_since_snapshot = True
+        if preempted:
+            self._latch_alert()
         return preempted
 
     def start(self) -> None:
@@ -92,9 +102,13 @@ class PreemptionManager:
         @callback
         def _handle_event(event: Event) -> None:
             preempted = self.is_preempted()
-            if preempted and self._snapshot_active:
-                self._preempted_since_snapshot = True
-            res = self._on_preempt_change(preempted)
+            # Preserve a short pulse even if HA has already stored the clear state.
+            new_state = event.data.get("new_state")
+            reported_clear = str(getattr(new_state, "state", "")).strip().lower() in _SAFE_CLEAR_STATES
+            if not reported_clear and not preempted:
+                self._alert_generation += 1
+                self._latch_alert()
+            res = self._on_preempt_change(preempted or not reported_clear)
             if asyncio.iscoroutine(res):
                 self._hass.async_create_task(res)
 
@@ -125,6 +139,7 @@ class PreemptionManager:
                 return not self.is_preempted()
 
             self._preempted_since_snapshot = False
+            generation = self._alert_generation
             try:
                 await asyncio.wait_for(
                     self._hass.services.async_call(
@@ -135,28 +150,33 @@ class PreemptionManager:
                     ),
                     timeout=3.0,
                 )
-                if self.is_preempted():
-                    self._preempted_since_snapshot = True
-                    try:
-                        await asyncio.wait_for(
-                            self._hass.services.async_call(
-                                "scene", "delete", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=False
-                            ),
-                            timeout=2.0,
-                        )
-                    except asyncio.TimeoutError:
-                        _LOGGER.warning("Scene delete timed out on preemption abort; continuing cleanly")
-                    self._snapshot_active = False
+                if self.is_preempted() or generation != self._alert_generation:
+                    await self._async_delete_snapshot()
                     return False
                 self._snapshot_active = True
                 return True
             except asyncio.TimeoutError:
                 _LOGGER.warning("Scene create timed out; continuing without blocking LumenForge")
                 self._snapshot_active = False
-                return not self.is_preempted()
+                await self._async_delete_snapshot()
+                return not self.is_preempted() and generation == self._alert_generation
             except Exception as exc:
                 _LOGGER.debug("Scene snapshot skipped: %s", exc)
-                return not self.is_preempted()
+                await self._async_delete_snapshot()
+                return not self.is_preempted() and generation == self._alert_generation
+
+    async def _async_delete_snapshot(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self._hass.services.async_call(
+                    "scene", "delete", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=True
+                ),
+                timeout=2.0,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.warning("Scene snapshot deletion timed out")
+        except Exception as exc:
+            _LOGGER.debug("Scene snapshot deletion skipped: %s", exc)
 
     async def async_end_session(self, *, skip_restore: bool = False) -> None:
         """Restore pre-session light states unless preempted or snapshot was invalidated."""
@@ -169,47 +189,24 @@ class PreemptionManager:
             if not had_snapshot:
                 return
 
-            scene_eid = f"scene.{SCENE_SNAPSHOT_ID}"
-            if skip_restore or was_preempted:
-                try:
-                    await asyncio.wait_for(
-                        self._hass.services.async_call(
-                            "scene", "delete", {"entity_id": scene_eid}, blocking=False
-                        ),
-                        timeout=2.0,
-                    )
-                except asyncio.TimeoutError:
-                    _LOGGER.warning("Scene delete timed out; continuing without blocking LumenForge")
-                except Exception as exc:
-                    _LOGGER.debug("Scene delete skipped: %s", exc)
-                return
-
             try:
-                if self.is_preempted():
+                if not (skip_restore or was_preempted or self.is_preempted()):
+                    self._restore_task = asyncio.create_task(asyncio.wait_for(
+                        self._hass.services.async_call(
+                            "scene", "turn_on", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=True
+                        ),
+                        timeout=3.5,
+                    ))
                     try:
-                        await asyncio.wait_for(
-                            self._hass.services.async_call(
-                                "scene", "delete", {"entity_id": scene_eid}, blocking=False
-                            ),
-                            timeout=2.0,
-                        )
-                    except asyncio.TimeoutError:
-                        _LOGGER.warning("Scene delete timed out on preemption; continuing cleanly")
-                    return
-                await asyncio.wait_for(
-                    self._hass.services.async_call(
-                        "scene", "turn_on", {"entity_id": scene_eid}, blocking=True
-                    ),
-                    timeout=3.5,
-                )
-                await asyncio.sleep(0.05)
-                await asyncio.wait_for(
-                    self._hass.services.async_call(
-                        "scene", "delete", {"entity_id": scene_eid}, blocking=False
-                    ),
-                    timeout=2.0,
-                )
+                        await self._restore_task
+                    except asyncio.CancelledError:
+                        # An alert cancels the child. A cancelled caller still unwinds normally.
+                        if asyncio.current_task().cancelling():
+                            raise
             except asyncio.TimeoutError:
                 _LOGGER.warning("Scene restore timed out; continuing without blocking LumenForge")
             except Exception as exc:
                 _LOGGER.debug("Scene restore skipped: %s", exc)
+            finally:
+                self._restore_task = None
+                await self._async_delete_snapshot()

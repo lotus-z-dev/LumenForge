@@ -1,4 +1,4 @@
-# Security Policy & Guarantees (`LumenForge v3.0.0`)
+# Security Policy & Guarantees (`LumenForge v3.3.0`)
 
 LumenForge is designed under **Zero-Trust**, **Deny by Default**, **Least Privilege**, **Fail Secure**, and **Data Minimization**.
 
@@ -14,12 +14,12 @@ LumenForge is designed under **Zero-Trust**, **Deny by Default**, **Least Privil
 3. **Fail-Closed Security Alert Preemption (NIX-SOC Compatible):**
    - If preemption entities are configured and any entity state is missing, `unknown`, `unavailable`, triggered, or incoherent, animations stop immediately (`StopWithOnOff`, generation bump, in-flight RPC cancel), and stale pre-alert light scenes are deleted rather than restored after an alert.
    - Installations without security preemption entities work normally with zero blocker.
-4. **Non-Bypassable Visual Protection (`PhotosensitiveGuard`):**
-   - Located inside `MatterHyperScheduler` immediately before dispatch, enforcing a global `<= 2.5 Hz` ceiling on high-contrast transitions regardless of effect parameters.
+4. **Optional Visual Damping.**
+   - `PhotosensitiveGuard` limits rapid brightness and color commands when enabled. Fixture behavior and the viewing environment still determine the optical output. [Epilepsy Foundation](https://www.epilepsy.com/what-is-epilepsy/seizure-triggers/photosensitivity)
 5. **Least-Privilege Auth & Matter Native Scoping:**
-   - HA service calls and telemetry/diagnostics WS commands require an administrator (`is_admin`).
-   - Non-admin streaming users must be explicitly allowlisted in `audio_allowed_users`.
-   - `MatterNativeBridge` maintains an explicit `allowed_targets` entity map and permits ONLY lighting clusters `{0x0006, 0x0008, 0x0300}` without touching controller databases or fabric keys.
+   - User-issued control actions through services or entities require an active administrator. Telemetry and diagnostics require an administrator.
+   - Non-admin streaming users must be explicitly allowlisted by user ID in `audio_allowed_users`.
+   - `MatterNativeBridge` maintains an explicit `allowed_targets` entity map and permits a fixed set of LevelControl and ColorControl commands without touching controller databases or fabric keys.
 6. **SSRF & Prompt-Injection Defense:**
    - Optional local Ollama AI integration defaults to `disabled` (`False`), validates DNS resolution against loopback/local container IPs, disables HTTP redirects (`allow_redirects=False`), caps responses at `65536` bytes, sanitizes track titles, and treats LLM output as untrusted data.
    - Optional Matter server URLs reject public IPs, cloud metadata IPs (`169.254.0.0/16`), credentials/userinfo, and query strings.

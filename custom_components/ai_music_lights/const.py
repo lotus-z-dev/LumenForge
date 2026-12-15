@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.2.0"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.2.0"
+VERSION = "3.3.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.3.0"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -83,6 +83,7 @@ CONF_SYNC_OFFSET_MS = "sync_offset_ms"
 CONF_TRANSPORT_MODE = "transport_mode"
 CONF_MATTER_WS_URL = "matter_ws_url"
 CONF_PERF_PROFILE = "perf_profile"
+CONF_PHOTOSENSITIVE_GUARD = "photosensitive_guard"
 
 MIN_SYNC_OFFSET_MS = -250
 MAX_SYNC_OFFSET_MS = 250
@@ -92,6 +93,7 @@ DEFAULT_TRANSPORT_MODE = "auto"
 DEFAULT_MATTER_WS_URL = ""
 PERF_PROFILES: tuple[str, ...] = ("eco", "balanced", "quality", "adaptive")
 DEFAULT_PERF_PROFILE = "adaptive"
+DEFAULT_PHOTOSENSITIVE_GUARD = False
 
 DEFAULT_OLLAMA_ENABLED = False
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -100,8 +102,8 @@ DEFAULT_AUDIO_ALLOWED_USERS = ""
 PREFERRED_OLLAMA_MODELS: tuple[str, ...] = ("qwen2.5:3b", "llama3.1:8b", "qwen2.5-coder:3b")
 
 MIN_MATTER_BUDGET = 8
-MAX_MATTER_BUDGET = 40
-DEFAULT_MATTER_BUDGET = 28
+MAX_MATTER_BUDGET = 80
+DEFAULT_MATTER_BUDGET = 40
 
 WS_AUDIO_MAX_HZ = 20.0
 WS_AUDIO_TIMEOUT_SEC = 2.5

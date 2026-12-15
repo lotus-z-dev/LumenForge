@@ -1,7 +1,7 @@
 """LumenAdaptive: dynamic load/resource governor strictly preserving security & sync.
 
 Priority order under pressure (non-negotiable):
-1. Security (NIX-SOC preemption, PhotosensitiveGuard, auth, SSRF guards NEVER disabled!)
+1. Security (NIX-SOC preemption, auth, SSRF, and the configured limiter are independent of profile)
 2. System stability (bounded memory, HA/Matter responsiveness)
 3. Music synchronization (LumenClock & beat alignment)
 4. Visual smoothness (MCU transitions & delta suppression)

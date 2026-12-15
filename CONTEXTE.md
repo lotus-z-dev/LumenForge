@@ -13,9 +13,18 @@
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
   - `checkpoint/phase9-lumenstudio` (`191874f`)
-  - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (sur `main`)
+  - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `3.2.0` (Correctif complet du blocage/gel live observé sur `nixcenter`, synchronisation rythmique renforcée sur mix commerciaux denses en parité Python/JS, et refonte visuelle incluant 6 nouveaux effets optiques, cymatiques et hypnagogiques sûrs)
+- **Version de travail** `3.3.0` sur `main`.
+
+## Reprise v3.3.0 (15 décembre 2026)
+
+- **PASS — Reprise Antigravity.** Étape 786 du transcript, avec sept fichiers modifiés. La reprise a commencé par la préemption, puis les transports et les droits, puis le câblage du limiteur.
+- **PASS — Préemption NIX-SOC.** Les commandes en cours sont annulées pendant la calibration sans attendre le verrou d’état. Une alerte annule localement la restauration de scène et invalide les instantanés plus anciens. La reprise attend la fin de l’alerte et du traitement d’arrêt. Les commandes déjà livrées à Home Assistant ou à une ampoule dépendent du transport et du matériel.
+- **PASS — Transport et droits.** WebSocket Matter et pont Linux durcis. Les clients Matter et Ollama ouvrent la connexion vers l’adresse préalablement validée. Les commandes Matter sont limitées aux opérations d’éclairage approuvées. Les commandes utilisateur via les entités requièrent un compte admin actif. Les comptes audio non admin sont autorisés par ID Home Assistant. Le cache de séquences couvre les sessions entrelacées et les trames rejetées ne réveillent plus la chorégraphie.
+- **PASS — LumenStudio et intégration.** Atténuation de la luminosité et des couleurs reliée au flux réel, interrupteur sous **Avancé**, préférence persistante dans les options. Installation neuve avec le limiteur désactivé, mise à niveau avec l’ancien comportement conservé. Budget configurable de 8 à 80 cmd/s, par défaut 40 pour les nouvelles configurations. Les effets peuvent encore produire des flashs.
+- **PASS — Vérification locale.** 47 tests Python, dont WebSocket Matter sur la boucle locale et régressions NIX-SOC. Six tests Node, syntaxe JS, `git diff --check`, et deux benchmarks simulés. L’échantillon audio à 25 Hz a conservé ses 11 battements. Les benchmarks ne mesurent pas la lumière physique.
+- **UNKNOWN — Cible réelle.** La version active et l’exposition historique sur `nixcenter` n’ont pas été vérifiées pendant cette reprise. Aucun redémarrage du service ni essai matériel n’a été effectué.
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -87,7 +96,7 @@
     - **DSP & Optique/Cymatique/Hypnagogique :** fusion transitoire basses + lissage autocorrélation 3-tap (parité exacte Python/JS validée sur mix dense `128 BPM` + pad + hi-hats, 0 faux battement sur vibrato FM), et 6 nouveaux effets (`cymatic_chladni`, `hypnagogic_ganzfeld`, `chromatic_mirage`, `chromostereopsis`, `prism_vortex`, `purkinje_hypnosis`) respectant strictement `PhotosensitiveGuard <= 2.5 Hz`.
     - **Validation v3.2.0 (`SIMULATED_OFFLINE` + serveur WS loopback local) :** `41/41` tests Python `unittest` PASS, `6/6` tests Node `node --test` PASS, `node --check` PASS, `run_baseline.py` & `lumen_bench.py` PASS.
 
-## Prochaines étapes prioritaires (Hôte réel `crostini-brya` & `nixcenter`)
+## Prochaines étapes sur la cible
 
-1. Pousser `main` et le tag `v3.2.0` vers GitHub depuis `crostini-brya` (`git -C ~/IA-DATA/ha-ai-lights push origin main --tags`).
-2. Déployer `v3.2.0` sur `nixcenter` via `bash ~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh`, tester en conditions réelles les nouveaux effets (`cymatic_chladni`, `hypnagogic_ganzfeld`, `chromatic_mirage`, `chromostereopsis`, `prism_vortex`, `purkinje_hypnosis`), le basculement `Marche / Arrêt`, et confirmer la disparition des warnings `socket.send()`.
+- Depuis `crostini-brya`, `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` prépare la mise à niveau de l’installation existante, conserve les réglages Home Assistant et restaure les anciens fichiers de l’intégration si le redémarrage échoue. La version de l’intégration est lue du manifeste. La syntaxe des deux scripts Bash a été vérifiée localement.
+- Sur `nixcenter`, vérifier la version active, les autorisations et le basculement NIX-SOC pendant la calibration et la restauration. Puis vérifier les commandes de couleur et les effets sur les ampoules Matter. Exporter des diagnostics anonymisés si les latences ou les états remontés divergent.

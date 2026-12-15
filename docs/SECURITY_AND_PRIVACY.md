@@ -14,9 +14,9 @@ When using live audio sync (`www/ai-music-lights-card.js`):
 
 ## 2. Authenticated WebSocket, Strict Bounds & Rate Caps (`audio_ws.py`)
 
-- Both `ai_music_lights/audio_frame` and `ai_music_lights/telemetry` require an **authenticated Home Assistant administrator** (`@websocket_api.require_admin`).
+- Audio streaming is available to authenticated Home Assistant administrators and active accounts explicitly allowlisted by user ID. Telemetry and diagnostics require an administrator.
 - All numeric fields reject `NaN`/`Infinity` and are strictly clamped (`0.0..1.0` for band energies, `40..240` for BPM, `0..2000` for `next_beat_ms`).
-- An unconditional `20 Hz` rate cap prevents client WebSocket flooding (including `"beat": true` floods), and frames automatically expire after `2.5 s` of silence.
+- Audio-store acceptance and choreography wakeups are bounded at `20 Hz`. Beat and downbeat flags can latch between accepted frames. Accepted audio expires after `2.5 s` without a fresh frame. Sequenced clients are checked against a bounded cache keyed by user ID and session ID.
 
 ## 3. Hardened Local AI Director (`director.py`, `config_flow.py`)
 

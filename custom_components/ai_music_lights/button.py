@@ -7,7 +7,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import AiMusicLightsRuntime, device_info_for_entry
+from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for_entry
 from .const import DOMAIN
 
 
@@ -34,4 +34,5 @@ class AiMusicLightsCalibrateButton(ButtonEntity):
         self._attr_device_info = device_info_for_entry(entry_id)
 
     async def async_press(self) -> None:
+        await async_require_control_admin(self.hass, self._context)
         await self._runtime.async_calibrate()

@@ -33,7 +33,7 @@ Each light owns an independent worker task (`LightWorker`) backed by `asyncio.Qu
 - **Isolation:** A slow or offline bulb drops stale frames (`dropped_stale`) and trips a 15-second circuit breaker after 3 errors—never delaying healthy bulbs.
 - **AIMD RTT Pacing:** Each ACK updates `ema_rtt_sec` (fast backoff on spikes, smooth decay on fast ACKs) to dynamically tune safe strobe speed.
 - **Predictive Beat Anticipation:** When live Web Audio DSP reports `next_beat_ms`, bulbs whose measured lead time (`~0.55 * ema_rtt_sec`, capped at `90 ms`) exceeds `next_beat_ms` fire slightly early so slower bulbs land on the beat in physical lockstep with faster bulbs.
-- **Global Token Bucket:** Enforces a strict `8..40 cmd/s` ceiling protecting the Matter bridge (`matter-js` / `python-matter-server`).
+- **Global Token Bucket:** Paces scheduler work within the configured `8–80 cmd/s` budget (`matter-js` / `python-matter-server`).
 
 ## 5. 3-Second Empirical Active Calibrator
 

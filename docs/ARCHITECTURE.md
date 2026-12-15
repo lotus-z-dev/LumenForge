@@ -38,7 +38,7 @@ flowchart TD
 | `lumen_render.py` | **LumenRender** | Björn Ottosson OKLab/OKLCH perceptual color space, gamut clipping, CIE xy, `VirtualCanvas`, 18 musical-clock effects, confidence-gated calm fallback. |
 | `lumen_predict.py` | **LumenPredict** | Drops imperceptible color updates (`delta_E < 0.015`) and quantizes Matter native `TransitionTime` deciseconds. |
 | `scheduler.py` | **LumenScheduler** | Per-bulb 1-slot `latest-wins` mailboxes popped *after* global token bucket, deadlines, generations, true per-bulb AIMD, P50/P95/P99 & jitter. |
-| `lumen_guard.py` + `preemption.py` | **LumenGuard** | Non-bypassable `<= 2.5 Hz` high-contrast ceiling + fail-closed NIX-SOC preemption fence + stale-scene deletion. |
+| `lumen_guard.py` + `preemption.py` | **LumenGuard** | Optional damping of rapid light commands, independent fail-closed NIX-SOC preemption, and stale-scene deletion. |
 | `matter_native.py` + `matter_groupcast.py` | **Matter Native & Groupcast** | Least-privilege `batched_device_commands` bridge, `FeatureMap` adherence, `StopWithOnOff`, `0x0004`/`0x003F`/`0x0065` capability inspection & unicast fallback. |
 | `lumen_hardware.py` + `lumen_adaptive.py` | **LumenHardware + LumenAdaptive** | Firmware-hashed capability matrix with manual anonymized export + resource governor (`eco`/`balanced`/`quality`/`adaptive`). |
 | `www/ai-music-lights-card.js` | **LumenStudio** | 3-tier (`Simple` / `Advanced` / `Laboratory`) accessible EN/FR Lovelace UI + 11-step setup wizard. |

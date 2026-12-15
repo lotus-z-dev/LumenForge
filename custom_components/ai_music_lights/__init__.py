@@ -34,6 +34,7 @@ from .const import (
     CONF_OLLAMA_MODEL,
     CONF_OLLAMA_URL,
     CONF_PERF_PROFILE,
+    CONF_PHOTOSENSITIVE_GUARD,
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
@@ -151,7 +152,8 @@ class AiMusicLightsRuntime:
 
         self.audio_store = AudioFrameStore()
         self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
-        self.guard = PhotosensitiveGuard()
+        # Entries created before 3.3 already used the limiter.
+        self.guard = PhotosensitiveGuard(enabled=cfg.get(CONF_PHOTOSENSITIVE_GUARD, True))
         self.predictor = PredictiveTransitionOptimizer()
         self.hardware_registry = HardwareProfileRegistry()
         self.perf_profile = str(cfg.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE))
@@ -165,8 +167,11 @@ class AiMusicLightsRuntime:
         )
         self.group_manager = MatterGroupManager(server_supports_groupcast_invoke=False)
         self._state_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
+            if self._stopping or self._security_blocked():
+                return
             eid = str(payload.get("entity_id", ""))
             if (
                 service_name == "turn_on"
@@ -179,17 +184,21 @@ class AiMusicLightsRuntime:
                     cmds: list[dict[str, Any]] = []
                     if "brightness_pct" in payload:
                         cmds.append(build_level_command(int(payload["brightness_pct"]), trans_sec))
-                    if "hs_color" in payload or "color_temp_kelvin" in payload:
-                        hs = tuple(payload.get("hs_color", (0.0, 0.0)))
+                    if {"hs_color", "xy_color", "color_temp_kelvin", "rgb_color"} & payload.keys():
+                        hs = payload.get("hs_color", (0.0, 0.0))
+                        xy = payload.get("xy_color")
                         kelvin = payload.get("color_temp_kelvin")
-                        cc = build_color_command(
+                        color = None if "rgb_color" in payload else build_color_command(
                             (float(hs[0]), float(hs[1])),
                             trans_sec,
                             color_feature_map=tgt.color_feature_map,
+                            xy_color=(float(xy[0]), float(xy[1])) if xy is not None else None,
                             kelvin=int(kelvin) if kelvin is not None else None,
                         )
-                        if cc is not None:
-                            cmds.append(cc)
+                        if color is None:
+                            cmds.clear()  # Send the complete payload through Universal Mode.
+                        else:
+                            cmds.append(color)
                     if cmds:
                         try:
                             await self.matter_bridge.async_send_commands(eid, cmds)
@@ -197,7 +206,8 @@ class AiMusicLightsRuntime:
                         except Exception as exc:
                             _LOGGER.debug("Matter Native fallback to HA Universal for %s: %s", eid, exc)
                             self.matter_bridge.fallback_to_universal_count += 1
-            await hass.services.async_call("light", service_name, payload, blocking=True)
+            if not self._stopping and not self._security_blocked():
+                await hass.services.async_call("light", service_name, payload, blocking=True)
 
         self.scheduler = MatterHyperScheduler(
             self.light_entities,
@@ -224,7 +234,7 @@ class AiMusicLightsRuntime:
         self.media_watcher = MediaWatcher(hass, self.media_entities, self._on_media_change)
         self.preemption = PreemptionManager(
             hass,
-            self._on_preempt_change,
+            self._on_preempt_event,
             preempt_entities=self.preempt_entities,
             security_guard=bool(cfg.get(CONF_SECURITY_GUARD, True)),
             restore_scene=bool(cfg.get(CONF_RESTORE_SCENE, True)),
@@ -235,11 +245,14 @@ class AiMusicLightsRuntime:
         self._last_track_key: tuple[str, str, str] = ("", "", "")
         self._bg_ai_task: asyncio.Task[None] | None = None
         self._main_task: asyncio.Task[None] | None = None
+        self._security_stop_task: asyncio.Task[None] | None = None
         self._disable_task: asyncio.Task[None] | None = None
         self._matter_reconnect_task: asyncio.Task[None] | None = None
         self._toggle_seq = 0
         self._wakeup = asyncio.Event()
         self._running = False
+        self._stopping = False
+        self._startup_tasks: set[asyncio.Task[Any]] = set()
         self._last_coarse_sig: tuple[Any, ...] | None = None
         self._idle_since: float | None = None
         self._status_label = "idle"
@@ -267,6 +280,7 @@ class AiMusicLightsRuntime:
             audio.source if audio else "none",
             self.preemption.is_preempted(),
             self.preemption.preemption_reason,
+            self.guard.enabled,
         )
 
     def _notify_ui(self, *, force: bool = False) -> None:
@@ -279,24 +293,32 @@ class AiMusicLightsRuntime:
         self._media_snapshot = snap
         self._wakeup.set()
 
-    async def _on_preempt_change(self, preempted: bool) -> None:
-        async with self._state_lock:
-            if preempted or self.preemption.is_preempted():
-                await self.scheduler.async_preempt_and_fence()
-                await self.matter_bridge.async_stop_all_transitions()
-                self.predictor.reset()
-                await self.preemption.async_end_session(skip_restore=True)
-                self._status_label = "preempted_by_security"
-                _LOGGER.warning(
-                    "LumenForge yielded immediately (%s)",
-                    self.preemption.preemption_reason,
-                )
-            else:
-                if self.enabled:
-                    self.scheduler.resume()
-                self._status_label = "idle" if self.enabled else "disabled"
+    def _security_blocked(self) -> bool:
+        return self.preemption.is_preempted() or (
+            self._security_stop_task is not None and not self._security_stop_task.done()
+        )
+
+    def _on_preempt_event(self, preempted: bool) -> None:
+        if preempted and (self._security_stop_task is None or self._security_stop_task.done()):
+            self._security_stop_task = self._spawn_background(
+                self._async_yield_to_security(), "lumenforge_security_stop"
+            )
         self._wakeup.set()
         self._notify_ui(force=True)
+
+    async def _async_yield_to_security(self) -> None:
+        self._status_label = "preempted_by_security"
+        self.scheduler.update_room_hz(0.0)
+        self.predictor.reset()
+        _LOGGER.warning("LumenForge yielding to a security alert")
+        try:
+            await self.scheduler.async_preempt_and_fence()
+            await self.matter_bridge.async_stop_all_transitions()
+        finally:
+            await self.preemption.async_end_session(skip_restore=True)
+            self._security_stop_task = None
+            self._wakeup.set()
+            self._notify_ui(force=True)
 
     def _spawn_background(self, coro: Any, name: str) -> asyncio.Task[Any]:
         """Spawn a background task that does not block Home Assistant startup bootstrap."""
@@ -310,17 +332,25 @@ class AiMusicLightsRuntime:
         if self._running:
             return
         self._running = True
+        self._stopping = False
         self.scheduler.async_start()
         self.media_watcher.start()
         self.preemption.start()
+        if self.preemption.is_preempted():
+            self._on_preempt_event(True)
         self._media_snapshot = self.media_watcher.get_active_snapshot()
 
         if self.director.ollama_enabled:
-            self._spawn_background(self._async_probe_and_notify(), "lumenforge_ollama_probe")
+            self._track_startup_task(self._async_probe_and_notify(), "lumenforge_ollama_probe")
         if self.matter_bridge.mode_requested != "universal":
-            self._spawn_background(self._async_bg_matter_discovery(), "lumenforge_matter_discovery")
+            self._track_startup_task(self._async_bg_matter_discovery(), "lumenforge_matter_discovery")
         self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
         self._notify_ui(force=True)
+
+    def _track_startup_task(self, coro: Any, name: str) -> None:
+        task = self._spawn_background(coro, name)
+        self._startup_tasks.add(task)
+        task.add_done_callback(self._startup_tasks.discard)
 
     async def _async_probe_and_notify(self) -> None:
         await self.director.async_probe_ollama()
@@ -334,6 +364,8 @@ class AiMusicLightsRuntime:
 
     async def async_discover_matter_targets(self) -> dict[str, Any]:
         """Auto-discover node_id/endpoint/FeatureMap for configured Matter lights (read-only)."""
+        if self._stopping:
+            return {"status": "stopping", "mapped": 0}
         if self.matter_bridge.mode_requested == "universal":
             return {"status": "skipped_universal_mode", "mapped": 0}
 
@@ -378,6 +410,9 @@ class AiMusicLightsRuntime:
             _LOGGER.debug("Matter get_nodes failed; staying on Universal fallback: %s", exc)
             return {"status": "get_nodes_failed", "mapped": 0}
 
+        if self._stopping:
+            return {"status": "stopping", "mapped": 0}
+
         by_node_id: dict[int, dict[str, Any]] = {}
         for node in nodes:
             if isinstance(node, dict) and node.get("node_id") is not None:
@@ -413,23 +448,32 @@ class AiMusicLightsRuntime:
         }
 
     async def async_stop(self) -> None:
-        self._running = False
-        self._wakeup.set()
-        if self._disable_task is not None and not self._disable_task.done():
-            self._disable_task.cancel()
-        if self._matter_reconnect_task is not None and not self._matter_reconnect_task.done():
-            self._matter_reconnect_task.cancel()
-        if self._bg_ai_task is not None:
-            self._bg_ai_task.cancel()
-        if self._main_task is not None:
-            self._main_task.cancel()
-            await asyncio.gather(self._main_task, return_exceptions=True)
+        async with self._stop_lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            self._running = False
+            self._wakeup.set()
+            tasks = set(self._startup_tasks)
+            tasks.update(
+                task for task in (self._disable_task, self._matter_reconnect_task, self._bg_ai_task, self._main_task)
+                if task is not None and not task.done()
+            )
+            for task in tasks:
+                task.cancel()
+            # Stop accepting lighting work before waiting for cleanup.
+            await self.scheduler.async_stop()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             self._main_task = None
-        self.media_watcher.stop()
-        self.preemption.stop()
-        await self.scheduler.async_stop()
-        await self.matter_bridge.async_disconnect()
-        await self.preemption.async_end_session()
+            if self._security_stop_task is not None:
+                await asyncio.gather(self._security_stop_task, return_exceptions=True)
+            self.media_watcher.stop()
+            try:
+                await self.preemption.async_end_session()
+            finally:
+                self.preemption.stop()
+                await self.matter_bridge.async_disconnect()
 
     def set_enabled(self, enabled: bool) -> None:
         self._toggle_seq += 1
@@ -446,7 +490,7 @@ class AiMusicLightsRuntime:
             self.scheduler.reset_session_cache()
             self.predictor.reset()
             self.scheduler.ensure_workers_alive()
-            if not self.preemption.is_preempted():
+            if not self._security_blocked():
                 self.scheduler.resume()
             if self._running and (self._main_task is None or self._main_task.done()):
                 self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
@@ -464,17 +508,17 @@ class AiMusicLightsRuntime:
                 self.guard.reset()
                 self.predictor.reset()
                 if seq != self._toggle_seq or self.enabled:
-                    if not self.preemption.is_preempted():
+                    if not self._security_blocked():
                         self.scheduler.resume()
                     return
                 await self.preemption.async_end_session()
                 if seq != self._toggle_seq or self.enabled:
-                    if not self.preemption.is_preempted():
+                    if not self._security_blocked():
                         self.scheduler.resume()
                     return
                 self._status_label = "disabled"
         except asyncio.CancelledError:
-            if self.enabled and not self.preemption.is_preempted():
+            if self.enabled and not self._security_blocked():
                 self.scheduler.resume()
             return
         self._notify_ui(force=True)
@@ -527,6 +571,10 @@ class AiMusicLightsRuntime:
         self.scheduler.set_budget(self.matter_budget)
         self._notify_ui(force=True)
 
+    def set_photosensitive_guard(self, enabled: bool) -> None:
+        self.guard.set_enabled(enabled)
+        self._notify_ui(force=True)
+
     def set_sync_offset_ms(self, offset_ms: float) -> None:
         self.sync_offset_ms = self.clock.set_user_sync_offset_ms(offset_ms)
         self._notify_ui(force=True)
@@ -537,15 +585,19 @@ class AiMusicLightsRuntime:
 
     async def async_calibrate(self) -> dict[str, Any]:
         async with self._state_lock:
-            if self.preemption.is_preempted():
+            if self._stopping:
+                raise HomeAssistantError("LumenForge is shutting down.")
+            if self._security_blocked():
                 raise HomeAssistantError("Calibration blocked during active security alert preemption.")
             if not self.enabled:
                 raise HomeAssistantError("Enable LumenForge before calibrating lights.")
-            await self.preemption.async_begin_session(self.light_entities)
+            session_ok = await self.preemption.async_begin_session(self.light_entities)
+            if not session_ok or self._security_blocked():
+                raise HomeAssistantError("Calibration interrupted by security preemption.")
             self._status_label = "calibrating"
             self._notify_ui(force=True)
             try:
-                res = await self.scheduler.async_calibrate(should_abort_fn=self.preemption.is_preempted)
+                res = await self.scheduler.async_calibrate(should_abort_fn=self._security_blocked)
                 # Sync empirically measured latencies into local HardwareProfileRegistry
                 bulb_stats = {
                     b["entity_id"]: b
@@ -563,7 +615,7 @@ class AiMusicLightsRuntime:
                             jitter_ms=float(bs.get("jitter_ms", 0.0)),
                         )
             finally:
-                if self.preemption.is_preempted():
+                if self._security_blocked():
                     await self.preemption.async_end_session(skip_restore=True)
                     self._status_label = "preempted_by_security"
                 else:
@@ -619,10 +671,7 @@ class AiMusicLightsRuntime:
                     next_deadline = time.monotonic()
                     continue
 
-                if self.preemption.is_preempted():
-                    await self.scheduler.async_preempt_and_fence()
-                    self.predictor.reset()
-                    await self.preemption.async_end_session(skip_restore=True)
+                if self._security_blocked():
                     self._status_label = "preempted_by_security"
                     self.scheduler.update_room_hz(0.0)
                     self._notify_ui()
@@ -660,7 +709,7 @@ class AiMusicLightsRuntime:
 
                 self._idle_since = None
                 session_ok = await self.preemption.async_begin_session(self.light_entities)
-                if not session_ok or self.preemption.is_preempted() or not self.enabled:
+                if not session_ok or self._security_blocked() or not self.enabled:
                     next_deadline = time.monotonic()
                     continue
                 self.scheduler.resume()
@@ -805,7 +854,7 @@ class AiMusicLightsRuntime:
             "track_title": self._media_snapshot.title,
             "track_artist": self._media_snapshot.artist,
             "audio_source": audio.source if audio else "none",
-            "security_preempted": self.preemption.is_preempted(),
+            "security_preempted": self._security_blocked(),
             "preemption_reason": self.preemption.preemption_reason,
             **sched,
         }
@@ -838,11 +887,17 @@ class AiMusicLightsRuntime:
         }
 
 
+async def async_require_control_admin(hass: HomeAssistant, context: Any) -> None:
+    """Apply the same authorization to integration services and entity controls."""
+    if context is None or context.user_id is None:
+        return
+    user = await hass.auth.async_get_user(context.user_id)
+    if not user or not user.is_admin or not user.is_active:
+        raise HomeAssistantError("LumenForge control requires an active administrator account.")
+
+
 async def _require_admin_or_system(hass: HomeAssistant, call: ServiceCall) -> AiMusicLightsRuntime:
-    if call.context.user_id is not None:
-        user = await hass.auth.async_get_user(call.context.user_id)
-        if not user or not user.is_admin:
-            raise HomeAssistantError("LumenForge control requires an administrator account.")
+    await async_require_control_admin(hass, call.context)
     runtime = hass.data.get(DOMAIN, {}).get("runtime")
     if runtime is None:
         raise HomeAssistantError("LumenForge is not initialized.")
@@ -931,7 +986,9 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Cleanly stop all tasks and unload LumenForge platforms."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     runtime: AiMusicLightsRuntime | None = hass.data.get(DOMAIN, {}).pop("runtime", None)
     if runtime is not None:
         await runtime.async_stop()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    return True

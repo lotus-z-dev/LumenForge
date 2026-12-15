@@ -12,7 +12,9 @@
 - **Matter Light Entities:** Select all smart lights to include in multi-role choreography.
 - **Media Players & Sensors:** Select `media_player.*` entities and/or Home Assistant Companion `sensor.*_media_session` entities.
 - **Security Alert Preemption Entities (Optional):** Select any `input_boolean` or `binary_sensor` security lighting alert entities so LumenForge yields instantaneously during active security alerts.
-- **Global Matter Bridge Budget:** Tune `8..40 cmd/s` (default `28 cmd/s`).
+- **Global Matter Bridge Budget.** Tune `8–80 cmd/s` (default `40 cmd/s` for new configurations).
+- **Photosensitive Guard.** Set the startup preference in integration options. The Advanced switch applies immediately for the current integration session. Upgraded installations retain their previous limiter by default.
+- **Audio permissions.** Enter Home Assistant user IDs in `audio_allowed_users` for non-admin streaming. Replace any display names carried over from v3.2.
 - **Restore Scene / Cinema Auto / Hard Blackout Opt-In / Local Ollama URL & Model:** Configurable live from **Configure** on the integration card.
 
 ---

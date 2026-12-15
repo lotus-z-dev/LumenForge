@@ -9,7 +9,7 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.2.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.3.0";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto Mood", label_fr: "Ambiance Auto" },
@@ -64,7 +64,9 @@ const I18N = {
     tab_wizard: "Setup Wizard",
     btn_start: "Start / Stop",
     btn_show: "Live Show",
-    btn_calibrate: "Calibrate 3s",
+    btn_calibrate: "Calibrate",
+    btn_guard: "Photosensitive Guard",
+    guard_warning: "Effects can flash rapidly, even with the limiter on. Keep shows off around people sensitive to flashing lights.",
     btn_tab_audio: "PC / Tab Audio (No Mic)",
     btn_mic_audio: "Room Mic (Local Only)",
     btn_stop_audio: "Stop Audio",
@@ -92,7 +94,9 @@ const I18N = {
     tab_wizard: "Assistant",
     btn_start: "Marche / Arrêt",
     btn_show: "Spectacle Live",
-    btn_calibrate: "Calibrer 3 s",
+    btn_calibrate: "Calibrer",
+    btn_guard: "Limiteur photosensible",
+    guard_warning: "Les effets peuvent clignoter rapidement, même avec le limiteur actif. Laissez les animations éteintes en présence de personnes sensibles aux flashs.",
     btn_tab_audio: "Audio Onglet / PC (Sans Micro)",
     btn_mic_audio: "Micro Pièce (100% Local)",
     btn_stop_audio: "Arrêter Audio",
@@ -132,8 +136,8 @@ export function buildSetupWizardSteps(lang = "en", context = {}) {
       { step: 4, title: "4. Vérification de compatibilité", body: `Transport actif : ${mode}. Les ampoules sans couleurs restent sûres (luminosité ou blanc) et les interrupteurs ne clignotent jamais.` },
       { step: 5, title: "5. Source audio", body: `Source actuelle : ${audioSource}. Onglet Chromium (PC), Micro local (téléphone) ou pont monitor Linux (PipeWire/Pulse sans micro).` },
       { step: 6, title: "6. Organisation de la pièce", body: "Les lumières sont regroupées par préfixe de zone sur le canevas virtuel 2D." },
-      { step: 7, title: "7. Transitions douces & sécurité visuelle", body: "La protection photosensible limite automatiquement tout contraste rapide à <= 2.5 Hz (non contournable)." },
-      { step: 8, title: "8. Calibration temporelle", body: "Appuyez sur 'Calibrer 3 s' pour mesurer la latence réelle de chaque ampoule, puis ajustez le curseur en langage simple." },
+      { step: 7, title: "7. Transitions douces & sécurité visuelle", body: "Le limiteur optionnel atténue les changements rapides de couleur et de luminosité. Les effets peuvent encore clignoter." },
+      { step: 8, title: "8. Calibration temporelle", body: "Appuyez sur 'Calibrer' pour mesurer la latence réelle de chaque ampoule, puis ajustez le curseur en langage simple." },
       { step: 9, title: "9. Choix d'une ambiance", body: "Sélectionnez 'Flux Ambiant' ou 'Aurore' pour un rendu soyeux, ou 'Ambiance Auto' pour suivre vos morceaux." },
       { step: 10, title: "10. Première session", body: "Activez 'Marche / Arrêt' et lancez une source audio locale : vos lumières suivent le vrai rythme en temps réel." },
       { step: 11, title: "11. Conseils personnalisés", body: lightCount >= 4 ? "Avec 4+ ampoules, activez le profil 'adaptive' et testez 'Vagues Couleur' ou 'Pièce Immersive'." : "Avec 1-3 ampoules, privilégiez 'Flux Ambiant' ou 'Aurore' pour exploiter l'interpolation matérielle des ampoules." },
@@ -147,8 +151,8 @@ export function buildSetupWizardSteps(lang = "en", context = {}) {
     { step: 4, title: "4. Compatibility Check", body: `Active transport: ${mode}. Monochrome/CT bulbs gracefully use safe curves and switches/relays are protected from strobing.` },
     { step: 5, title: "5. Audio Source", body: `Current source: ${audioSource}. Use Chromium Tab Audio (desktop), local Room Mic, or linux_audio_bridge.py (monitor-only).` },
     { step: 6, title: "6. Room Layout", body: "Lights are mapped across the Virtual Room Canvas by logical zone." },
-    { step: 7, title: "7. Smooth Transitions & Visual Safety", body: "Built-in non-bypassable photosensitive protection strictly caps high-contrast flashes at <= 2.5 Hz." },
-    { step: 8, title: "8. Time Calibration", body: "Press 'Calibrate 3s' to probe real bulb response times, then fine-tune if lights feel ahead or behind the beat." },
+    { step: 7, title: "7. Smooth Transitions & Visual Safety", body: "The optional limiter dampens rapid color and brightness changes. Effects may still flash." },
+    { step: 8, title: "8. Time Calibration", body: "Press 'Calibrate' to probe real bulb response times, then fine-tune if lights feel ahead or behind the beat." },
     { step: 9, title: "9. Choose a Mood", body: "Try 'Ambient Flow' or 'Aurora' for silky transitions, or 'Auto Mood' for automatic track matching." },
     { step: 10, title: "10. First Session", body: "Turn on Start/Stop and start audio capture to watch real-time BPM lock and OKLab transitions." },
     { step: 11, title: "11. Personalized Tips", body: lightCount >= 4 ? "With 4+ lights, keep profile 'adaptive' and enjoy 'Color Waves' or 'Immersive Room'." : "With 1-3 lights, 'Ambient Flow' or 'Aurora' maximizes native hardware smoothing." },
@@ -211,6 +215,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
   const resolved = {
     master_switch: overrides.master_switch || null,
     live_show_switch: overrides.live_show_switch || null,
+    guard_switch: overrides.guard_switch || null,
     calibrate_button: overrides.calibrate_button || null,
     effect_select: overrides.effect_select || null,
     palette_select: overrides.palette_select || null,
@@ -234,7 +239,9 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
     if (!isCandidate(eid, st)) continue;
     const low = eid.toLowerCase();
     if (low.startsWith("switch.")) {
-      if (low.includes("live_show") || low.includes("force_show")) {
+      if (low.includes("photosensitive_guard")) {
+        resolved.guard_switch = resolved.guard_switch || eid;
+      } else if (low.includes("live_show") || low.includes("force_show")) {
         resolved.live_show_switch = resolved.live_show_switch || eid;
       } else {
         resolved.master_switch = resolved.master_switch || eid;
@@ -272,6 +279,8 @@ export class AiMusicLightsCard extends BaseElement {
     this._docVisible = typeof document !== "undefined" ? !document.hidden : true;
     this._visible = this._inViewport && this._docVisible;
     this._telemetryTimer = null;
+    this._telemetryPending = false;
+    this._rejectedTelemetryConnection = null;
     this._rafId = null;
     this._entities = {};
     this._lastError = "";
@@ -285,6 +294,7 @@ export class AiMusicLightsCard extends BaseElement {
     this._analyser = null;
     this._workletNode = null;
     this._mediaStream = null;
+    this._captureRequest = 0;
     this._audioSourceMode = "none";
     this._dspTimer = null;
     this._prevSpectrum = null;
@@ -311,28 +321,35 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   set hass(hass) {
+    const previous = this._hass;
     this._hass = hass;
+    if (previous?.connection !== hass?.connection || previous?.user?.id !== hass?.user?.id) {
+      this._rejectedTelemetryConnection = null;
+      this._stopTelemetryPoll();
+      if (this.isConnected && this._visible) this._startTelemetryPoll();
+    }
     if (!this._built) this._buildDom();
     this._syncFromHass();
   }
 
   connectedCallback() {
-    this.addEventListener("contentvisibilityautostatechange", (ev) => {
+    this._viewportHandler = (ev) => {
       this._inViewport = !ev.skipped;
       this._visible = this._inViewport && this._docVisible;
       this._handleVisibilityChange();
-    });
+    };
+    this.addEventListener("contentvisibilityautostatechange", this._viewportHandler);
     this._visHandler = () => {
       this._docVisible = !document.hidden;
       this._visible = this._inViewport && this._docVisible;
       this._handleVisibilityChange();
     };
     document.addEventListener("visibilitychange", this._visHandler);
-    this._startTelemetryPoll();
-    this._startCanvasLoop();
+    this._visHandler();
   }
 
   disconnectedCallback() {
+    this.removeEventListener("contentvisibilityautostatechange", this._viewportHandler);
     if (this._visHandler) document.removeEventListener("visibilitychange", this._visHandler);
     this._stopTelemetryPoll();
     this._stopCanvasLoop();
@@ -402,6 +419,8 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.btnMaster.textContent = tr.btn_start;
     this._els.btnShow.textContent = tr.btn_show;
     this._els.btnCalibrate.textContent = tr.btn_calibrate;
+    this._els.btnGuard.textContent = tr.btn_guard;
+    this._els.guardWarning.textContent = tr.guard_warning;
     this._els.btnTabAudio.textContent = tr.btn_tab_audio;
     this._els.btnMicAudio.textContent = tr.btn_mic_audio;
     this._els.btnStopAudio.textContent = tr.btn_stop_audio;
@@ -588,6 +607,8 @@ export class AiMusicLightsCard extends BaseElement {
       effRow.appendChild(b);
     }
     pSimple.appendChild(effRow);
+    this._els.guardWarning = this._el("div", "sub", tr.guard_warning);
+    pSimple.appendChild(this._els.guardWarning);
 
     this._els.lblPalette = this._el("div", "sec-lbl", tr.sec_palette);
     pSimple.appendChild(this._els.lblPalette);
@@ -619,7 +640,7 @@ export class AiMusicLightsCard extends BaseElement {
     pAdv.append(this._els.lblPreview, advBox);
 
     const aSliders = this._el("div", "sliders");
-    this._els.slBudget = this._makeSlider(aSliders, "Matter Budget", 8, 40, 1, " cmd/s", () => this._entities.budget_number, "Matter budget slider");
+    this._els.slBudget = this._makeSlider(aSliders, "Matter Budget", 8, 80, 1, " cmd/s", () => this._entities.budget_number, "Matter budget slider");
     this._els.slSync = this._makeSlider(aSliders, "Music Sync", -250, 250, 10, " ms", () => this._entities.sync_offset_number, "Music Sync Timing");
     this._els.syncHint = this._el("div", "sub", tr.sync_ahead_behind);
     aSliders.appendChild(this._els.syncHint);
@@ -646,7 +667,12 @@ export class AiMusicLightsCard extends BaseElement {
     );
     this._els.btnReset = this._el("button", "", tr.btn_reset);
     this._els.btnReset.addEventListener("click", () => this._resetDefaults());
-    advBtns.append(this._els.btnCalibrate, this._els.btnReset);
+    this._els.btnGuard = this._el("button", "", tr.btn_guard);
+    this._els.btnGuard.setAttribute("aria-pressed", "false");
+    this._els.btnGuard.addEventListener("click", () =>
+      this._toggleSwitch(this._entities.guard_switch, tr.btn_guard)
+    );
+    advBtns.append(this._els.btnCalibrate, this._els.btnGuard, this._els.btnReset);
     pAdv.appendChild(advBtns);
     card.appendChild(pAdv);
 
@@ -793,6 +819,11 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.btnMaster.classList.toggle("active", masterOn);
     const showOn = Boolean(this._entities.live_show_switch && s[this._entities.live_show_switch]?.state === "on");
     this._els.btnShow.classList.toggle("active", showOn);
+    const guard = s[this._entities.guard_switch];
+    this._els.btnGuard.hidden = !guard;
+    this._els.btnGuard.disabled = !guard || !["on", "off"].includes(guard.state) || this._hass.user?.is_admin === false;
+    this._els.btnGuard.classList.toggle("active", guard?.state === "on");
+    this._els.btnGuard.setAttribute("aria-pressed", String(guard?.state === "on"));
 
     const eff = this._entities.effect_select ? s[this._entities.effect_select]?.state : null;
     for (const [id, btn] of Object.entries(this._els.effectBtns)) btn.classList.toggle("active", id === eff);
@@ -825,12 +856,16 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   _startTelemetryPoll() {
-    if (this._telemetryTimer) return;
+    if (this._telemetryTimer || this._hass?.user?.is_admin === false ||
+        (this._rejectedTelemetryConnection && this._rejectedTelemetryConnection === this._hass?.connection)) return;
     this._telemetryTimer = setInterval(async () => {
-      if (!this._hass || !this._visible || !this._hass.connection) return;
+      const connection = this._hass?.connection;
+      const timer = this._telemetryTimer;
+      if (!this._visible || !connection || this._telemetryPending) return;
+      this._telemetryPending = true;
       try {
-        const t = await this._hass.connection.sendMessagePromise({ type: "ai_music_lights/telemetry" });
-        if (t && this._built) {
+        const t = await connection.sendMessagePromise({ type: "ai_music_lights/telemetry" });
+        if (t && this._built && timer === this._telemetryTimer) {
           this._lastTelemetry = t;
           const p50 = t.ha_call_latency_p50_ms ?? t.avg_rtt_ms;
           const p95 = t.ha_call_latency_p95_ms ?? p50;
@@ -858,9 +893,13 @@ export class AiMusicLightsCard extends BaseElement {
           }
         }
       } catch (err) {
-        if (err && err.code === "unauthorized") {
+        if (err?.code === "unauthorized" && timer === this._telemetryTimer) {
+          this._rejectedTelemetryConnection = connection;
+          this._stopTelemetryPoll();
           this._setError("Problem: Telemetry blocked. Cause: non-admin user. Fix: use Simple audio streaming or log in as HA admin for Laboratory metrics.");
         }
+      } finally {
+        this._telemetryPending = false;
       }
     }, 1500);
   }
@@ -874,12 +913,17 @@ export class AiMusicLightsCard extends BaseElement {
 
   async _startTabCapture() {
     this._stopAudioCapture();
+    const request = this._captureRequest;
     if (!navigator.mediaDevices?.getDisplayMedia) {
       this._setError("Problem: Tab capture unsupported here. Cause: mobile/WebView browser limitation. Fix: use desktop Chromium or linux_audio_bridge.py.");
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+      if (request !== this._captureRequest) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       for (const vt of stream.getVideoTracks()) {
         vt.stop();
         stream.removeTrack(vt);
@@ -889,8 +933,9 @@ export class AiMusicLightsCard extends BaseElement {
         return;
       }
       this._setError("");
-      this._attachDspStream(stream, "tab");
+      await this._attachDspStream(stream, "tab");
     } catch (err) {
+      if (request !== this._captureRequest) return;
       this._stopAudioCapture();
       this._setError(`Problem: Tab capture cancelled (${err?.message || "denied"}). Cause: permission prompt dismissed. Fix: retry and confirm audio share.`);
     }
@@ -898,6 +943,7 @@ export class AiMusicLightsCard extends BaseElement {
 
   async _startMicCapture() {
     this._stopAudioCapture();
+    const request = this._captureRequest;
     if (!navigator.mediaDevices?.getUserMedia) {
       this._setError("Problem: Microphone API unavailable. Cause: insecure HTTP context. Fix: access Home Assistant over HTTPS or Tailscale.");
       return;
@@ -906,9 +952,14 @@ export class AiMusicLightsCard extends BaseElement {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
+      if (request !== this._captureRequest) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       this._setError("");
-      this._attachDspStream(stream, "mic");
+      await this._attachDspStream(stream, "mic");
     } catch (err) {
+      if (request !== this._captureRequest) return;
       this._stopAudioCapture();
       this._setError(`Problem: Mic capture failed (${err?.message || "permission denied"}). Cause: browser blocked mic access. Fix: allow microphone in site permissions.`);
     }
@@ -918,8 +969,9 @@ export class AiMusicLightsCard extends BaseElement {
     this._mediaStream = stream;
     this._audioSourceMode = mode;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this._audioCtx = new AudioCtx();
-    const src = this._audioCtx.createMediaStreamSource(stream);
+    const context = new AudioCtx();
+    this._audioCtx = context;
+    const src = context.createMediaStreamSource(stream);
 
     this._els.btnStopAudio.style.display = "inline-block";
     this._els.btnTabAudio.classList.toggle("active", mode === "tab");
@@ -927,16 +979,18 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.micBanner.className = mode === "mic" ? "banner mic" : "banner";
 
     for (const track of stream.getAudioTracks()) {
-      track.addEventListener("ended", () => this._stopAudioCapture());
+      track.addEventListener("ended", () => {
+        if (this._mediaStream === stream) this._stopAudioCapture();
+      }, { once: true });
     }
 
-    if (this._audioCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+    if (context.audioWorklet && typeof AudioWorkletNode !== "undefined") {
       try {
-        await this._audioCtx.audioWorklet.addModule(WORKLET_URL);
-        if (!this._audioCtx || this._audioSourceMode !== mode) return;
-        const worklet = new AudioWorkletNode(this._audioCtx, "lumen-dsp-worklet");
+        await context.audioWorklet.addModule(WORKLET_URL);
+        if (this._audioCtx !== context) return;
+        const worklet = new AudioWorkletNode(context, "lumen-dsp-worklet");
         worklet.port.onmessage = (ev) => {
-          if (ev && ev.data) this._sendDspTelemetry(ev.data);
+          if (ev?.data && this._audioCtx === context) this._sendDspTelemetry(ev.data);
         };
         src.connect(worklet);
         this._workletNode = worklet;
@@ -946,7 +1000,8 @@ export class AiMusicLightsCard extends BaseElement {
       }
     }
 
-    this._analyser = this._audioCtx.createAnalyser();
+    if (this._audioCtx !== context) return;
+    this._analyser = context.createAnalyser();
     this._analyser.fftSize = 2048;
     this._analyser.smoothingTimeConstant = 0.55;
     src.connect(this._analyser);
@@ -958,6 +1013,7 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   _stopAudioCapture() {
+    this._captureRequest += 1;
     if (this._dspTimer) {
       clearInterval(this._dspTimer);
       this._dspTimer = null;
@@ -1029,9 +1085,10 @@ export class AiMusicLightsCard extends BaseElement {
       payload.loudness = Number(res.loudness ?? 0);
     }
 
+    const request = this._captureRequest;
     this._hass.connection.sendMessagePromise(payload).catch((err) => {
-      if (err && err.code === "unauthorized") {
-        this._setError("Problem: Audio telemetry rejected. Cause: user lacks permission. Fix: add this user to LumenForge 'audio_allowed_users'.");
+      if (err?.code === "unauthorized" && request === this._captureRequest) {
+        this._setError("Problem: Audio telemetry rejected. Cause: user lacks permission. Fix: add this user ID to LumenForge 'audio_allowed_users'.");
         this._stopAudioCapture();
       }
     });

@@ -60,6 +60,7 @@ test("computeSpectrumFeatures separates bass/high bands and computes multi-bin s
 
 test("discoverLumenForgeEntities finds entities dynamically including sync_offset_number and honors overrides", () => {
   const states = {
+    "switch.lumenforge_photosensitive_guard": { state: "off", attributes: {} },
     "switch.lumenforge_master": { state: "on", attributes: {} },
     "switch.lumenforge_live_show_mode": { state: "off", attributes: {} },
     "button.lumenforge_calibrate": { state: "unknown", attributes: {} },
@@ -78,6 +79,7 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
   const found = discoverLumenForgeEntities(states);
   assert.equal(found.master_switch, "switch.lumenforge_master");
   assert.equal(found.live_show_switch, "switch.lumenforge_live_show_mode");
+  assert.equal(found.guard_switch, "switch.lumenforge_photosensitive_guard");
   assert.equal(found.calibrate_button, "button.lumenforge_calibrate");
   assert.equal(found.effect_select, "select.lumenforge_effect");
   assert.equal(found.palette_select, "select.lumenforge_palette");

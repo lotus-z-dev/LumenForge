@@ -54,13 +54,17 @@ def _load_lumen_dsp_engine():
 def build_ws_url(ha_url: str) -> str:
     """Validate HA_URL and enforce TLS (wss://) for all non-loopback hosts."""
     parsed = urlparse(ha_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+        or "@" in parsed.netloc or any(ch.isspace() or ord(ch) < 32 for ch in parsed.netloc)):
         raise ValueError("HA_URL must be a valid http(s):// URL.")
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
         raise ValueError("Refusing plaintext http/ws for non-loopback HA_URL; use https://.")
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-    return f"{ws_scheme}://{parsed.netloc}/api/websocket"
+    authority = parsed.netloc
+    if ws_scheme == "ws" and host == "localhost":
+        authority = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+    return f"{ws_scheme}://{authority}/api/websocket"
 
 
 def select_pulse_monitor(
@@ -334,47 +338,54 @@ class _StdlibWsClient:
             timeout=self._timeout,
         )
 
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        host_hdr = f"{host}:{port}" if parsed.port else host
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host_hdr}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._writer.write(req.encode("ascii"))
-        await self._writer.drain()
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_header = f"[{host}]" if ":" in host else host
+            host_hdr = f"{host_header}:{port}" if parsed.port else host_header
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host_hdr}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self._writer.write(req.encode("ascii"))
+            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout)
 
-        raw_hdr = await asyncio.wait_for(
-            self._reader.readuntil(b"\r\n\r\n"),
-            timeout=self._timeout,
-        )
-        lines = raw_hdr.decode("latin-1").split("\r\n")
-        if not lines or " 101 " not in lines[0]:
-            raise RuntimeError(f"WebSocket handshake failed: {lines[0] if lines else 'empty response'}")
+            raw_hdr = await asyncio.wait_for(
+                self._reader.readuntil(b"\r\n\r\n"),
+                timeout=self._timeout,
+            )
+            lines = raw_hdr.decode("latin-1").split("\r\n")
+            if not lines or " 101 " not in lines[0]:
+                raise RuntimeError("WebSocket handshake rejected")
 
-        headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-        expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
-        if headers.get("sec-websocket-accept") != expected:
-            raise RuntimeError("WebSocket handshake failed: invalid Sec-WebSocket-Accept")
-        return self
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+            connection = {item.strip().lower() for item in headers.get("connection", "").split(",")}
+            if headers.get("upgrade", "").lower() != "websocket" or "upgrade" not in connection:
+                raise RuntimeError("Invalid WebSocket upgrade headers")
+            if headers.get("sec-websocket-accept") != expected:
+                raise RuntimeError("WebSocket handshake failed: invalid Sec-WebSocket-Accept")
+            return self
+
+        except (Exception, asyncio.CancelledError):
+            await self.__aexit__(None, None, None)
+            raise
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self._writer is not None:
+        writer, self._writer = self._writer, None
+        self._reader = None
+        if writer is not None:
+            writer.close()
             try:
-                await self._send_frame(0x88, b"")
-            except Exception:
-                pass
-            self._writer.close()
-            try:
-                await self._writer.wait_closed()
-            except Exception:
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+            except (OSError, asyncio.TimeoutError):
                 pass
 
     async def _send_frame(self, opcode_byte: int, payload: bytes) -> None:
@@ -393,41 +404,52 @@ class _StdlibWsClient:
         header.extend(mask)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         self._writer.write(bytes(header) + masked)
-        await self._writer.drain()
+        await asyncio.wait_for(self._writer.drain(), timeout=self._timeout)
 
     async def send(self, text: str) -> None:
         await self._send_frame(0x81, text.encode("utf-8"))
 
-    async def recv(self) -> str:
-        assert self._reader is not None
-        chunks: list[bytes] = []
-        while True:
-            b1, b2 = await self._reader.readexactly(2)
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", await self._reader.readexactly(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
-            if length > 1_048_576:
-                raise RuntimeError("WebSocket frame exceeded 1 MiB safety limit")
-            mask_key = await self._reader.readexactly(4) if masked else b""
-            data = await self._reader.readexactly(length) if length else b""
-            if masked:
-                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    async def recv(self) -> dict:
+        raw = await asyncio.wait_for(self._recv_text(), timeout=self._timeout)
+        msg = json.loads(raw)
+        if not isinstance(msg, dict):
+            raise RuntimeError("Expected a Home Assistant WebSocket response object")
+        return msg
 
-            if opcode == 0x88:
+    async def _recv_text(self) -> str:
+        reader = self._reader
+        if reader is None:
+            raise ConnectionError("WebSocket is closed")
+        message = bytearray()
+        fragmented = False
+        while True:
+            b1, b2 = await reader.readexactly(2)
+            fin, opcode = bool(b1 & 0x80), b1 & 0x0F
+            length = b2 & 0x7F
+            if b1 & 0x70 or b2 & 0x80:
+                raise ConnectionError("Invalid WebSocket frame flags")
+            if opcode >= 8 and (not fin or length > 125 or opcode not in (8, 9, 10)):
+                raise ConnectionError("Invalid WebSocket control frame")
+            if length == 126:
+                length = struct.unpack("!H", await reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            if opcode < 8 and len(message) + length > 1_048_576:
+                raise ConnectionError("WebSocket message exceeded 1 MiB")
+            data = await reader.readexactly(length)
+            if opcode == 8:
                 raise EOFError("WebSocket closed by server")
-            if opcode == 0x89 & 0x0F:  # Ping (0x09)
+            if opcode == 9:
                 await self._send_frame(0x8A, data)
                 continue
-            if opcode == 0x0A:  # Pong
+            if opcode == 10:
                 continue
-            chunks.append(data)
+            if opcode != (0 if fragmented else 1):
+                raise ConnectionError("Invalid WebSocket text fragmentation")
+            message.extend(data)
             if fin:
-                return b"".join(chunks).decode("utf-8")
+                return message.decode("utf-8")
+            fragmented = True
 
 
 async def stream_loopback(
@@ -454,9 +476,10 @@ async def stream_loopback(
 
     try:
         async with _StdlibWsClient(ws_url) as ws:
-            await ws.recv()  # auth_required
+            if (await ws.recv()).get("type") != "auth_required":
+                raise RuntimeError("Home Assistant did not request WebSocket authentication.")
             await ws.send(json.dumps({"type": "auth", "access_token": ha_token}))
-            auth_resp = json.loads(await ws.recv())
+            auth_resp = await ws.recv()
             if auth_resp.get("type") != "auth_ok":
                 raise RuntimeError("Home Assistant WebSocket authentication failed.")
 
@@ -501,15 +524,22 @@ async def stream_loopback(
                             "session_id": session_id,
                         })
                     )
+                    response = await ws.recv()
+                    if response.get("type") != "result" or response.get("id") != msg_id:
+                        raise RuntimeError("Unexpected Home Assistant audio-frame response.")
+                    if response.get("success") is not True:
+                        raise RuntimeError("Home Assistant rejected the audio stream. Check the audio user permissions.")
                     msg_id += 1
-                    await ws.recv()
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                await asyncio.to_thread(proc.wait, timeout=2)
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def _list_verified_monitors() -> list[str]:
@@ -556,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(stream_loopback(ha_url, ha_token, explicit_source=args.source, sample_rate=args.rate))
     except KeyboardInterrupt:
         print("Stopped.")
-    except RuntimeError as exc:
+    except (OSError, EOFError, ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0

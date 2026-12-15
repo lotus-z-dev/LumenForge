@@ -1,5 +1,14 @@
 # Changelog
 
+## `v3.3.0`
+
+- NIX-SOC fences queued and in-flight light work during calibration or scene restoration. Starting a show stays blocked until the alert clears and local cleanup finishes.
+- Matter Native serializes connection setup, pins the verified peer for both WS and WSS, bounds incoming messages, and restricts dispatch to approved lighting commands. Explicit color modes and unbatched brightness/color pairs are preserved.
+- LumenForge entity controls enforce the same active-admin requirement as integration services. Non-admin audio allowlists use Home Assistant user IDs. Replay tracking covers interleaved sessions, and rejected frames stop generating choreography wakeups.
+- Linux bridge authentication and response handling have explicit timeouts, and LumenStudio stops stale polling and audio capture when its connection or lifecycle changes.
+- Photosensitive Guard is configurable in Home Assistant and available as a session switch under LumenStudio Advanced. New entries default to off, and upgrades retain the previous enabled behavior. The limiter dampens brightness and color changes. Effects can still flash.
+- The Matter scheduler budget now spans 8–80 commands per second, with a default of 40 for new configurations.
+
 ## `v3.2.0` (2026-12-15) — Freeze Root-Cause Fixes, Real-Music DSP Sync & Optical/Cymatic/Hypnagogic Effects
 
 - **Critical Live Freeze & Deadlock Fixes (`matter_native.py`, `preemption.py`, `scheduler.py`, `__init__.py`, `audio_ws.py`):**

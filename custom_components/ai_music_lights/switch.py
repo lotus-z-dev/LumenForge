@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import AiMusicLightsRuntime, device_info_for_entry
+from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for_entry
 from .const import DOMAIN, SIGNAL_STATE_UPDATE
 
 
@@ -24,6 +24,7 @@ async def async_setup_entry(
     async_add_entities([
         AiMusicLightsMasterSwitch(runtime, entry.entry_id),
         AiMusicLightsForceShowSwitch(runtime, entry.entry_id),
+        AiMusicLightsPhotosensitiveGuardSwitch(runtime, entry.entry_id),
     ])
 
 
@@ -60,9 +61,13 @@ class AiMusicLightsMasterSwitch(_BaseSwitch):
         return self._runtime.enabled
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_enabled(False)
 
 
@@ -78,7 +83,31 @@ class AiMusicLightsForceShowSwitch(_BaseSwitch):
         return self._runtime.force_show
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_force_show(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_force_show(False)
+
+
+class AiMusicLightsPhotosensitiveGuardSwitch(_BaseSwitch):
+    """Control optional light-command damping for the current integration session."""
+
+    _attr_name = "Photosensitive Guard"
+    _attr_unique_id = "ai_music_lights_photosensitive_guard"
+    _attr_icon = "mdi:lightbulb-alert-outline"
+
+    @property
+    def is_on(self) -> bool:
+        return self._runtime.guard.enabled
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        self._runtime.set_photosensitive_guard(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        self._runtime.set_photosensitive_guard(False)

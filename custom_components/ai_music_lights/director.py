@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import socket
+import ssl
 import time
 from typing import Any
 import unicodedata
@@ -79,43 +80,38 @@ def is_safe_local_ollama_url(url: str) -> bool:
     return True
 
 
-async def async_verify_host_resolution(url: str) -> bool:
-    """Verify via DNS/host resolution that the target resolves strictly to expected local IPs."""
+async def _async_verified_endpoint(url: str) -> tuple[str, str, str] | None:
+    """Resolve and validate the peer while retaining the original HTTP and TLS names."""
     if not is_safe_local_ollama_url(url):
-        return False
+        return None
     parsed = urlparse(url.strip())
     host = (parsed.hostname or "").lower()
-    port = parsed.port
-    if port is None:
-        return False
     try:
-        infos = await asyncio.to_thread(
-            socket.getaddrinfo,
-            host,
-            port,
-            0,
-            socket.SOCK_STREAM,
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, parsed.port, 0, socket.SOCK_STREAM),
+            timeout=3.0,
         )
-    except OSError:
-        return False
-    if not infos:
-        return False
+    except (OSError, asyncio.TimeoutError):
+        return None
 
+    addresses: list[str] = []
     for info in infos:
-        addr_raw = str(info[4][0]).split("%", 1)[0]
         try:
-            ip = ipaddress.ip_address(addr_raw)
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         except ValueError:
-            return False
-        if ip.is_multicast or ip.is_unspecified:
-            return False
-        if host == "host.containers.internal":
-            if not (ip.is_loopback or ip.is_private):
-                return False
-        else:
-            if not ip.is_loopback:
-                return False
-    return True
+            return None
+        if ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+            return None
+        if not (ip.is_loopback or (host == "host.containers.internal" and ip.is_private)):
+            return None
+        addresses.append(str(ip))
+    if not addresses:
+        return None
+
+    # Ollama typically binds the IPv4 loopback. IPv6-only listeners can use [::1].
+    address = next((ip for ip in addresses if ":" not in ip), addresses[0]) if host == "localhost" else addresses[0]
+    literal = f"[{address}]" if ":" in address else address
+    return f"{parsed.scheme}://{literal}:{parsed.port}", parsed.netloc, host
 
 
 def sanitize_metadata(text: str, max_len: int = 80) -> str:
@@ -186,6 +182,7 @@ class AiLightingDirector:
         ollama_enabled: bool = False,
     ) -> None:
         self._session = session
+        self._ssl_context: ssl.SSLContext | None = None
         self._ollama_enabled = bool(ollama_enabled)
         self._ollama_url = (
             ollama_url.strip().rstrip("/")
@@ -216,21 +213,33 @@ class AiLightingDirector:
     def update_lights(self, entity_ids: list[str]) -> None:
         self._entity_ids = list(entity_ids)
 
+    async def _async_request_options(self, host_header: str, tls_hostname: str) -> dict[str, Any]:
+        options: dict[str, Any] = {"headers": {"Host": host_header}, "allow_redirects": False}
+        if self._ollama_url.startswith("https:"):
+            # Keep pooled TLS connections scoped to the director's configured hostname.
+            if self._ssl_context is None:
+                self._ssl_context = await asyncio.to_thread(ssl.create_default_context)
+            options.update(ssl=self._ssl_context, server_hostname=tls_hostname)
+        return options
+
     async def async_probe_ollama(self) -> bool:
         """Probe local Ollama only when explicitly opted in and SSRF resolution passes."""
         if not self._ollama_enabled:
             self.ollama_available = False
             self.backend_status = "deterministic_local (ai disabled)"
             return False
-        if self._session is None or not await async_verify_host_resolution(self._ollama_url):
+        endpoint = None if self._session is None else await _async_verified_endpoint(self._ollama_url)
+        if endpoint is None:
             self.ollama_available = False
             self.backend_status = "deterministic_local"
             return False
+        origin, host_header, tls_hostname = endpoint
+        assert self._session is not None
         try:
             async with self._session.get(
-                f"{self._ollama_url}/api/tags",
+                f"{origin}/api/tags",
                 timeout=aiohttp.ClientTimeout(total=3.0),
-                allow_redirects=False,
+                **await self._async_request_options(host_header, tls_hostname),
             ) as resp:
                 if resp.status != 200:
                     self.ollama_available = False
@@ -356,8 +365,10 @@ class AiLightingDirector:
         now = time.monotonic()
         if not self._can_query_ollama(now):
             return base_plan
-        if not await async_verify_host_resolution(self._ollama_url):
+        endpoint = await _async_verified_endpoint(self._ollama_url)
+        if endpoint is None:
             return base_plan
+        origin, host_header, tls_hostname = endpoint
 
         async with self._sem:
             now = time.monotonic()
@@ -389,10 +400,10 @@ class AiLightingDirector:
             try:
                 assert self._session is not None
                 async with self._session.post(
-                    f"{self._ollama_url}/api/generate",
+                    f"{origin}/api/generate",
                     json=payload,
                     timeout=aiohttp.ClientTimeout(total=15.0),
-                    allow_redirects=False,
+                    **await self._async_request_options(host_header, tls_hostname),
                 ) as resp:
                     if resp.status == 200:
                         data = await _read_bounded_json(resp)

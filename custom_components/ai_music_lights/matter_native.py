@@ -3,7 +3,7 @@
 Zero third-party dependencies (uses pure Python stdlib asyncio RFC 6455 WebSocket).
 Design invariants:
 - Least privilege: strictly scoped to configured ``allowed_targets`` and lighting clusters
-  {OnOff (0x0006), LevelControl (0x0008), ColorControl (0x0300)}.
+  LevelControl (0x0008) and ColorControl (0x0300).
 - Respects each bulb's Matter ``FeatureMap`` (for example, never sends EnhancedHue when
   bit 1 of ColorControl FeatureMap is 0, and supports XY/CT fallback).
 - Uses ``batched_device_commands`` (Schema >= 14) to combine Level + Color into one atomic
@@ -22,6 +22,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -42,11 +43,13 @@ CLUSTER_SCENES_MGMT = 0x0062
 CLUSTER_GROUPCAST = 0x0065
 CLUSTER_COLOR_CONTROL = 0x0300
 
-_ALLOWED_LIGHTING_CLUSTERS = frozenset({
-    CLUSTER_ON_OFF,
-    CLUSTER_LEVEL_CONTROL,
-    CLUSTER_COLOR_CONTROL,
-})
+_ALLOWED_LIGHTING_COMMANDS = {
+    CLUSTER_LEVEL_CONTROL: frozenset({"MoveToLevel", "MoveToLevelWithOnOff", "StopWithOnOff"}),
+    CLUSTER_COLOR_CONTROL: frozenset({
+        "MoveToHueAndSaturation", "EnhancedMoveToHueAndSaturation",
+        "MoveToColor", "MoveToColorTemperature",
+    }),
+}
 
 LEVEL_FEAT_ON_OFF = 0x01
 LEVEL_FEAT_LIGHTING = 0x02
@@ -308,7 +311,7 @@ def build_level_command(
     """Build a Matter LevelControl (0x0008) MoveToLevel(WithOnOff) command payload."""
     b_clamped = max(1, min(100, int(round(brightness_pct))))
     level = max(1, min(254, int(round((b_clamped / 100.0) * 254.0))))
-    trans_ds = max(0, min(65534, int(round(max(0.0, float(transition_sec)) * 10.0))))
+    trans_ds = max(0, min(65534, math.floor(max(0.0, float(transition_sec)) * 10.0 + 0.5)))
     return {
         "cluster_id": CLUSTER_LEVEL_CONTROL,
         "command_name": "MoveToLevelWithOnOff" if with_on_off else "MoveToLevel",
@@ -331,11 +334,11 @@ def build_color_command(
     prefer_enhanced_hue: bool = False,
 ) -> dict[str, Any] | None:
     """Build a ColorControl (0x0300) command strictly respecting bulb FeatureMap bits."""
-    trans_ds = max(0, min(65534, int(round(max(0.0, float(transition_sec)) * 10.0))))
+    trans_ds = max(0, min(65534, math.floor(max(0.0, float(transition_sec)) * 10.0 + 0.5)))
     hue_deg = float(hs_color[0]) % 360.0
     sat_pct = max(0.0, min(100.0, float(hs_color[1])))
 
-    if prefer_enhanced_hue and (color_feature_map & COLOR_FEAT_ENHANCED_HUE):
+    if xy_color is None and kelvin is None and prefer_enhanced_hue and (color_feature_map & COLOR_FEAT_ENHANCED_HUE):
         enh_hue = max(0, min(65535, int(round((hue_deg / 360.0) * 65535.0))))
         sat = max(0, min(254, int(round((sat_pct / 100.0) * 254.0))))
         return {
@@ -350,7 +353,7 @@ def build_color_command(
             },
         }
 
-    if color_feature_map & COLOR_FEAT_HS:
+    if xy_color is None and kelvin is None and color_feature_map & COLOR_FEAT_HS:
         hue = max(0, min(254, int(round((hue_deg / 360.0) * 254.0))))
         sat = max(0, min(254, int(round((sat_pct / 100.0) * 254.0))))
         return {
@@ -418,8 +421,8 @@ def build_ws_invoke_payload(
         raise ValueError("At least one Matter command is required")
     for cmd in commands:
         cid = int(cmd["cluster_id"])
-        if cid not in _ALLOWED_LIGHTING_CLUSTERS:
-            raise PermissionError(f"Cluster 0x{cid:04X} is outside lighting least-privilege allowlist")
+        if cmd["command_name"] not in _ALLOWED_LIGHTING_COMMANDS.get(cid, ()):
+            raise PermissionError("Matter command is outside the lighting allowlist")
 
     if len(commands) > 1 and supports_batching:
         return {
@@ -477,6 +480,7 @@ class MatterNativeBridge:
         self._server_schema_version = 0
         self._msg_seq = 0
         self._write_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._consecutive_timeouts = 0
@@ -555,40 +559,57 @@ class MatterNativeBridge:
 
     async def async_connect(self) -> bool:
         """Connect over pure-stdlib WS to a DNS-verified local/private matterjs-server URL."""
-        if self._mode_requested == "universal":
+        async with self._connect_lock:
+            if self._mode_requested == "universal":
+                return False
+            if self._connected:
+                return True
+            if not self.can_attempt_reconnect():
+                return False
+            await self._async_disconnect()
+            return await self._async_connect()
+
+    async def _async_connect(self) -> bool:
+        ws_url = self._ws_url
+        try:
+            verified_ip = await asyncio.wait_for(
+                async_verify_matter_host_resolution(ws_url), timeout=self._timeout_sec
+            )
+        except asyncio.TimeoutError:
+            verified_ip = None
+        if ws_url != self._ws_url or self._mode_requested == "universal":
             return False
-        await self.async_disconnect()
-        verified_ip = await async_verify_matter_host_resolution(self._ws_url)
         if not verified_ip:
             self.last_error = "Matter WS URL missing, invalid, or resolved outside local/private ranges."
             self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
             self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
             return False
 
-        parsed = urlparse(self._ws_url.strip())
+        parsed = urlparse(ws_url)
         host = parsed.hostname or verified_ip
         use_tls = parsed.scheme == "wss"
         port = parsed.port or (443 if use_tls else 5580)
         path = parsed.path or "/ws"
 
         try:
-            ssl_ctx = ssl.create_default_context() if use_tls else None
-            connect_host = verified_ip if not use_tls else host
+            ssl_ctx = await asyncio.to_thread(ssl.create_default_context) if use_tls else None
+            tls_options = {"server_hostname": host} if use_tls else {}
+            host_header = f"[{host}]" if ":" in host else host
             self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_host, port, ssl=ssl_ctx),
+                asyncio.open_connection(verified_ip, port, ssl=ssl_ctx, **tls_options),
                 timeout=self._timeout_sec,
             )
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             req = (
                 f"GET {path} HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
+                f"Host: {host_header}:{port}\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             )
             self._writer.write(req.encode("ascii"))
-            await self._writer.drain()
+            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout_sec)
 
             raw_hdr = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), timeout=self._timeout_sec)
             hdr_lines = raw_hdr.decode("latin-1").split("\r\n")
@@ -601,11 +622,16 @@ class MatterNativeBridge:
                 if ":" in line
                 for k, v in [line.split(":", 1)]
             }
+            connection = {item.strip().lower() for item in hdr_map.get("connection", "").split(",")}
+            if hdr_map.get("upgrade", "").lower() != "websocket" or "upgrade" not in connection:
+                raise RuntimeError("Invalid Matter WS upgrade headers")
             if hdr_map.get("sec-websocket-accept") != expected:
                 raise RuntimeError("Invalid Sec-WebSocket-Accept from matterjs-server")
 
             hello_raw = await asyncio.wait_for(self._recv_frame(), timeout=self._timeout_sec)
             hello = json.loads(hello_raw)
+            if not isinstance(hello, dict) or ws_url != self._ws_url or self._mode_requested == "universal":
+                raise RuntimeError("Matter WS connection settings changed or server hello was invalid")
             raw_sdk = str(hello.get("sdk_version", ""))[:64]
             self._server_sdk_version = re.sub(r"[\x00-\x1f\x7f]", "", raw_sdk)
             self._server_schema_version = int(hello.get("schema_version", 0) or 0)
@@ -616,11 +642,14 @@ class MatterNativeBridge:
             self.last_error = ""
             self._reader_task = asyncio.create_task(self._reader_loop())
             return True
+        except asyncio.CancelledError:
+            await self._async_disconnect()
+            raise
         except Exception as exc:
             self.last_error = str(exc)
             self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
             self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
-            await self.async_disconnect()
+            await self._async_disconnect()
             return False
 
     async def _cleanup_connection(self, reason: str = "") -> None:
@@ -646,8 +675,12 @@ class MatterNativeBridge:
             except Exception:
                 pass
 
-    async def async_disconnect(self) -> None:
-        self._connected = False
+    async def async_disconnect(self, *, expected_writer: asyncio.StreamWriter | None = None) -> None:
+        async with self._connect_lock:
+            if expected_writer is None or expected_writer is self._writer:
+                await self._async_disconnect()
+
+    async def _async_disconnect(self) -> None:
         task = self._reader_task
         self._reader_task = None
         if task is not None and not task.done() and asyncio.current_task() is not task:
@@ -673,45 +706,46 @@ class MatterNativeBridge:
             if self._writer is None:
                 raise ConnectionError("Matter WS writer is closed")
             self._writer.write(bytes(hdr) + masked)
-            await self._writer.drain()
+            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout_sec)
 
     async def _send_frame(self, text: str) -> None:
         await self._send_raw_frame(0x01, text.encode("utf-8"))
 
     async def _recv_frame(self) -> str:
-        chunks: list[bytes] = []
+        reader = self._reader
+        if reader is None:
+            raise ConnectionError("Matter WS reader is closed")
+        message = bytearray()
+        fragmented = False
         while True:
-            reader = self._reader
-            if reader is None:
-                raise ConnectionError("Matter WS reader is closed")
             b1, b2 = await reader.readexactly(2)
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            ln = b2 & 0x7F
-            if ln == 126:
-                ln = struct.unpack("!H", await reader.readexactly(2))[0]
-            elif ln == 127:
-                ln = struct.unpack("!Q", await reader.readexactly(8))[0]
-            if ln > 2_097_152:
-                raise RuntimeError("Matter WS frame exceeded 2 MiB safety cap")
-            mkey = await reader.readexactly(4) if masked else b""
-            data = await reader.readexactly(ln) if ln else b""
-            if masked:
-                data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
-            if opcode == 0x08:
+            fin, opcode = bool(b1 & 0x80), b1 & 0x0F
+            length = b2 & 0x7F
+            if b1 & 0x70 or b2 & 0x80:
+                raise ConnectionError("Invalid Matter WS frame flags")
+            if opcode >= 8 and (not fin or length > 125 or opcode not in (8, 9, 10)):
+                raise ConnectionError("Invalid Matter WS control frame")
+            if length == 126:
+                length = struct.unpack("!H", await reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            if opcode < 8 and len(message) + length > 2_097_152:
+                raise ConnectionError("Matter WS message exceeded 2 MiB safety cap")
+            data = await reader.readexactly(length)
+            if opcode == 8:
                 raise EOFError("Matter WS closed")
-            if opcode == 0x09:
-                # RFC 6455 requires answering Ping (0x09) with masked Pong (0x0A).
-                if self._writer is not None:
-                    await self._send_raw_frame(0x0A, data[:125])
-                    self.pongs_sent += 1
+            if opcode == 9:
+                await self._send_raw_frame(0x0A, data)
+                self.pongs_sent += 1
                 continue
-            if opcode == 0x0A:
+            if opcode == 10:
                 continue
-            chunks.append(data)
+            if opcode != (0 if fragmented else 1):
+                raise ConnectionError("Invalid Matter WS text fragmentation")
+            message.extend(data)
             if fin:
-                return b"".join(chunks).decode("utf-8", "replace")
+                return message.decode("utf-8")
+            fragmented = True
 
     async def _reader_loop(self) -> None:
         """Continuously drain WS frames, reply to Pings, and dispatch message_id responses."""
@@ -744,6 +778,7 @@ class MatterNativeBridge:
         if len(self._pending) >= 64:
             raise RuntimeError("Matter Native pending request queue full (64)")
 
+        writer = self._writer
         mid = str(payload["message_id"])
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -757,7 +792,7 @@ class MatterNativeBridge:
             except Exception as exc:
                 self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
                 self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
-                await self.async_disconnect()
+                await self.async_disconnect(expected_writer=writer)
                 raise ConnectionError(f"Matter WS send failed: {exc}") from exc
 
             try:
@@ -767,13 +802,17 @@ class MatterNativeBridge:
                 if self._consecutive_timeouts >= 3:
                     self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
                     self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
-                    await self.async_disconnect()
+                    await self.async_disconnect(expected_writer=writer)
                 raise
 
             self._consecutive_timeouts = 0
             return msg
         finally:
             self._pending.pop(mid, None)
+            if fut.done() and not fut.cancelled():
+                fut.exception()
+            elif not fut.done():
+                fut.cancel()
 
     async def async_send_commands(
         self,
@@ -788,23 +827,33 @@ class MatterNativeBridge:
             self.fallback_to_universal_count += 1
             raise ConnectionError("Matter Native WebSocket is not connected")
 
-        self._msg_seq += 1
-        mid = f"lf_{self._msg_seq}"
-        payload = build_ws_invoke_payload(
-            target,
-            commands,
-            message_id=mid,
-            supports_batching=self.supports_batching,
-        )
-        # Bound native RPC wait so Universal Mode fallback still completes inside scheduler timeout.
-        msg = await self._async_rpc(payload, timeout_sec=min(1.2, self._timeout_sec))
-        if "error_code" in msg:
-            raise RuntimeError(f"Matter error {msg.get('error_code')}: {msg.get('details', '')}")
-        if payload["command"] == "batched_device_commands":
-            self.batched_invokes_sent += 1
-            self.batch_packets_saved += max(0, len(commands) - 1)
-        else:
-            self.single_invokes_sent += 1
+        if not commands:
+            raise ValueError("At least one Matter command is required")
+        batches = [commands] if self.supports_batching else [[command] for command in commands]
+        # Validate the complete request before sending its first command.
+        payloads = []
+        for batch in batches:
+            self._msg_seq += 1
+            payloads.append(build_ws_invoke_payload(
+                target, batch, message_id=f"lf_{self._msg_seq}", supports_batching=self.supports_batching
+            ))
+        msg: dict[str, Any] = {}
+        deadline = time.monotonic() + min(1.2, self._timeout_sec)
+        writer = self._writer
+        for payload in payloads:
+            if writer is not self._writer:
+                raise ConnectionError("Matter WS changed during native dispatch")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            msg = await self._async_rpc(payload, timeout_sec=remaining)
+            if "error_code" in msg:
+                raise RuntimeError("Matter server rejected the lighting command")
+            if payload["command"] == "batched_device_commands":
+                self.batched_invokes_sent += 1
+                self.batch_packets_saved += len(commands) - 1
+            else:
+                self.single_invokes_sent += 1
         return msg
 
     async def async_stop_all_transitions(self) -> int:
@@ -834,7 +883,7 @@ class MatterNativeBridge:
         payload = {"message_id": mid, "command": "get_nodes"}
         msg = await self._async_rpc(payload, timeout_sec=self._timeout_sec)
         if "error_code" in msg:
-            raise RuntimeError(f"Matter get_nodes error {msg.get('error_code')}")
+            raise RuntimeError("Matter server rejected get_nodes")
         res = msg.get("result")
         return res if isinstance(res, list) else []
 

@@ -6,7 +6,7 @@
  * and posts bounded DSP frames at <= 20 Hz while immediately forwarding beat events.
  */
 
-import { LumenDspEngine } from "./lumen-dsp-core.js";
+import { LumenDspEngine } from "./lumen-dsp-core.js?v=3.3.0";
 
 const BaseProcessor =
   typeof AudioWorkletProcessor !== "undefined" ? AudioWorkletProcessor : class {};

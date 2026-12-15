@@ -366,7 +366,7 @@ class MatterHyperScheduler:
         self.reset_session_cache()
 
     def resume(self) -> None:
-        if self._paused:
+        if self._paused and not self._calibrating:
             self._paused = False
             self._session_id = uuid.uuid4().hex[:12]
 
@@ -475,6 +475,7 @@ class MatterHyperScheduler:
                     entity_id,
                     cmd.brightness_pct,
                     cmd.transition_sec,
+                    hs_color=cmd.hs_color,
                     prev_brightness_pct=prev_b,
                     now=now,
                 )
@@ -482,7 +483,7 @@ class MatterHyperScheduler:
                 cap = self.get_capability(entity_id)
                 built = build_service_payload(
                     cap,
-                    cmd.hs_color,
+                    guarded.clamped_hs_color or cmd.hs_color,
                     guarded.brightness_pct,
                     guarded.transition_sec,
                     st.last_sent,
@@ -571,14 +572,32 @@ class MatterHyperScheduler:
             return self.get_telemetry()
         self._calibrating = True
         was_paused = self._paused
+        generation = self._generation + 1
         try:
             await self.async_pause_and_drain()
 
-            async def _bounded_call(svc: str, payload: dict[str, Any]) -> None:
-                await asyncio.wait_for(
-                    self._call_light(svc, payload),
-                    timeout=self._call_timeout_sec,
-                )
+            last_probe_at: dict[str, float] = {}
+
+            async def _bounded_call(eid: str, payload: dict[str, Any]) -> float:
+                if self._guard.enabled and eid in last_probe_at:
+                    await asyncio.sleep(max(0.0, last_probe_at[eid] + 0.4 - time.monotonic()))
+                await self._bucket.acquire(1.0)
+                if generation != self._generation or (should_abort_fn and should_abort_fn()):
+                    raise asyncio.CancelledError
+                if self._guard.enabled:
+                    payload = {**payload, "transition": 0.4}
+                started = time.monotonic()
+                last_probe_at[eid] = started
+                task = asyncio.create_task(asyncio.wait_for(
+                    self._call_light("turn_on", payload), timeout=self._call_timeout_sec
+                ))
+                self._inflight[eid] = task
+                try:
+                    await task
+                    return time.monotonic() - started
+                finally:
+                    if self._inflight.get(eid) is task:
+                        self._inflight.pop(eid, None)
 
             async def _probe_one(eid: str) -> None:
                 if should_abort_fn and should_abort_fn():
@@ -598,22 +617,16 @@ class MatterHyperScheduler:
                     elif cap.preferred_mode == "color_temp":
                         baseline["color_temp_kelvin"] = max(cap.min_kelvin, min(cap.max_kelvin, 4000))
 
-                    await self._bucket.acquire(1.0)
-                    if should_abort_fn and should_abort_fn():
-                        return
-                    await _bounded_call("turn_on", baseline)
+                    await _bounded_call(eid, baseline)
 
                     level_samples: list[float] = []
                     for target_b in (88, 72):
                         if should_abort_fn and should_abort_fn():
                             return
-                        await self._bucket.acquire(1.0)
-                        t0 = time.monotonic()
-                        await _bounded_call(
-                            "turn_on",
+                        dt_sec = await _bounded_call(
+                            eid,
                             {"entity_id": eid, "brightness_pct": target_b, "transition": 0},
                         )
-                        dt_sec = time.monotonic() - t0
                         level_samples.append(dt_sec * 1000.0)
                         st.record_ack(dt_sec, time.monotonic())
                     st.level_call_ms = round(sum(level_samples) / len(level_samples), 1)
@@ -644,10 +657,7 @@ class MatterHyperScheduler:
                     for cp in color_payloads:
                         if should_abort_fn and should_abort_fn():
                             return
-                        await self._bucket.acquire(1.0)
-                        t0 = time.monotonic()
-                        await _bounded_call("turn_on", cp)
-                        dt_sec = time.monotonic() - t0
+                        dt_sec = await _bounded_call(eid, cp)
                         color_samples.append(dt_sec * 1000.0)
                         st.record_ack(dt_sec, time.monotonic())
 
@@ -667,7 +677,8 @@ class MatterHyperScheduler:
             return self.get_telemetry()
         finally:
             self._calibrating = False
-            self._paused = True if (should_abort_fn and should_abort_fn()) else was_paused
+            if generation == self._generation and not (should_abort_fn and should_abort_fn()):
+                self._paused = was_paused
 
     def get_telemetry(self) -> dict[str, Any]:
         """Return honest, separated performance telemetry for HA UI & WebSocket card."""
@@ -751,6 +762,7 @@ class MatterHyperScheduler:
             "dropped_expired": total_expired,
             "dropped_stale_generation": total_stale_gen,
             "skipped_redundant": total_skipped,
+            "guard_enabled": guard_stats["enabled"],
             "guard_clamped_frames": guard_stats["clamped_frames"],
             "guard_max_flash_hz": guard_stats["max_flash_hz"],
             "generation": self._generation,

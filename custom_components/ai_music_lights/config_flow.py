@@ -23,6 +23,7 @@ from .const import (
     CONF_OLLAMA_URL,
     CONF_PREEMPT_ENTITIES,
     CONF_PERF_PROFILE,
+    CONF_PHOTOSENSITIVE_GUARD,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
     CONF_SYNC_OFFSET_MS,
@@ -36,6 +37,7 @@ from .const import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PERF_PROFILE,
+    DEFAULT_PHOTOSENSITIVE_GUARD,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
     DEFAULT_TRANSPORT_MODE,
@@ -95,6 +97,10 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_ALLOW_HARD_BLACKOUT,
                 default=defaults.get(CONF_ALLOW_HARD_BLACKOUT, False),
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_PHOTOSENSITIVE_GUARD,
+                default=defaults.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD),
             ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_SYNC_OFFSET_MS,
@@ -180,6 +186,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_RESTORE_SCENE: bool(raw.get(CONF_RESTORE_SCENE, True)),
             CONF_CINEMA_AUTO: bool(raw.get(CONF_CINEMA_AUTO, True)),
             CONF_ALLOW_HARD_BLACKOUT: bool(raw.get(CONF_ALLOW_HARD_BLACKOUT, False)),
+            CONF_PHOTOSENSITIVE_GUARD: bool(raw.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD)),
             CONF_SYNC_OFFSET_MS: int(
                 max(
                     MIN_SYNC_OFFSET_MS,
@@ -220,6 +227,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
                     **user_input,
+                    CONF_PHOTOSENSITIVE_GUARD: user_input.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD),
                     CONF_AUDIO_ALLOWED_USERS: str(
                         user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
                     ).strip(),
@@ -245,6 +253,7 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         current = {**self.config_entry.data, **self.config_entry.options}
+        current.setdefault(CONF_PHOTOSENSITIVE_GUARD, True)
 
         if user_input is not None:
             ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
@@ -258,6 +267,7 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
                     **user_input,
+                    CONF_PHOTOSENSITIVE_GUARD: user_input.get(CONF_PHOTOSENSITIVE_GUARD, current[CONF_PHOTOSENSITIVE_GUARD]),
                     CONF_AUDIO_ALLOWED_USERS: str(
                         user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
                     ).strip(),

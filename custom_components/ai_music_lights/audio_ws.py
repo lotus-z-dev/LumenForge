@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
 import re
 import time
@@ -151,27 +152,29 @@ class AudioFrameStore:
         self._timeout_sec = float(timeout_sec)
         self._beat_latch_ttl_sec = max(0.05, float(beat_latch_ttl_sec))
         self._latest: AudioFrame | None = None
-        self._last_accept_ts = 0.0
+        self._last_accept_ts = float("-inf")
         self._pending_beat_until = 0.0
         self._pending_downbeat_until = 0.0
-        self._last_session_id = ""
-        self._last_seq = 0
+        self._session_sequences: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.accepted_frames = 0
         self.rate_dropped_frames = 0
         self.latched_beats = 0
         self.replay_rejected_frames = 0
 
-    def ingest(self, msg: dict[str, Any], now: float | None = None) -> bool:
+    def ingest(self, msg: dict[str, Any], now: float | None = None, *, user_id: str = "") -> bool:
         """Validate and store latest DSP frame within 20 Hz cap without ever dropping beat events."""
         t = time.monotonic() if now is None else now
         frame = validate_audio_frame(msg, now=t)
 
         if frame.session_id and frame.seq > 0:
-            if frame.session_id == self._last_session_id and frame.seq <= self._last_seq:
+            session_key = (user_id, frame.session_id)
+            if frame.seq <= self._session_sequences.get(session_key, 0):
                 self.replay_rejected_frames += 1
                 raise ValueError("Stale or replayed audio frame sequence")
-            self._last_session_id = frame.session_id
-            self._last_seq = frame.seq
+            self._session_sequences[session_key] = frame.seq
+            self._session_sequences.move_to_end(session_key)
+            if len(self._session_sequences) > 256:
+                self._session_sequences.popitem(last=False)
 
         # Always latch beat and downbeat events even if the scalar payload hits the 20 Hz rate cap.
         if frame.beat:
@@ -184,26 +187,6 @@ class AudioFrameStore:
 
         if (t - self._last_accept_ts) < self._min_interval:
             self.rate_dropped_frames += 1
-            if (frame.beat or frame.downbeat) and self._latest is not None:
-                self._latest = replace(
-                    self._latest,
-                    bass=max(self._latest.bass, frame.bass),
-                    energy=max(self._latest.energy, frame.energy),
-                    beat=self._latest.beat or frame.beat,
-                    downbeat=self._latest.downbeat or frame.downbeat,
-                    bpm=frame.bpm,
-                    next_beat_ms=frame.next_beat_ms,
-                    beat_phase=frame.beat_phase,
-                    beat_in_bar=frame.beat_in_bar,
-                    onset_strength=max(self._latest.onset_strength, frame.onset_strength),
-                    source=frame.source,
-                    timestamp=t,
-                    source_ts_ms=frame.source_ts_ms,
-                    seq=frame.seq or self._latest.seq,
-                    session_id=frame.session_id or self._latest.session_id,
-                    confidence=frame.confidence,
-                    is_silent=frame.is_silent,
-                )
             return False
 
         self._last_accept_ts = t
@@ -250,8 +233,7 @@ def is_authorized_audio_user(connection: Any, runtime: Any) -> bool:
     if not allowed:
         return False
     uid = str(getattr(user, "id", "") or "").strip()
-    uname = str(getattr(user, "name", "") or "").strip()
-    return (uid in allowed) or (uname in allowed)
+    return bool(uid and uid in allowed)
 
 
 @websocket_api.websocket_command(
@@ -297,16 +279,14 @@ def ws_audio_frame(
         connection.send_error(msg["id"], "unauthorized", "User is not authorized to stream audio telemetry")
         return
     try:
-        accepted = runtime.audio_store.ingest(msg)
-        if hasattr(runtime, "notify_audio_event"):
-            try:
-                onset_val = float(msg.get("onset_strength", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                onset_val = 0.0
-            runtime.notify_audio_event(
-                is_beat=bool(msg.get("beat") or msg.get("downbeat")),
-                onset_strength=onset_val,
-            )
+        accepted = runtime.audio_store.ingest(msg, user_id=connection.user.id)
+        if accepted:
+            frame = runtime.audio_store.get_active_frame()
+            if frame is not None:
+                runtime.notify_audio_event(
+                    is_beat=frame.beat or frame.downbeat,
+                    onset_strength=frame.onset_strength,
+                )
         connection.send_result(msg["id"], {"accepted": accepted})
     except ValueError as exc:
         connection.send_error(msg["id"], "invalid_frame", str(exc))
