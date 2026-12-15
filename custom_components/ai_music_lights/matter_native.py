@@ -59,6 +59,155 @@ COLOR_FEAT_CT = 0x10
 TRANSPORT_MODES: tuple[str, ...] = ("auto", "universal", "matter_native", "research")
 _LOCAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
 _ALLOWED_LOCAL_NAMES = frozenset({"localhost", "matter-server", "matterjs-server", "host.containers.internal"})
+_ENTITY_UID_RE = re.compile(r"^([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-(\d+)(?:-|$)")
+_DEVICE_ID_RE = re.compile(r"^deviceid_([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})(?:-|$)")
+
+
+def _clean_text(raw: Any, max_len: int = 64, default: str = "") -> str:
+    val = re.sub(r"[\x00-\x1f\x7f]", "", str(raw if raw is not None else "")).strip()
+    return val[:max_len] if val else default
+
+
+def parse_matter_entity_address(
+    unique_id: str | None,
+    device_identifiers: set[tuple[str, str]] | None = None,
+) -> tuple[int, int | None] | None:
+    """Extract (node_id, endpoint_id) from Home Assistant Matter registry keys without retaining fabric IDs."""
+    if unique_id:
+        m = _ENTITY_UID_RE.match(str(unique_id).strip())
+        if m:
+            node_id = int(m.group(2), 16)
+            ep_id = int(m.group(3))
+            if node_id > 0 and 1 <= ep_id <= 65534:
+                return (node_id, ep_id)
+    if device_identifiers:
+        for domain, ident in device_identifiers:
+            if str(domain) != "matter":
+                continue
+            dm = _DEVICE_ID_RE.match(str(ident).strip())
+            if dm:
+                node_id = int(dm.group(2), 16)
+                if node_id > 0:
+                    return (node_id, None)
+    return None
+
+
+def detect_node_transport(attrs: dict[str, Any], ep0_clusters: list[int]) -> str:
+    """Infer Matter link layer from NetworkCommissioning FeatureMap (0/49/65532) or diag clusters."""
+    nc_fmap = attrs.get("0/49/65532")
+    if isinstance(nc_fmap, int) and not isinstance(nc_fmap, bool):
+        if nc_fmap & 0x01:
+            return "wifi"
+        if nc_fmap & 0x02:
+            return "thread"
+        if nc_fmap & 0x04:
+            return "ethernet"
+    ep0_set = set(ep0_clusters)
+    if 54 in ep0_set:
+        return "wifi"
+    if 53 in ep0_set:
+        return "thread"
+    if 55 in ep0_set:
+        return "ethernet"
+    return "wifi" if 49 in ep0_set else "unknown"
+
+
+def parse_matter_node_attributes(
+    node_dict: dict[str, Any],
+    entity_id: str,
+    preferred_endpoint: int | None = None,
+) -> tuple[MatterNodeTarget, str] | None:
+    """Parse a read-only matterjs-server get_nodes record into (MatterNodeTarget, transport)."""
+    if not isinstance(node_dict, dict) or not entity_id:
+        return None
+    try:
+        node_id = int(node_dict.get("node_id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if node_id <= 0:
+        return None
+
+    attrs = node_dict.get("attributes")
+    if not isinstance(attrs, dict):
+        return None
+
+    raw_ep0 = attrs.get("0/29/1")
+    ep0_clusters = [int(c) for c in raw_ep0] if isinstance(raw_ep0, list) else []
+
+    candidate_eps = sorted({
+        int(k.split("/", 1)[0])
+        for k in attrs
+        if isinstance(k, str) and k.endswith("/29/1") and k.split("/", 1)[0].isdigit()
+    })
+    chosen_ep = 1
+    if preferred_endpoint is not None and f"{preferred_endpoint}/29/1" in attrs:
+        chosen_ep = int(preferred_endpoint)
+    else:
+        for ep in candidate_eps:
+            if ep < 1:
+                continue
+            cl = attrs.get(f"{ep}/29/1")
+            if isinstance(cl, list) and (
+                CLUSTER_LEVEL_CONTROL in cl or CLUSTER_COLOR_CONTROL in cl
+            ):
+                chosen_ep = ep
+                break
+        else:
+            if preferred_endpoint is not None and 1 <= preferred_endpoint <= 65534:
+                chosen_ep = int(preferred_endpoint)
+
+    raw_ep_cl = attrs.get(f"{chosen_ep}/29/1")
+    ep_clusters = [int(c) for c in raw_ep_cl] if isinstance(raw_ep_cl, list) else []
+
+    lvl_raw = attrs.get(f"{chosen_ep}/{CLUSTER_LEVEL_CONTROL}/65532")
+    if isinstance(lvl_raw, int) and not isinstance(lvl_raw, bool):
+        lvl_fmap = lvl_raw
+    elif CLUSTER_LEVEL_CONTROL in ep_clusters:
+        lvl_fmap = LEVEL_FEAT_ON_OFF | LEVEL_FEAT_LIGHTING
+    else:
+        lvl_fmap = 0
+
+    col_raw = attrs.get(f"{chosen_ep}/{CLUSTER_COLOR_CONTROL}/65532")
+    if isinstance(col_raw, int) and not isinstance(col_raw, bool):
+        col_fmap = col_raw
+    elif CLUSTER_COLOR_CONTROL in ep_clusters:
+        col_fmap = COLOR_FEAT_HS
+    else:
+        col_fmap = 0
+
+    target = MatterNodeTarget(
+        entity_id=entity_id,
+        node_id=node_id,
+        endpoint_id=chosen_ep,
+        level_feature_map=lvl_fmap,
+        color_feature_map=col_fmap,
+        vendor=_clean_text(attrs.get("0/40/1"), 64, "Generic"),
+        product=_clean_text(attrs.get("0/40/3"), 64, "Matter Light"),
+        software_version=_clean_text(attrs.get("0/40/10"), 32, "unknown"),
+        clusters_ep0=tuple(ep0_clusters),
+        clusters_ep1=tuple(ep_clusters),
+        available=bool(node_dict.get("available", True)),
+    )
+    transport = detect_node_transport(attrs, ep0_clusters)
+    return (target, transport)
+
+
+def discover_matter_ws_url_from_hass(hass: Any) -> str:
+    """Safely inspect Home Assistant's Matter config entry for a local/private WS URL."""
+    entries_api = getattr(hass, "config_entries", None)
+    if entries_api is None or not hasattr(entries_api, "async_entries"):
+        return ""
+    try:
+        entries = entries_api.async_entries("matter") or []
+    except Exception:
+        return ""
+    for entry in entries:
+        data = getattr(entry, "data", {}) or {}
+        options = getattr(entry, "options", {}) or {}
+        candidate = str(options.get("url") or data.get("url") or "").strip()
+        if candidate and is_safe_matter_server_url(candidate):
+            return candidate
+    return ""
 
 
 def is_safe_matter_server_url(url: str) -> bool:
@@ -355,6 +504,13 @@ class MatterNativeBridge:
             self._mode_requested = mode
         return self._mode_requested
 
+    def set_ws_url(self, ws_url: str) -> bool:
+        clean = str(ws_url or "").strip()
+        if clean and is_safe_matter_server_url(clean):
+            self._ws_url = clean
+            return True
+        return False
+
     def register_targets(self, targets: list[MatterNodeTarget]) -> None:
         """Populate allowlisted Matter targets strictly limited to configured HA light entities."""
         clean: dict[str, MatterNodeTarget] = {}
@@ -550,6 +706,24 @@ class MatterNativeBridge:
             except Exception as exc:
                 _LOGGER.debug("Failed StopWithOnOff on %s: %s", eid, exc)
         return stopped
+
+    async def async_fetch_nodes(self) -> list[dict[str, Any]]:
+        """Query read-only get_nodes snapshot from connected matterjs-server."""
+        if not self._connected or self._writer is None or self._reader is None:
+            raise ConnectionError("Matter Native WebSocket is not connected")
+        async with self._io_lock:
+            self._msg_seq += 1
+            mid = f"lf_{self._msg_seq}"
+            payload = {"message_id": mid, "command": "get_nodes"}
+            await asyncio.wait_for(self._send_frame(json.dumps(payload)), timeout=self._timeout_sec)
+            while True:
+                raw = await asyncio.wait_for(self._recv_frame(), timeout=self._timeout_sec)
+                msg = json.loads(raw)
+                if msg.get("message_id") == mid:
+                    if "error_code" in msg:
+                        raise RuntimeError(f"Matter get_nodes error {msg.get('error_code')}")
+                    res = msg.get("result")
+                    return res if isinstance(res, list) else []
 
     def get_telemetry(self) -> dict[str, Any]:
         return {

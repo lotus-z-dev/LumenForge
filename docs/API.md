@@ -3,7 +3,8 @@
 ## 1. Home Assistant Services (Admin Required)
 - `ai_music_lights.enable` — Enables choreography engine.
 - `ai_music_lights.disable` — Drains queues, halts transitions, restores prior scene (unless preempted).
-- `ai_music_lights.calibrate_lights` — Runs safe 3-second RTT probe across configured bulbs (aborts cleanly on preemption; respects CT-only bulbs).
+- `ai_music_lights.calibrate_lights` — Runs safe 3-second RTT probe across configured bulbs and updates local `HardwareProfileRegistry` P50/P95/jitter.
+- `ai_music_lights.refresh_matter_nodes` — Re-runs read-only Matter node, `FeatureMap`, and Groupcast capability auto-discovery.
 - `ai_music_lights.set_effect` — Switches effect mode (`effect` validated strictly against `EFFECTS`).
 
 ## 2. Home Assistant WebSocket Commands

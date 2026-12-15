@@ -212,7 +212,11 @@ from ai_music_lights.matter_native import (  # noqa: E402
     build_level_command,
     build_stop_command,
     build_ws_invoke_payload,
+    detect_node_transport,
+    discover_matter_ws_url_from_hass,
     is_safe_matter_server_url,
+    parse_matter_entity_address,
+    parse_matter_node_attributes,
 )
 from ai_music_lights.media_watcher import inspect_media_entity  # noqa: E402
 from ai_music_lights.number import AiMusicLightsSyncOffsetNumber  # noqa: E402
@@ -1218,6 +1222,192 @@ class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
         self.assertEqual(rt.speed_mult, 1.0)
         rt.set_matter_budget(float("-inf"))
         self.assertEqual(rt.matter_budget, 28.0)
+
+
+class TestV310MatterAutoDiscovery(unittest.IsolatedAsyncioTestCase):
+    def test_parse_matter_entity_address_and_zero_fabric_leak(self) -> None:
+        # HA Matter entity unique_id: <16-hex-fabric>-<16-hex-node>-<endpoint>-...
+        addr = parse_matter_entity_address("1122334455667788-0000000000000069-1-MatterNodeDevice")
+        self.assertEqual(addr, (105, 1))
+
+        # Device identifier fallback without endpoint
+        addr_dev = parse_matter_entity_address(
+            None,
+            {("matter", "deviceid_1122334455667788-000000000000006E-MatterNodeDevice")},
+        )
+        self.assertEqual(addr_dev, (110, None))
+
+        # Non-Matter & malformed entries return None cleanly
+        self.assertIsNone(parse_matter_entity_address("hue_bridge_light_1"))
+        self.assertIsNone(parse_matter_entity_address("1122334455667788-0000000000000000-1"))
+        self.assertIsNone(parse_matter_entity_address("bad-uid", {("hue", "abc")}))
+
+    def test_parse_matter_node_attributes_tapo_and_thread(self) -> None:
+        tapo_node = {
+            "node_id": 105,
+            "available": True,
+            "attributes": {
+                "0/29/1": [29, 31, 40, 42, 48, 49, 51, 60, 62, 63],
+                "0/40/1": "Tapo",
+                "0/40/3": "Smart Multicolor Bulb",
+                "0/40/10": "1.3.0",
+                "0/49/65532": 1,
+                "1/29/1": [3, 4, 6, 8, 29, 768],
+                "1/8/65532": 3,
+                "1/768/65532": 25,
+            },
+        }
+        parsed = parse_matter_node_attributes(tapo_node, "light.bulb_a")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        tgt, transport = parsed
+        self.assertEqual(tgt.node_id, 105)
+        self.assertEqual(tgt.endpoint_id, 1)
+        self.assertEqual(tgt.level_feature_map, 3)
+        self.assertEqual(tgt.color_feature_map, 25)
+        self.assertEqual(tgt.vendor, "Tapo")
+        self.assertEqual(tgt.software_version, "1.3.0")
+        self.assertEqual(transport, "wifi")
+
+        # Thread multi-endpoint bulb on Endpoint 2
+        thread_node = {
+            "node_id": 120,
+            "available": True,
+            "attributes": {
+                "0/29/1": [29, 40, 49, 53],
+                "0/40/1": "Nanoleaf",
+                "0/40/3": "Essentials",
+                "0/40/10": "3.6.0",
+                "2/29/1": [6, 8, 768],
+                "2/8/65532": 3,
+                "2/768/65532": 31,
+            },
+        }
+        parsed_th = parse_matter_node_attributes(thread_node, "light.bulb_th", preferred_endpoint=2)
+        assert parsed_th is not None
+        tgt_th, tr_th = parsed_th
+        self.assertEqual(tgt_th.endpoint_id, 2)
+        self.assertEqual(tgt_th.color_feature_map, 31)
+        self.assertEqual(tr_th, "thread")
+        self.assertEqual(detect_node_transport({"0/49/65532": 4}, []), "ethernet")
+
+    def test_discover_matter_ws_url_from_hass_ssrf_enforced(self) -> None:
+        safe_hass = types.SimpleNamespace(
+            config_entries=types.SimpleNamespace(
+                async_entries=lambda dom: [types.SimpleNamespace(data={"url": "ws://10.50.41.165:5580/ws"}, options={})]
+                if dom == "matter"
+                else []
+            )
+        )
+        self.assertEqual(discover_matter_ws_url_from_hass(safe_hass), "ws://10.50.41.165:5580/ws")
+
+        unsafe_hass = types.SimpleNamespace(
+            config_entries=types.SimpleNamespace(
+                async_entries=lambda dom: [types.SimpleNamespace(data={"url": "ws://169.254.169.254:5580/ws"}, options={})]
+            )
+        )
+        self.assertEqual(discover_matter_ws_url_from_hass(unsafe_hass), "")
+
+    async def test_runtime_async_discover_matter_targets_and_calibration_sync(self) -> None:
+        hass = FakeHass()
+        hass.states_map["light.bulb_105"] = FakeState("on", {"supported_color_modes": ["hs"]})
+        hass.config_entries = types.SimpleNamespace(
+            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "ws://10.50.41.165:5580/ws"}, options={})]
+            if dom == "matter"
+            else []
+        )
+
+        # Install temporary entity_registry & device_registry stubs
+        ent_mod = types.ModuleType("homeassistant.helpers.entity_registry")
+        dev_mod = types.ModuleType("homeassistant.helpers.device_registry")
+        ent_mod.async_get = lambda h: types.SimpleNamespace(
+            async_get=lambda eid: types.SimpleNamespace(
+                unique_id="AAAABBBBCCCCDDDD-0000000000000069-1-MatterNodeDevice",
+                device_id="dev_105",
+            )
+            if eid == "light.bulb_105"
+            else None
+        )
+        dev_mod.async_get = lambda h: types.SimpleNamespace(
+            async_get=lambda did: types.SimpleNamespace(
+                identifiers={("matter", "deviceid_AAAABBBBCCCCDDDD-0000000000000069")}
+            )
+            if did == "dev_105"
+            else None
+        )
+
+        entry = types.SimpleNamespace(
+            entry_id="e_v31",
+            data={"light_entities": ["light.bulb_105"], "media_entities": [], "preempt_entities": []},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+
+        sample_nodes = [
+            {
+                "node_id": 105,
+                "available": True,
+                "attributes": {
+                    "0/29/1": [29, 40, 49, 63],
+                    "0/40/1": "Tapo",
+                    "0/40/3": "Smart Multicolor Bulb",
+                    "0/40/10": "1.3.0",
+                    "0/49/65532": 1,
+                    "1/29/1": [4, 6, 8, 768],
+                    "1/8/65532": 3,
+                    "1/768/65532": 25,
+                },
+            },
+            {
+                # Unconfigured Matter node must NEVER enter allowlisted MatterNativeBridge targets!
+                "node_id": 199,
+                "available": True,
+                "attributes": {"0/29/1": [29], "1/29/1": [6, 8, 768], "1/8/65532": 3, "1/768/65532": 25},
+            },
+        ]
+
+        async def _fake_connect() -> bool:
+            rt.matter_bridge._connected = True
+            rt.matter_bridge._server_schema_version = 15
+            rt.matter_bridge._server_sdk_version = "matter-server/1.6.1 (matter.js/0.18.1)"
+            return True
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "homeassistant.helpers.entity_registry": ent_mod,
+                    "homeassistant.helpers.device_registry": dev_mod,
+                },
+            ),
+            mock.patch.object(rt.matter_bridge, "async_connect", side_effect=_fake_connect),
+            mock.patch.object(rt.matter_bridge, "async_fetch_nodes", new=mock.AsyncMock(return_value=sample_nodes)),
+        ):
+            res = await rt.async_discover_matter_targets()
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["mapped"], 1)
+        self.assertEqual(rt.matter_bridge.mode_active(), "matter_native")
+        tgt = rt.matter_bridge.get_target("light.bulb_105")
+        self.assertIsNotNone(tgt)
+        assert tgt is not None
+        self.assertEqual(tgt.node_id, 105)
+        self.assertEqual(tgt.color_feature_map, 25)
+        self.assertEqual(len(rt.hardware_registry.get_compatibility_matrix()), 1)
+
+        # Calibration must feed empirical P50 latency back into HardwareProfileRegistry
+        with (
+            mock.patch.object(rt.scheduler, "async_calibrate", new=mock.AsyncMock(return_value={"light.bulb_105": {"level_ms": 22.0}})),
+            mock.patch.object(
+                rt.scheduler,
+                "get_telemetry",
+                return_value={"bulbs": [{"entity_id": "light.bulb_105", "p50_ms": 24.5, "p95_ms": 38.0, "jitter_ms": 2.1}]},
+            ),
+        ):
+            await rt.async_calibrate()
+        prof = rt.hardware_registry.get_compatibility_matrix()[0]
+        self.assertEqual(prof["p50_ms"], 24.5)
+        self.assertEqual(prof["p95_ms"], 38.0)
 
 
 if __name__ == "__main__":

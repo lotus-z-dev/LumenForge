@@ -1,4 +1,4 @@
-# LumenForge — Moteur de Visualisation Musicale Temps Réel pour Matter (`v3.0.0`)
+# LumenForge — Moteur de Visualisation Musicale Temps Réel pour Matter (`v3.1.0`)
 
 **Un moteur d'analyse audio locale et de chorégraphie lumineuse sans aucun nuage (zéro cloud), conçu de A à Z pour respecter votre vie privée et exploiter `matter.js` et vos ampoules Matter intelligentes à leur pleine capacité.**
 

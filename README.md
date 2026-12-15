@@ -1,4 +1,4 @@
-# LumenForge — Real-Time Matter Music Visualization Engine (`v3.0.0`)
+# LumenForge — Real-Time Matter Music Visualization Engine (`v3.1.0`)
 
 **Privacy-first, local-first, zero-mandatory-cloud real-time audio analysis and musical lighting choreography built specifically for Home Assistant, `matter.js`, and commercial Matter smart bulbs.**
 

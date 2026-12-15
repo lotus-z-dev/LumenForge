@@ -43,7 +43,7 @@ flowchart TB
 
 ### A. Dual-Path Architecture (`Universal` / `Matter Native` / `Research`)
 - **Universal Mode (`light.turn_on`):** Works with *every* Home Assistant installation via `capabilities.py` Delta Channel Splitting (omitting unchanging `hs_color` or `brightness_pct` so Home Assistant / `matter-server` avoids redundant cluster writes).
-- **Matter Native Mode (`matter_native.py`):** Connects directly as a **least-privilege intermediary** to a validated local/private `ws(s)://` `matterjs-server` endpoint:
+- **Matter Native Mode (`matter_native.py`):** Connects directly as a **least-privilege intermediary** to a validated local/private `ws(s)://` `matterjs-server` endpoint (auto-discovered from Home Assistant's `matter` config entry in `v3.1.0`, mapping configured lights from HA entity/device registries + `get_nodes` without storing fabric prefixes):
   - Enforces strict cluster allowlist `{OnOff (0x0006), LevelControl (0x0008), ColorControl (0x0300)}`.
   - Coalesces `MoveToLevelWithOnOff` + `ColorControl` commands into **one `batched_device_commands`** frame on Schema `>= 14`, verified in `LumenBench` offline protocol simulation to cut WebSocket invoke count by **`50.0%`** (`400` invokes vs `800` logical commands).
   - Never accesses controller fabric keys or internal LevelDB/SQLite files.

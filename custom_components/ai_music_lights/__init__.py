@@ -73,8 +73,12 @@ from .lumen_predict import PredictiveTransitionOptimizer
 from .matter_groupcast import MatterGroupManager
 from .matter_native import (
     MatterNativeBridge,
+    MatterNodeTarget,
     build_color_command,
     build_level_command,
+    discover_matter_ws_url_from_hass,
+    parse_matter_entity_address,
+    parse_matter_node_attributes,
 )
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
@@ -305,12 +309,100 @@ class AiMusicLightsRuntime:
 
         if self.director.ollama_enabled:
             self._spawn_background(self._async_probe_and_notify(), "lumenforge_ollama_probe")
+        if self.matter_bridge.mode_requested != "universal":
+            self._spawn_background(self._async_bg_matter_discovery(), "lumenforge_matter_discovery")
         self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
         self._notify_ui(force=True)
 
     async def _async_probe_and_notify(self) -> None:
         await self.director.async_probe_ollama()
         self._notify_ui(force=True)
+
+    async def _async_bg_matter_discovery(self) -> None:
+        try:
+            await self.async_discover_matter_targets()
+        except Exception as exc:
+            _LOGGER.debug("Background Matter Native discovery skipped: %s", exc)
+
+    async def async_discover_matter_targets(self) -> dict[str, Any]:
+        """Auto-discover node_id/endpoint/FeatureMap for configured Matter lights (read-only)."""
+        if self.matter_bridge.mode_requested == "universal":
+            return {"status": "skipped_universal_mode", "mapped": 0}
+
+        if not self.matter_bridge.get_telemetry().get("connected"):
+            auto_url = discover_matter_ws_url_from_hass(self.hass)
+            if auto_url:
+                self.matter_bridge.set_ws_url(auto_url)
+
+        entity_map: dict[str, tuple[int, int | None]] = {}
+        try:
+            from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+            ent_reg = er.async_get(self.hass)
+            dev_reg = dr.async_get(self.hass)
+            for eid in self.light_entities:
+                ent = ent_reg.async_get(eid) if ent_reg else None
+                if ent is None:
+                    continue
+                dev_idents: set[tuple[str, str]] | None = None
+                if getattr(ent, "device_id", None) and dev_reg:
+                    dev = dev_reg.async_get(ent.device_id)
+                    if dev is not None:
+                        dev_idents = getattr(dev, "identifiers", None)
+                addr = parse_matter_entity_address(getattr(ent, "unique_id", None), dev_idents)
+                if addr is not None:
+                    entity_map[eid] = addr
+        except Exception as exc:
+            _LOGGER.debug("Registry inspection unavailable for Matter discovery: %s", exc)
+
+        if not entity_map:
+            return {"status": "no_matter_entities_mapped", "mapped": 0}
+
+        if not self.matter_bridge.get_telemetry().get("connected"):
+            ok = await self.matter_bridge.async_connect()
+            if not ok:
+                self._notify_ui(force=True)
+                return {"status": "ws_unavailable_using_universal", "mapped": 0}
+
+        try:
+            nodes = await self.matter_bridge.async_fetch_nodes()
+        except Exception as exc:
+            _LOGGER.debug("Matter get_nodes failed; staying on Universal fallback: %s", exc)
+            return {"status": "get_nodes_failed", "mapped": 0}
+
+        by_node_id: dict[int, dict[str, Any]] = {}
+        for node in nodes:
+            if isinstance(node, dict) and node.get("node_id") is not None:
+                try:
+                    by_node_id[int(node["node_id"])] = node
+                except (TypeError, ValueError):
+                    continue
+
+        targets: list[MatterNodeTarget] = []
+        for eid, (nid, pref_ep) in entity_map.items():
+            node_rec = by_node_id.get(nid)
+            if node_rec is None:
+                continue
+            parsed = parse_matter_node_attributes(node_rec, eid, preferred_endpoint=pref_ep)
+            if parsed is None:
+                continue
+            tgt, transport = parsed
+            targets.append(tgt)
+            self.hardware_registry.register_or_update(
+                tgt,
+                transport=transport,
+                supports_batched_invoke=self.matter_bridge.supports_batching,
+            )
+
+        self.matter_bridge.register_targets(targets)
+        self.group_manager.inspect_targets(targets)
+        self._notify_ui(force=True)
+        return {
+            "status": "ok",
+            "mapped": len(targets),
+            "server_schema_version": self.matter_bridge.server_schema_version,
+            "mode_active": self.matter_bridge.mode_active(),
+        }
 
     async def async_stop(self) -> None:
         self._running = False
@@ -408,6 +500,22 @@ class AiMusicLightsRuntime:
             self._notify_ui(force=True)
             try:
                 res = await self.scheduler.async_calibrate(should_abort_fn=self.preemption.is_preempted)
+                # Sync empirically measured latencies into local HardwareProfileRegistry
+                bulb_stats = {
+                    b["entity_id"]: b
+                    for b in self.scheduler.get_telemetry().get("bulbs", [])
+                }
+                for eid in self.light_entities:
+                    tgt = self.matter_bridge.get_target(eid)
+                    bs = bulb_stats.get(eid)
+                    if tgt is not None and bs is not None:
+                        self.hardware_registry.register_or_update(
+                            tgt,
+                            supports_batched_invoke=self.matter_bridge.supports_batching,
+                            p50_ms=float(bs.get("p50_ms", 0.0)),
+                            p95_ms=float(bs.get("p95_ms", 0.0)),
+                            jitter_ms=float(bs.get("jitter_ms", 0.0)),
+                        )
             finally:
                 if self.preemption.is_preempted():
                     await self.preemption.async_end_session(skip_restore=True)
@@ -711,9 +819,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise HomeAssistantError(f"Invalid effect: {effect}")
             rt.set_effect_mode(effect)
 
+        async def _svc_refresh_matter(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            await rt.async_discover_matter_targets()
+
         hass.services.async_register(DOMAIN, "enable", _svc_enable)
         hass.services.async_register(DOMAIN, "disable", _svc_disable)
         hass.services.async_register(DOMAIN, "calibrate_lights", _svc_calibrate)
+        hass.services.async_register(DOMAIN, "refresh_matter_nodes", _svc_refresh_matter)
         hass.services.async_register(
             DOMAIN,
             "set_effect",

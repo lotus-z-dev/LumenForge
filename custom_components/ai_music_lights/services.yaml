@@ -10,6 +10,10 @@ calibrate_lights:
   name: Calibrate Matter Lights
   description: Run a safe 3-second RTT calibration probe across all configured Matter lights.
 
+refresh_matter_nodes:
+  name: Refresh Matter Native Nodes
+  description: Re-run read-only Matter node, FeatureMap, and Groupcast capability auto-discovery.
+
 set_effect:
   name: Set AI Music Lights Effect
   description: Switch the active lighting choreography effect.

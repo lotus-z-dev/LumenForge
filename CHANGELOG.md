@@ -1,5 +1,11 @@
 # Changelog
 
+## `v3.1.0` (2026-12-15) — Plug-and-Play Matter Native Auto-Discovery & Live Calibration Sync
+
+- Added automatic Home Assistant Matter registry mapping (`parse_matter_entity_address`, extracting `node_id` & `endpoint_id` strictly without retaining fabric IDs) and automatic local/private WS URL discovery from Home Assistant's built-in `matter` integration (`discover_matter_ws_url_from_hass`).
+- Added live `matterjs-server` `get_nodes` parser (`parse_matter_node_attributes`, `detect_node_transport`) automatically populating `MatterNativeBridge` (`batched_device_commands` + `FeatureMap`), `HardwareProfileRegistry`, and `MatterGroupManager`.
+- Wired non-blocking startup auto-discovery (`async_discover_matter_targets`), automatic sync of empirical 3s calibration `P50/P95/jitter` into `HardwareProfileRegistry`, and admin-only service `ai_music_lights.refresh_matter_nodes`.
+
 ## `v3.0.0` (2026-12-15) — LumenForge Next Generation Reference Release
 
 All 10 roadmap phases implemented modularly with zero third-party runtime packages (`"requirements": []`):

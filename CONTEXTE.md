@@ -13,9 +13,9 @@
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
   - `checkpoint/phase9-lumenstudio` (`191874f`)
-  - `checkpoint/phase10-v3.0.0` (`51095d8`) et `v3.0.0` (sur `main`)
+  - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0` et `v3.1.0` (sur `main`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `3.0.0` (Phases 1 à 10 fusionnées dans `main`, Audit de Sécurité HA `PASS`, déployée et démarrée sainement sur `nixcenter` le 15 décembre 2026)
+- **Version courante :** `3.1.0` (Auto-découverte Matter Native plug-and-play + synchronisation calibration vers `HardwareProfileRegistry` implémentées hors-ligne; prêt pour déploiement `v3.1.0` et tests matériels sur `nixcenter`)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -78,8 +78,11 @@
       2. `__init__.py` : gardes `math.isfinite()` sur `set_intensity`, `set_speed`, `set_matter_budget` et liste blanche `PALETTE_OPTIONS` dans `set_palette_name`.
     - Vérification finale complète : `32` tests Python (`unittest`) PASS, `5` tests Node (`node --test`) PASS, `node --check` PASS sur 3 fichiers JS, `run_baseline.py` PASS, `lumen_bench.py` PASS, scan anti-fuites propre.
 
+13. **Version `3.1.0` — Auto-Découverte Plug-and-Play Matter Native (`PASS` hors-ligne / live `UNKNOWN` jusqu'au déploiement) :**
+    - `matter_native.py` : `parse_matter_entity_address()` (extraction `node_id`/`endpoint_id` depuis `entity_registry`/`device_registry` sans conserver le `fabric_id`), `detect_node_transport()`, `parse_matter_node_attributes()`, `discover_matter_ws_url_from_hass()` (sous garde SSRF stricte), `async_fetch_nodes()` (`get_nodes` lecture seule).
+    - `__init__.py` & `services.yaml` : `async_discover_matter_targets()` exécuté en tâche de fond non bloquante au démarrage, service admin `ai_music_lights.refresh_matter_nodes`, et synchronisation automatique des latences `P50/P95/jitter` mesurées lors de `async_calibrate()` vers `HardwareProfileRegistry`.
+
 ## Prochaines étapes prioritaires (Hôte réel `crostini-brya` & `nixcenter`)
 
-1. **Déploiement vérifié sur `nixcenter` (`PASS`) :** bundle SHA-256 `8a1796b0cecca70484f9413111c7e144499eac732738eb0f3ddf9939d00f0659`, `podman-home-assistant.service` `active`, 0 erreur `ai_music_lights` dans `journalctl`/`home-assistant.log`, 3 fichiers JS (`AudioWorklet` inclus) déployés.
-2. **Prochain jalon (`v3.1.0`) :** découverte automatique des correspondances entité HA <-> nœud Matter (`device_registry` + `matterjs-server` `get_nodes`) pour peupler automatiquement `MatterNativeBridge`, `HardwareProfileRegistry` et `MatterGroupManager`, suivie de tests/benchmarks matériels réels sur les ampoules Tapo.
-3. Pousser `main` et les tags vers GitHub (`git -C ~/IA-DATA/ha-ai-lights push origin main --tags`).
+1. Pousser `main` et le tag `v3.1.0` vers GitHub depuis `crostini-brya` (`git -C ~/IA-DATA/ha-ai-lights push origin main --tags`).
+2. Déployer `v3.1.0` sur `nixcenter` via `bash ~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh`, vérifier dans `LumenStudio` -> Laboratoire l'auto-mapping des 7 ampoules Tapo en `matter_native` + `batched_device_commands`, et lancer `Calibrate 3s` pour enregistrer les vraies latences matérielles.
