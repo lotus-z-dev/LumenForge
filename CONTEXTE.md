@@ -6,8 +6,9 @@
   - `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
   - `checkpoint/phase1-foundation` (`b6b1633`)
   - `checkpoint/phase2-audio` (`a771f0c`)
+  - `checkpoint/phase3-clock` (`c4b21d7`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.3.0-dev` (Phase 3 — Temporal Engine complétée hors-ligne; en cours vers Phase 4)
+- **Version courante :** `2.4.0-dev` (Phases 1 à 4 complétées hors-ligne; en attente d'entrée en Phase 5 / vérification `matterjs-server` sur `nixcenter`)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -38,7 +39,11 @@
    - `lumen_clock.py` : référence temporelle monotone `LumenClock`, estimateur d'écart/dérive NTP minimum-delay (ppM borné, réinitialisation automatique sur changement de session/discontinuité `> 500 ms`/silence `> 1.5 s`, rejet des trames tardives), modèle explicite des 6 étages de latence + réglage utilisateur `[-250, +250] ms`.
    - `number.py`, `config_flow.py`, `translations/{en,fr}.json`, `__init__.py`, `www/ai-music-lights-card.js` : entité `Music Sync Offset` et curseur accessible dans la carte.
 
+6. **Phase 4 — Adaptive Rendering (`v2.4.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**
+   - `lumen_render.py` : colorimétrie perceptuelle OKLab/OKLCH exacte + `gamut_clip_oklch` sRGB strict + `oklch_to_xy` D65 + courbe de luminance perceptuelle, `VirtualCanvas` 2D agnostique, nouveaux effets musicaux (`ambient_flow`, `harmonic_flow`, `chill`, `jazz_lounge`, `classical`, `electronic`, `immersive_room`, `custom_choreography`) et repli doux sans flashs en silence ou confiance rythmique faible (`< 0.25`).
+   - `lumen_predict.py` : `PredictiveTransitionOptimizer` (filtrage des variations imperceptibles `delta_E < 0.015` et quantification des transitions matérielles Matter au dixième de seconde `0.1 s`), tout en maintenant `PhotosensitiveGuard` 100% non contournable.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 4 — Adaptive Rendering (`LumenRender` OKLab/OKLCH + `LumenPredict` transitions matérielles).
-2. Phase 5 — Matter Native Mode (vérification de `matterjs-server` sur `nixcenter` après accord et bascule tailnet de Maître).
+1. Phase 5 — Matter Native Mode (vérification de `matterjs-server` et Home Assistant sur `nixcenter` après bascule tailnet et accord explicite de Maître, évaluation de mise à jour pour support Groupcast).
+2. Phase 6 — Groupcast (après inspection de la version réelle de `matterjs-server`).

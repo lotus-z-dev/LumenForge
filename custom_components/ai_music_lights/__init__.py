@@ -58,6 +58,7 @@ from .director import AiLightingDirector
 from .effects import ChoreographyPlan, compute_choreography_tick
 from .lumen_clock import LumenClock
 from .lumen_guard import PhotosensitiveGuard
+from .lumen_predict import PredictiveTransitionOptimizer
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
 from .scheduler import MatterHyperScheduler
@@ -130,6 +131,7 @@ class AiMusicLightsRuntime:
         self.audio_store = AudioFrameStore()
         self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
         self.guard = PhotosensitiveGuard()
+        self.predictor = PredictiveTransitionOptimizer()
         self._state_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
@@ -211,6 +213,7 @@ class AiMusicLightsRuntime:
         async with self._state_lock:
             if preempted or self.preemption.is_preempted():
                 await self.scheduler.async_preempt_and_fence()
+                self.predictor.reset()
                 await self.preemption.async_end_session(skip_restore=True)
                 self._status_label = "preempted_by_security"
                 _LOGGER.info(
@@ -282,6 +285,7 @@ class AiMusicLightsRuntime:
             self.scheduler.reset_session_cache()
             self.clock.reset()
             self.guard.reset()
+            self.predictor.reset()
             await self.preemption.async_end_session()
             self._status_label = "disabled"
         self._notify_ui(force=True)
@@ -389,6 +393,7 @@ class AiMusicLightsRuntime:
 
                 if self.preemption.is_preempted():
                     await self.scheduler.async_preempt_and_fence()
+                    self.predictor.reset()
                     await self.preemption.async_end_session(skip_restore=True)
                     self._status_label = "preempted_by_security"
                     self.scheduler.update_room_hz(0.0)
@@ -413,6 +418,7 @@ class AiMusicLightsRuntime:
                         self.scheduler.reset_session_cache()
                         self.clock.reset()
                         self.guard.reset()
+                        self.predictor.reset()
                         await self.preemption.async_end_session()
                     self._status_label = "idle"
                     self._notify_ui()
@@ -448,6 +454,7 @@ class AiMusicLightsRuntime:
                 now = time.monotonic()
                 if audio is not None:
                     self.clock.ingest_audio(audio, now_monotonic=now)
+                clock_snap = self.clock.get_snapshot(now)
                 lead_times = {
                     eid: self.clock.get_bulb_lead_time_sec(self.scheduler.get_bulb_latency_ms(eid))
                     for eid in self.light_entities
@@ -464,18 +471,35 @@ class AiMusicLightsRuntime:
                     speed_mult=self.speed_mult,
                     min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
                     lead_times=lead_times,
+                    clock_snap=clock_snap,
                 )
                 self.scheduler.update_room_hz(room_hz)
 
+                is_beat_accent = bool(audio and (audio.beat or audio.downbeat))
                 for tgt in targets:
-                    ttl = max(0.25, sleep_sec * 2.5) if tgt.is_fast_effect else max(1.0, tgt.transition_sec)
-                    self.scheduler.enqueue_frame(
+                    opt = self.predictor.optimize_target(
                         tgt.entity_id,
                         tgt.hs_color,
                         tgt.brightness_pct,
                         tgt.transition_sec,
-                        allow_hard_blackout=self.allow_hard_blackout,
                         is_fast_effect=tgt.is_fast_effect,
+                        is_beat_accent=is_beat_accent,
+                        now=now,
+                    )
+                    if opt.suppressed:
+                        continue
+                    ttl = (
+                        max(0.25, sleep_sec * 2.5)
+                        if opt.is_fast_effect
+                        else max(1.0, opt.transition_sec)
+                    )
+                    self.scheduler.enqueue_frame(
+                        opt.entity_id,
+                        opt.hs_color,
+                        opt.brightness_pct,
+                        opt.transition_sec,
+                        allow_hard_blackout=self.allow_hard_blackout,
+                        is_fast_effect=opt.is_fast_effect,
                         max_age_sec=ttl,
                         now=now,
                     )
@@ -510,6 +534,7 @@ class AiMusicLightsRuntime:
             "speed_mult": self.speed_mult,
             "sync_offset_ms": self.sync_offset_ms,
             "clock": self.clock.get_telemetry(),
+            "render_optimizer": self.predictor.get_telemetry(),
             "mood": self._active_plan.mood,
             "bpm": round(audio.bpm, 1) if audio else None,
             "tempo_hint_bpm": round(self._active_plan.bpm, 1),

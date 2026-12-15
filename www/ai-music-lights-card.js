@@ -24,6 +24,14 @@ const EFFECTS = [
   { id: "inferno_ember", label: "Inferno" },
   { id: "cinema_ambient", label: "Cinema" },
   { id: "concert_drop", label: "Concert Drop" },
+  { id: "ambient_flow", label: "Ambient Flow" },
+  { id: "harmonic_flow", label: "Harmonic Flow" },
+  { id: "chill", label: "Chill" },
+  { id: "jazz_lounge", label: "Jazz Lounge" },
+  { id: "classical", label: "Classical" },
+  { id: "electronic", label: "Electronic" },
+  { id: "immersive_room", label: "Immersive Room" },
+  { id: "custom_choreography", label: "Custom" },
 ];
 
 const PALETTES = [

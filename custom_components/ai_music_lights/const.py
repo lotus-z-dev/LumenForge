@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "2.3.0-dev"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=2.3.0-dev"
+VERSION = "2.4.0-dev"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=2.4.0-dev"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -26,6 +26,14 @@ EFFECTS: tuple[str, ...] = (
     "inferno_ember",
     "cinema_ambient",
     "concert_drop",
+    "ambient_flow",
+    "harmonic_flow",
+    "chill",
+    "jazz_lounge",
+    "classical",
+    "electronic",
+    "immersive_room",
+    "custom_choreography",
 )
 
 LIGHT_ROLES: tuple[str, ...] = (
