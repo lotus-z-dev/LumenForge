@@ -11,8 +11,9 @@
   - `checkpoint/phase5-matter-native` (`d90195d`)
   - `checkpoint/phase6-groupcast` (`3865928`)
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
+  - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.8.0-dev` (Phase 8 — `LumenHardware` & `LumenAdaptive` complétées hors-ligne)
+- **Version courante :** `2.9.0-dev` (Phase 9 — `LumenStudio` complétée hors-ligne)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -64,7 +65,9 @@
     - `lumen_hardware.py` : profilage local par appareil avec invalidation automatique sur changement de firmware/FeatureMap et export JSON anonymisé manuel (`export_anonymized_json`, aucune donnée nominative, aucun upload automatique).
     - `lumen_adaptive.py` + `select.py` (`AiMusicLightsPerfProfileSelect`) + `audio_ws.py` (`export_diagnostics` admin uniquement) : gouverneur de charge `eco`/`balanced`/`quality`/`adaptive` sacrifiant Ollama facultatif en premier sous pression sans jamais désactiver la sécurité.
 
+11. **Phase 9 — `LumenStudio` (`v2.9.0-dev`, `PASS` hors-ligne simulé / navigateur HA réel `UNKNOWN`) :**
+    - `www/ai-music-lights-card.js` : interface 3 niveaux (`Simple`, `Avancé`, `Laboratoire`), assistant interactif en 11 étapes avec transparence honnête sur les limites de capture audio (Cast/Android/Linux/onglets), navigation clavier (`tablist`), messages d'erreur contextualisés (`Problem / Cause / Fix`), traduction dynamique EN/FR, support `prefers-reduced-motion`, et export JSON anonymisé manuel.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 9 — `LumenStudio` interface 3 niveaux + assistant 11 étapes + EN/FR + accessibilité.
-2. Phase 10 — Documentation vulgarisée bilingue complète (`matter.js` à pleine capacité), packaging HACS/SBOM, audit de sécurité complet et release `v3.0.0`.
+1. Phase 10 — Documentation vulgarisée bilingue complète (`matter.js` expliqué simplement), `hacs.json`, `sbom.spdx.json`, tests Phases 5–9, audit de sécurité complet Home Assistant et tag `checkpoint/phase10-v3.0.0`.
