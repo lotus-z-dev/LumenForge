@@ -9,8 +9,9 @@
   - `checkpoint/phase3-clock` (`c4b21d7`)
   - `checkpoint/phase4-render` (`7e5335e`)
   - `checkpoint/phase5-matter-native` (`d90195d`)
+  - `checkpoint/phase6-groupcast` (`3865928`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.6.0-dev` (Phase 6 — Groupcast & Matter Groups complétée hors-ligne)
+- **Version courante :** `2.7.0-dev` (Phase 7 — `LumenBench` complétée hors-ligne)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -55,7 +56,10 @@
    - `matter_groupcast.py` : découverte des capacités de groupe (`Groups` `0x0004`, `GroupKeyManagement` `0x003F`, `ScenesManagement` `0x0062`, `Groupcast` `0x0065`), gestion de groupes logiques (`1..65279`), repli automatique vers unicast parallèle synchronisé quand le serveur ne supporte pas le multicast WS (vérifié sur Schema 15) ou pour les effets spatiaux hétérogènes, et réconciliation d'état avec rétrogradation automatique des ampoules en dérive.
    - `docs/UPSTREAM_MATTERJS_GROUPCAST_PROPOSAL.md` : proposition technique prête pour revue (non envoyée) ciblant Schema 16 dans `matterjs-server`.
 
+9. **Phase 7 — `LumenBench` (`v2.7.0-dev`, `PASS` hors-ligne simulé / optique réel `UNKNOWN`) :**
+   - `benchmarks/lumen_bench.py` : comparaison reproductible des 6 architectures (HA séquentiel, v2.0.0 historique, Universal optimisé, Matter Native Unicast `batched_device_commands` avec réduction mesurée de 50.0% des invocations WS par changement double, modèle théorique Groupcast, et contraste honnête avec WLED), exports JSON/CSV/MD strictement étiquetés par niveau de preuve.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 7 — `LumenBench` suite scientifique comparative.
-2. Phases 8 à 10 — `LumenHardware`, `LumenAdaptive`, `LumenStudio`, documentation bilingue vulgarisée, audit de sécurité complet et release `v3.0.0`.
+1. Phase 8 — `LumenHardware` & `LumenAdaptive`.
+2. Phases 9 et 10 — `LumenStudio`, documentation bilingue vulgarisée, audit de sécurité complet et release `v3.0.0`.
