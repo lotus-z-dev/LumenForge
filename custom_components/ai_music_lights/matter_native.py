@@ -23,6 +23,8 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import socket
 import ssl
 import struct
 from typing import Any
@@ -61,15 +63,20 @@ _ALLOWED_LOCAL_NAMES = frozenset({"localhost", "matter-server", "matterjs-server
 
 def is_safe_matter_server_url(url: str) -> bool:
     """Validate that a Matter server URL is ws(s):// targeting only local/private hosts."""
-    raw = str(url or "").strip()
-    if not raw or len(raw) > 256:
+    if not isinstance(url, str):
         return False
-    parsed = urlparse(raw)
+    raw = url.strip()
+    if not raw or len(raw) > 256 or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
     if parsed.scheme not in ("ws", "wss"):
         return False
     if parsed.username or parsed.password or "@" in parsed.netloc:
         return False
-    if parsed.fragment or parsed.query:
+    if parsed.params or parsed.fragment or parsed.query:
         return False
     if parsed.path not in ("", "/ws", "/"):
         return False
@@ -77,7 +84,11 @@ def is_safe_matter_server_url(url: str) -> bool:
     if not host:
         return False
 
-    if parsed.port is not None and not (1024 <= parsed.port <= 65535 or parsed.port == 443):
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1024 <= port <= 65535 or port == 443):
         return False
 
     try:
@@ -90,6 +101,35 @@ def is_safe_matter_server_url(url: str) -> bool:
         if host in _ALLOWED_LOCAL_NAMES:
             return True
         return any(host.endswith(suf) for suf in _LOCAL_SUFFIXES)
+
+
+async def async_verify_matter_host_resolution(url: str) -> str | None:
+    """Resolve host via DNS and return verified private/loopback IP string, else None (anti-DNS-rebinding)."""
+    if not is_safe_matter_server_url(url):
+        return None
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").strip().lower()
+    port = parsed.port or (443 if parsed.scheme == "wss" else 5580)
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not infos:
+        return None
+    chosen: str | None = None
+    for info in infos:
+        addr_raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr_raw)
+        except ValueError:
+            return None
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return None
+        if not (ip.is_loopback or ip.is_private):
+            return None
+        if chosen is None:
+            chosen = str(ip)
+    return chosen
 
 
 @dataclass(frozen=True)
@@ -343,23 +383,25 @@ class MatterNativeBridge:
         return self._connected and self.get_target(entity_id) is not None
 
     async def async_connect(self) -> bool:
-        """Connect over pure-stdlib WS to a validated local/private matterjs-server URL."""
+        """Connect over pure-stdlib WS to a DNS-verified local/private matterjs-server URL."""
         if self._mode_requested == "universal":
             return False
-        if not self._ws_url or not is_safe_matter_server_url(self._ws_url):
-            self.last_error = "Matter WS URL missing or blocked by local/private SSRF policy."
+        verified_ip = await async_verify_matter_host_resolution(self._ws_url)
+        if not verified_ip:
+            self.last_error = "Matter WS URL missing, invalid, or resolved outside local/private ranges."
             return False
 
-        parsed = urlparse(self._ws_url)
-        host = parsed.hostname or ""
+        parsed = urlparse(self._ws_url.strip())
+        host = parsed.hostname or verified_ip
         use_tls = parsed.scheme == "wss"
         port = parsed.port or (443 if use_tls else 5580)
         path = parsed.path or "/ws"
 
         try:
             ssl_ctx = ssl.create_default_context() if use_tls else None
+            connect_host = verified_ip if not use_tls else host
             self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=ssl_ctx),
+                asyncio.open_connection(connect_host, port, ssl=ssl_ctx),
                 timeout=self._timeout_sec,
             )
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -390,7 +432,8 @@ class MatterNativeBridge:
 
             hello_raw = await asyncio.wait_for(self._recv_frame(), timeout=self._timeout_sec)
             hello = json.loads(hello_raw)
-            self._server_sdk_version = str(hello.get("sdk_version", ""))[:64]
+            raw_sdk = str(hello.get("sdk_version", ""))[:64]
+            self._server_sdk_version = re.sub(r"[\x00-\x1f\x7f]", "", raw_sdk)
             self._server_schema_version = int(hello.get("schema_version", 0) or 0)
             self._connected = True
             self.last_error = ""

@@ -1,56 +1,92 @@
-# LumenForge — Matter Hyper-Engine for Home Assistant
+# LumenForge — Real-Time Matter Music Visualization Engine (`v3.0.0`)
 
-**LumenForge** is a zero-cloud, privacy-first Home Assistant integration (`custom_components/ai_music_lights`) and real-time browser Web Audio DSP Lovelace card (`custom:ai-music-lights-card`) engineered to unlock **WLED-class visual responsiveness on standard encrypted Matter bulbs** (`CASE`/`IPv6`).
+**Privacy-first, local-first, zero-mandatory-cloud real-time audio analysis and musical lighting choreography built specifically for Home Assistant, `matter.js`, and commercial Matter smart bulbs.**
 
-> **Short GitHub Description:**  
-> *LumenForge — Zero-cloud, privacy-first Home Assistant integration pushing local encrypted Matter lights to WLED-class responsiveness with Delta Channel Splitting, spatial phase-staggered strobing, in-browser local Web Audio FFT, and hardened local AI choreography.*
+> *"The reference privacy-first, real-time music visualization and lighting engine for Matter."*
+
+[Lire en français](README.fr.md) · [5-Minute Quick Start](QUICK_START.md) · [User Guide](docs/USER_GUIDE.md) · [Guide Utilisateur (FR)](docs/GUIDE_UTILISATEUR.fr.md) · [How Matter.js Is Exploited to Full Capacity](docs/MATTER_PROTOCOL.md)
 
 ---
 
-## Why LumenForge Exists
+## How LumenForge Works (Explained Simply)
 
-Most smart-home users assume **Matter** is "too slow" for music visualization compared to unencrypted UDP LED protocols like WLED—forcing an unfair trade-off between **privacy/security** and **performance**.
+Most music-lighting tools treat smart bulbs like dumb Christmas lights: they shout dozens of raw "change color right now!" messages every second. On **Matter** (which encrypts every command on your Wi-Fi or Thread network for security), shouting blindly clogs your bulbs, causes jerky colors, and stalls your smart home.
 
-LumenForge proves that assumption wrong. By engineering *with* Matter's protocol mechanics (`LevelControl` vs `ColorControl` cluster splitting, spatial phase-staggering, native bulb MCU interpolation, per-bulb latest-wins queues, and AIMD RTT pacing), LumenForge achieves **18–28 Hz room-wide spatial effects** and **~45% lower Matter packet overhead**—while keeping **100% of audio DSP in browser RAM**, **zero SQLite Recorder bloat**, and **instant hardware-safe security alert preemption**.
+**LumenForge does the exact opposite — it works like a skilled orchestra conductor:**
 
-## Feature Highlights
+1. **Listening in Total Privacy (`LumenDSP` + `NeuralBeat`):**  
+   Your browser (`AudioWorklet`) or Linux computer listens *locally in RAM* — **not a single byte of audio is ever recorded or sent over the Internet**. It extracts musical beats, tempo (BPM), energy, harmony changes, and a confidence score. If no real rhythm is detected or the room goes quiet, the lights gently glide instead of flashing blindly.
+2. **Keeping Perfect Time (`LumenClock`):**  
+   Because audio travels through your computer, network, and smart bulbs, LumenForge acts like a sound engineer checking travel delay. It measures how fast each bulb responds and predicts beats slightly ahead of time — and you can nudge it with a single plain-English slider (*"My lights seem ahead / behind the music"*).
+3. **Human-Eye Colors & Hardware Gliding (`LumenRender` + `LumenPredict`):**  
+   Computers mix colors poorly in raw RGB. LumenForge paints in **OKLab/OKLCH** (how human eyes actually see warmth and brightness), throws away tiny invisible color jitter (`75.8%` reduction in simulated steady-motion noise), and asks **the microchip inside each Matter bulb** to do the smooth 60–120 FPS fade natively using Matter's built-in `TransitionTime` parameter.
+4. **Speaking Fluent Matter at Full Capacity (`matter.js` / `MatterHyperScheduler`):**
+   - **One Parcel Instead of Two (`batched_device_commands`):** In `matterjs-server` Schema 14/15 (`matter.js/0.18.1`), changing *both* brightness and color normally takes two separate encrypted requests. LumenForge packs both into a **single atomic Matter `InvokeRequest`** — cutting WebSocket invocation overhead in half (`50.0%` reduction verified in offline protocol harness).
+   - **Feature-Map Respect (`FeatureMap`):** Every commercial bulb advertises a capabilities card (`FeatureMap`). For example, commercial Wi-Fi bulbs tested live support `LevelControl` transitions (`FeatureMap = 3`) and `HueSaturation` + `XY` + `ColorTemperature` (`FeatureMap = 25`), without `EnhancedHue`. LumenForge reads those bits first and only sends commands your exact bulb actually understands natively.
+   - **Delta Channel Splitting:** If only brightness pulses on a beat, LumenForge skips resending color altogether (Universal Mode compatibility + bandwidth savings).
+   - **Latest-Wins Mailboxes & Slow-Bulb Isolation:** Each bulb has a 1-slot inbox popped *after* waiting for network airtime, with strict expiration deadlines. If one distant bulb takes 350 ms to answer, fast bulbs stay snappy instead of stalling the whole room.
+   - **Safety First (`PhotosensitiveGuard` & NIX-SOC Fail-Closed Preemption):** A non-bypassable ceiling (`<= 2.5 Hz` high-contrast transitions) protects against harsh strobing, and security alerts pre-empt all animations immediately (`StopWithOnOff` + fail-closed state).
 
-- **Matter Hyper-Scheduler:**
-  - **Delta Channel Splitting:** Emits `LevelControl`-only (`brightness_pct`) or `ColorControl`-only (`hs_color` / `color_temp_kelvin`) updates instead of redundant dual-cluster bursts.
-  - **Spatial Phase-Staggered Strobing (`spatial_strobe`):** Staggers flash pairs across all room lights for WLED-class room motion while keeping each bulb at a rock-solid `3–4 Hz`.
-  - **Native MCU Keyframing:** Offloads smooth gradients (`aurora_borealis`, `color_chase`, `cinema_ambient`) to each bulb's own microcontroller at 60–120 FPS PWM.
-  - **Per-Bulb Latest-Wins Queues (`Queue(maxsize=1)`) + AIMD RTT + Circuit Breaker:** One slow or offline bulb never blocks fast bulbs.
-  - **3-Second Empirical Active Calibrator:** Measures real `LevelControl` vs `ColorControl` RTT (ms) on your actual hardware.
-- **10 Multi-Role Choreography Engines:** `ai_director`, `spatial_strobe`, `hyper_strobe`, `bass_reactor`, `color_chase`, `cyberpunk_overdrive`, `aurora_borealis`, `inferno_ember`, `cinema_ambient`, and `concert_drop`.
-- **100% Local Browser Web Audio DSP (`www/ai-music-lights-card.js`):**
-  - **PC / Chromebook Tab Audio Mode (Zero Mic):** Captures browser tab/system playback via `getDisplayMedia` (video track closed immediately).
-  - **Opt-In Microphone Mode:** Explicit active-mic banner, 2048-pt FFT computed in local RAM; only 6 bounded floats (~80 bytes) travel over Home Assistant's authenticated WebSocket.
-- **Hardened Local AI Choreography:** Auto-probes local Ollama (`/api/tags`), enforces prompt-injection sanitization, loopback-only SSRF guards, maintenance-window pauses, and instant `t=0 ms` deterministic psycho-acoustic fallback.
-- **Hardware & Security Safe:** Excludes mechanical `onoff` relays from rapid strobing, preserves pre-session scenes, and yields in `<10 ms` to configured security alert entities.
+```mermaid
+flowchart LR
+    A["Local Audio Source<br/>(Browser Tab / Mic / Linux Monitor)"] --> B["LumenDSP + NeuralBeat<br/>(100% RAM, Zero Cloud)"]
+    B --> C["LumenClock<br/>(Offset, Drift & Stage Delays)"]
+    C --> D["LumenRender + LumenPredict<br/>(OKLab/OKLCH + Delta-E Filter)"]
+    D --> E["MatterHyperScheduler<br/>(PhotosensitiveGuard <= 2.5 Hz<br/>1-Slot Mailboxes + AIMD)"]
+    E -->|"Universal Mode"| F["Home Assistant light.turn_on"]
+    E -->|"Matter Native Mode (Schema 15)"| G["matter.js / matterjs-server<br/>batched_device_commands"]
+    G --> H["Commercial Matter Bulbs<br/>Hardware TransitionTime PWM"]
+```
+
+---
+
+## Feature Maturity & Honest Scope
+
+| Component | Status | Scope & Notes |
+| :--- | :--- | :--- |
+| **Phase 1 — Foundation (`LumenGuard`, `Scheduler`, `Preemption`, Linux Monitor)** | **Stable (Offline Verified)** | 31 Python tests + 5 Node tests pass; hardware endurance pending live bulb run. |
+| **Phase 2 — `LumenDSP` & `NeuralBeat` (`AudioWorklet` + Linux parity)** | **Stable (Offline Verified)** | 0 external deps; locks 120/140 BPM synthetics (`0.2 BPM` error), 0 vibrato false beats. |
+| **Phase 3 — `LumenClock` (`LatencyBreakdown` + Sync Offset)** | **Stable (Offline Verified)** | NTP min-delay offset (`0.5–0.96 ms` error under jitter); `-250..+250 ms` user slider. |
+| **Phase 4 — `LumenRender` & `LumenPredict` (OKLab/OKLCH)** | **Stable (Offline Verified)** | Exact OKLab gamut clipping, 18 effects, `75.8%` imperceptible update suppression. |
+| **Phase 5 — Matter Native Mode (`matter_native.py`)** | **Experimental (Schema 15 Verified)** | Verified against live `matter-server/1.6.1` (`matter.js/0.18.1`); live optical bulb test pending. |
+| **Phase 6 — Matter Groupcast (`matter_groupcast.py`)** | **Experimental (Unicast Fallback Active)** | Inspects `0x0004`/`0x003F`/`0x0065`; falls back safely to unicast until upstream server multicast API lands. |
+| **Phase 7 — `LumenBench` Scientific Suite** | **Stable (Offline Simulated)** | Compares 6 architectures honestly; physical photodiode/WLED parity is **NOT YET DEMONSTRATED**. |
+| **Phase 8 — `LumenHardware` & `LumenAdaptive`** | **Stable (Offline Verified)** | Local profiles with firmware-hash invalidation, manual anonymized export, load governor. |
+| **Phase 9 — `LumenStudio` 3-Tier UI & 11-Step Wizard** | **Stable (Syntax/Helper Verified)** | Zero-dependency EN/FR card (`Simple` / `Advanced` / `Laboratory`), keyboard accessible. |
+| **Optional Cloud Features** | **Deferred (Not Implemented)** | 100% local by design; see [ROADMAP.md](ROADMAP.md). |
+
+---
+
+## Why Not Just Compare Directly to WLED?
+
+- **WLED** blasts raw, unencrypted frames over ESP32 hardware DMA/RMT pins directly to hundreds of bare LED pixels at 50–200 FPS.
+- **Matter** runs authenticated, encrypted **CASE** sessions (`IPv6`/TCP or Thread) into smart bulbs that are designed as intelligent microcontrollers with hardware `TransitionTime` dimming.
+- LumenForge does **not** pretend Matter bulbs are bare NeoPixel strips, and does **not** claim proven WLED visual equivalence until side-by-side optical photodiode benchmarks are completed ([BENCHMARKS.md](BENCHMARKS.md)). Instead, LumenForge extracts every legitimate protocol optimization Matter offers so commercial Matter bulbs look dramatically smoother while remaining 100% secure.
+
+---
 
 ## Documentation Index
 
-| Guide | Topic |
-| :--- | :--- |
-| [Architecture](docs/ARCHITECTURE.md) | Event-driven pipeline, WebSocket RAM ring buffer, ConfigFlow, and HA Device model |
-| [Matter Engineering](docs/MATTER_ENGINEERING.md) | Protocol math behind Delta Splitting, Spatial Strobe, AIMD, and Beat Anticipation |
-| [Security & Privacy](docs/SECURITY_AND_PRIVACY.md) | Zero-Trust threat model, prompt-injection & SSRF guards, audio privacy, relay safety |
-| [Installation & Card](docs/INSTALLATION_AND_CARD.md) | Setup walkthrough, Lovelace card guide, Linux loopback bridge, and Ollama tips |
+### Getting Started & Users
+- [5-Minute Quick Start](QUICK_START.md) — Install, add your lights, run your first song safely.
+- [Complete User Guide (English)](docs/USER_GUIDE.md) — Every setting explained (what it does, why it exists, recommended values, audio limitations, backup & uninstall).
+- [Guide Utilisateur Complet (Français)](docs/GUIDE_UTILISATEUR.fr.md) — Guide complet pas à pas pour débutants et utilisateurs avancés.
+- [Compatibility Matrix](COMPATIBILITY.md) — Bulb features, audio sources, and browser capabilities.
+- [Security Policy & Guarantees](SECURITY.md) — Reporting vulnerabilities, audio privacy, zero-dependency policy.
+- [Security Audit Report v3.0.0](docs/SECURITY_AUDIT_v3.0.0.md) — Full Home Assistant security audit & verification results.
+- [Benchmarks & Evidence Tiers](BENCHMARKS.md) — Reproducible simulated metrics vs pending hardware optical metrics.
+- [Roadmap](ROADMAP.md) & [TODO](TODO.md) & [Changelog](CHANGELOG.md).
 
-## Repository Structure
+### Engineering & Protocol Architecture
+- [Architecture Overview](docs/ARCHITECTURE.md) · [Matter Protocol & matter.js](docs/MATTER_PROTOCOL.md) · [Groupcast & Upstream Draft](docs/GROUPCAST.md)
+- [DSP Engine](docs/DSP_ENGINE.md) · [Beat Tracking](docs/BEAT_TRACKING.md) · [Clock Synchronization](docs/CLOCK_SYNCHRONIZATION.md)
+- [Render Engine](docs/RENDER_ENGINE.md) · [Matter Hyper-Scheduler](docs/SCHEDULER.md) · [Hardware Profiles](docs/HARDWARE_PROFILES.md)
+- [Security Model](docs/SECURITY_MODEL.md) · [Threat Model](docs/THREAT_MODEL.md) · [Benchmark Methodology](docs/BENCHMARK_METHODOLOGY.md)
+- [Development Guide](docs/DEVELOPMENT.md) · [Testing Guide](docs/TESTING.md) · [WebSocket & Service API](docs/API.md)
 
-```text
-LumenForge/
-├── custom_components/ai_music_lights/   # Home Assistant v2 integration & Matter Hyper-Scheduler
-├── www/ai-music-lights-card.js           # Zero-dependency XSS-safe Lovelace card + Web Audio DSP
-├── clients/linux_audio_bridge.py         # Optional PipeWire/PulseAudio loopback DSP bridge
-├── tests/test_ai_music_lights.py         # Offline unit & security test suite
-├── docs/                                 # Multi-page technical documentation
-├── LICENSE                               # Domestic Noncommercial + Contributor Assignment License
-└── CONTRIBUTING.md                       # Contribution & ownership terms
-```
+---
 
-## License
+## Repository Integrity & Dependencies
 
-Copyright (c) 2026 **lotus-z-dev**. All rights reserved.  
-Source code is open for auditing, learning, domestic at-home use, and noncommercial improvement/sharing. **Commercialization is strictly prohibited without prior written agreement**, and all shared contributions are assigned to `lotus-z-dev`. See [LICENSE](LICENSE).
+- **Zero External Runtime Dependencies:** `"requirements": []` in `custom_components/ai_music_lights/manifest.json`. Software Bill of Materials documented in [sbom.spdx.json](sbom.spdx.json).
+- **License:** Governed by the unchanged [LumenForge Source-Available Noncommercial & Domestic Use License (v1.0)](LICENSE) (`lotus-z-dev`). Open for auditing, domestic home automation, and noncommercial sharing; commercial monetization is prohibited without prior written agreement, and shared contributions assign rights under Section 4 ([CONTRIBUTING.md](CONTRIBUTING.md)).

@@ -1,60 +1,44 @@
-# System Architecture
+# LumenForge Architecture Overview (`v3.0.0`)
 
-LumenForge replaces polling loops and database-heavy helpers with a purely event-driven, in-memory pipeline inside Home Assistant (`2026.12+`).
-
-## Data & Control Flow
+LumenForge is structured as clean, modular Python responsibilities inside a **single Home Assistant integration** (`custom_components/ai_music_lights`) paired with an off-main-thread browser DSP frontend (`www/`) and an optional headless Linux monitor client (`clients/`). Zero extra containers, microservices, or third-party pip packages are required.
 
 ```mermaid
-flowchart LR
-    subgraph Inputs["Privacy-First Inputs (Zero Raw Audio Upload)"]
-        MW["MediaWatcher\n(media_player + Companion sensors)"]
-        DSP["Lovelace Web Audio DSP\n(2048-pt FFT in Browser RAM)"]
-        LIN["Optional Linux Loopback\n(PipeWire/PulseAudio Monitor)"]
+flowchart TD
+    subgraph Client_Tier["Local Audio Sources (100% RAM, Zero Cloud)"]
+        W["www/lumen-dsp-worklet.js<br/>(AudioWorklet Thread)"]
+        L["clients/linux_audio_bridge.py<br/>(Verified Output Monitor Only)"]
     end
 
-    subgraph Core["LumenForge Runtime (In-Memory)"]
-        WS["Authenticated HA WebSocket\nai_music_lights/audio_frame (<=20 Hz)"]
-        PR["PreemptionManager\n(<10 ms Security Yield + Scene Restore)"]
-        AI["Hardened AI Director\n(Local Ollama + t=0 ms Classifier)"]
-        CH["10-Engine Multi-Role Choreography\n(Spatial Phase Ring + Lead Anticipation)"]
+    W -->|"Bounded Floats <= 20 Hz<br/>Auth WS (seq + session_id)"| WS["audio_ws.py<br/>AudioFrameStore + Beat/Downbeat Latch"]
+    L -->|"wss:// RFC 6455 Stdlib"| WS
+
+    subgraph Core_Pipeline["Home Assistant Event-Driven Runtime (__init__.py)"]
+        WS --> CLK["lumen_clock.py<br/>LumenClock (Offset, Drift, 6-Stage Delays)"]
+        MW["media_watcher.py"] --> DIR["director.py<br/>Deterministic + Safe Opt-In Ollama"]
+        CLK --> REN["lumen_render.py<br/>OKLab/OKLCH + VirtualCanvas"]
+        DIR --> REN
+        REN --> PRD["lumen_predict.py<br/>Delta-E Filter + 0.1s Quantizer"]
+        PRD --> SCH["scheduler.py<br/>1-Slot Mailboxes + AIMD + PhotosensitiveGuard"]
+        PRE["preemption.py<br/>Fail-Closed NIX-SOC Guard"] -->|"Fence & Stop"| SCH
+        GOV["lumen_adaptive.py<br/>Load/Profile Governor"] --> SCH
+        HW["lumen_hardware.py<br/>Firmware-Hashed Local Profiles"] --> SCH
     end
 
-    subgraph Matter["Matter Hyper-Scheduler"]
-        CAP["Per-Bulb Capability Matrix\n(HS / RGB / XY / Kelvin / Relay Guard)"]
-        TB["Global Token Bucket\n(8..40 cmd/s Ceiling)"]
-        W1["Bulb 1 Worker: Queue(1)\nDelta Splitter + AIMD RTT"]
-        WN["Bulb N Worker: Queue(1)\nDelta Splitter + Circuit Breaker"]
-    end
-
-    MW --> AI
-    DSP -->|"6 floats (~80 B)"| WS
-    LIN -->|"6 floats (~80 B)"| WS
-    WS --> CH
-    AI --> CH
-    PR -->|"Instant Drain"| Matter
-    CH --> CAP --> TB
-    TB --> W1
-    TB --> WN
+    SCH -->|"Universal Mode"| HASS["HA light.turn_on"]
+    SCH -->|"Matter Native (Schema >= 14)"| MN["matter_native.py<br/>batched_device_commands + FeatureMap"]
+    SCH --> MG["matter_groupcast.py<br/>Capability Discovery & Unicast Fallback"]
 ```
 
-## Key Architectural Modules
+## Core Responsibilities
 
-| Module | Responsibility |
-| :--- | :--- |
-| `__init__.py` | `AiMusicLightsRuntime` lifecycle, ConfigEntry reload/unload, unified `DeviceInfo`, admin-guarded services |
-| `capabilities.py` | Inspects `supported_color_modes` & Kelvin bounds; builds minimal `LevelControl` or `ColorControl` payloads |
-| `scheduler.py` | `GlobalTokenBucket`, per-bulb `asyncio.Queue(maxsize=1)` latest-wins workers, AIMD RTT estimator, 3s Calibrator |
-| `effects.py` | 10 spatial & psycho-acoustic engines, Golden-Ratio room phases, and deterministic track classifier |
-| `director.py` | Hardened Ollama client (loopback SSRF check, NFKC sanitizer, LRU cache, hourly cap, maintenance pause) |
-| `media_watcher.py` | Event-driven `async_track_state_change_event` watcher for `media_player.*` and Companion `media_session` sensors |
-| `preemption.py` | Race-safe `asyncio.Lock` around `scene.create`/`turn_on`/`delete` and instant security alert preemption |
-| `audio_ws.py` | Admin-authenticated HA WebSocket commands (`audio_frame` & `telemetry`) with zero SQLite Recorder writes |
-| `config_flow.py` | HA `ConfigFlow` + `OptionsFlow` with native `EntitySelector`s and loopback URL enforcement |
-
-## Zero SQLite Recorder Bloat
-
-Traditional Home Assistant visualizers push beat/level values into `input_number` or `sensor` states at 10–20 Hz, writing up to **~1.7 million rows/day** into `home-assistant_v2.db`.
-
-LumenForge avoids this completely:
-1. Live FFT frames travel over Home Assistant's native WebSocket (`ai_music_lights/audio_frame`) directly into an in-memory `AudioFrameStore` slot.
-2. UI status updates to `sensor.ai_music_lights_status` are strictly throttled (`>= 5.0 s` intervals) and carry only 11 small scalar attributes.
+| Module | Architectural Name | Responsibility |
+| :--- | :--- | :--- |
+| `lumen_dsp.py` / `lumen-dsp-core.js` / `lumen-dsp-worklet.js` | **LumenDSP + NeuralBeat** | Unified pure Python/JS STFT, 24-band Mel, anti-vibrato SuperFlux, Chroma, noise-floor `0.9 s` silence gate, autocorrelation + PLL beat tracker. |
+| `lumen_clock.py` | **LumenClock** | Shared monotonic timebase, NTP min-delay offset & ppm drift tracking, late-event protection, 6-stage `LatencyBreakdown`. |
+| `lumen_render.py` | **LumenRender** | Björn Ottosson OKLab/OKLCH perceptual color space, gamut clipping, CIE xy, `VirtualCanvas`, 18 musical-clock effects, confidence-gated calm fallback. |
+| `lumen_predict.py` | **LumenPredict** | Drops imperceptible color updates (`delta_E < 0.015`) and quantizes Matter native `TransitionTime` deciseconds. |
+| `scheduler.py` | **LumenScheduler** | Per-bulb 1-slot `latest-wins` mailboxes popped *after* global token bucket, deadlines, generations, true per-bulb AIMD, P50/P95/P99 & jitter. |
+| `lumen_guard.py` + `preemption.py` | **LumenGuard** | Non-bypassable `<= 2.5 Hz` high-contrast ceiling + fail-closed NIX-SOC preemption fence + stale-scene deletion. |
+| `matter_native.py` + `matter_groupcast.py` | **Matter Native & Groupcast** | Least-privilege `batched_device_commands` bridge, `FeatureMap` adherence, `StopWithOnOff`, `0x0004`/`0x003F`/`0x0065` capability inspection & unicast fallback. |
+| `lumen_hardware.py` + `lumen_adaptive.py` | **LumenHardware + LumenAdaptive** | Firmware-hashed capability matrix with manual anonymized export + resource governor (`eco`/`balanced`/`quality`/`adaptive`). |
+| `www/ai-music-lights-card.js` | **LumenStudio** | 3-tier (`Simple` / `Advanced` / `Laboratory`) accessible EN/FR Lovelace UI + 11-step setup wizard. |

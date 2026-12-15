@@ -1,0 +1,16 @@
+# WebSocket, Service & Data API Reference (`API.md`)
+
+## 1. Home Assistant Services (Admin Required)
+- `ai_music_lights.enable` — Enables choreography engine.
+- `ai_music_lights.disable` — Drains queues, halts transitions, restores prior scene (unless preempted).
+- `ai_music_lights.calibrate_lights` — Runs safe 3-second RTT probe across configured bulbs (aborts cleanly on preemption; respects CT-only bulbs).
+- `ai_music_lights.set_effect` — Switches effect mode (`effect` validated strictly against `EFFECTS`).
+
+## 2. Home Assistant WebSocket Commands
+- `ai_music_lights/audio_frame` (Admin OR allowlisted `audio_allowed_users`):
+  - Bounded inputs: `bass`, `mid`, `high`, `energy` (`0..1`), `beat` (`bool`), `bpm` (`40..240`), `next_beat_ms` (`0..2000`), `source` (`tab|mic|linux`), optional `source_ts_ms`, `seq`, `session_id`, `confidence`, `beat_phase`, `downbeat`, `beat_in_bar`, `onset_strength`, `spectral_centroid`, `spectral_rolloff`, `harmonic_change`, `dominant_chroma`, `section_change`, `is_silent`, `loudness`. Extra keys are rejected.
+- `ai_music_lights/telemetry` (`@require_admin`): Returns separated HA RTT P50/P95/P99, jitter, `actual_tx_rate_hz`, `effect_calc_hz`, clock snapshot, render optimizer metrics, Matter Native & Groupcast state, adaptive decision, and per-bulb stats.
+- `ai_music_lights/export_diagnostics` (`@require_admin`): Returns anonymized hardware compatibility matrix (`export_anonymized_json`) + redacted summary for manual local download.
+
+## 3. Matter Server WS Usage (`matter_native.py`)
+- Validates local/private `ws(s)://` + DNS pinning, restricts commands to allowlisted `light_entities` and clusters `{0x0006, 0x0008, 0x0300}`, emits `batched_device_commands` (`Schema >= 14`) when Level + Color both change or single `device_command` otherwise.

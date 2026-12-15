@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
+import math
 import time
 from typing import Any
 
@@ -57,6 +58,7 @@ from .const import (
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
     MIN_SYNC_OFFSET_MS,
+    PALETTE_OPTIONS,
     PERF_PROFILES,
     SIGNAL_STATE_UPDATE,
     VERSION,
@@ -360,20 +362,30 @@ class AiMusicLightsRuntime:
             self._notify_ui(force=True)
 
     def set_palette_name(self, palette_name: str) -> None:
-        self.palette_name = palette_name
-        self._wakeup.set()
-        self._notify_ui(force=True)
+        if palette_name in PALETTE_OPTIONS:
+            self.palette_name = palette_name
+            self._wakeup.set()
+            self._notify_ui(force=True)
 
     def set_intensity(self, pct: float) -> None:
-        self.intensity_pct = max(10.0, min(100.0, float(pct)))
+        val = float(pct)
+        if not math.isfinite(val):
+            return
+        self.intensity_pct = max(10.0, min(100.0, val))
         self._notify_ui(force=True)
 
     def set_speed(self, speed: float) -> None:
-        self.speed_mult = max(0.5, min(2.5, float(speed)))
+        val = float(speed)
+        if not math.isfinite(val):
+            return
+        self.speed_mult = max(0.5, min(2.5, val))
         self._notify_ui(force=True)
 
     def set_matter_budget(self, cmd_per_sec: float) -> None:
-        self.matter_budget = max(float(MIN_MATTER_BUDGET), min(float(MAX_MATTER_BUDGET), float(cmd_per_sec)))
+        val = float(cmd_per_sec)
+        if not math.isfinite(val):
+            return
+        self.matter_budget = max(float(MIN_MATTER_BUDGET), min(float(MAX_MATTER_BUDGET), val))
         self.scheduler.set_budget(self.matter_budget)
         self._notify_ui(force=True)
 

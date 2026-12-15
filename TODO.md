@@ -1,25 +1,24 @@
-# LumenForge Active TODO
+# LumenForge Active TODO (`v3.0.0`)
 
-## Phase 1–4 — Completed Offline on `feat/nextgen-phases-2-4` (`v2.4.0-dev`, awaiting owner hardware test)
-- [x] **Phase 1 — Foundation:** Centralized `PhotosensitiveGuard` (`<= 2.5 Hz`), fail-closed NIX-SOC preemption + generation fence, latest-wins scheduler after token bucket + per-bulb AIMD + P50/P95/P99/jitter, honest telemetry, zero volatile Recorder attributes, SSRF-safe opt-in Ollama, least-privilege WS auth + monitor-only Linux bridge, generic entities/UI, offline simulated baseline harness.
-- [x] **Phase 2 — Audio Intelligence:** `LumenDSP` + `NeuralBeat` (zero third-party libs, `AudioWorklet` + Linux unified DSP, 24-band Mel, causal SuperFlux vibrato immunity, `0.9 s` silence gating, downbeat/beat latching).
-- [x] **Phase 3 — Temporal Engine:** `LumenClock` NTP min-delay offset & drift estimator, 6-stage `LatencyBreakdown`, late-event rejection, accessible `Music Sync Offset` control (`-250..+250 ms`).
-- [x] **Phase 4 — Adaptive Rendering:** OKLab/OKLCH perceptual color engine + gamut clipping + `VirtualCanvas`, confidence-gated calm fallback, `PredictiveTransitionOptimizer` (`delta_E < 0.015` suppression + `0.1 s` Matter hardware transition quantization), 18 musical effects under non-bypassable `PhotosensitiveGuard`.
+## Completed Locally Across Phases 1–10 (Offline Simulated + Read-Only Live `nixcenter` Inspection)
+- [x] **Phase 1 — Foundation:** `PhotosensitiveGuard`, fail-closed NIX-SOC preemption, latest-wins scheduler + AIMD + P50/P95/P99/jitter, zero volatile Recorder writes, SSRF-safe opt-in Ollama, monitor-only `linux_audio_bridge.py`, baseline harness.
+- [x] **Phase 2 — Audio Intelligence:** Pure stdlib/ES `LumenDspEngine` + `NeuralBeat` + `AudioWorklet` + downbeat/beat latching.
+- [x] **Phase 3 — Temporal Engine:** `LumenClock` NTP min-delay offset/drift, 6-stage `LatencyBreakdown`, `-250..+250 ms` user sync offset.
+- [x] **Phase 4 — Adaptive Rendering:** `LumenRender` (OKLab/OKLCH, gamut clip, `VirtualCanvas`, 18 effects, confidence-gated calm fallback) + `LumenPredict`.
+- [x] **Phase 5 — Matter Native Mode:** Inspected live `matter-server/1.6.1 (matter.js/0.18.1)` Schema `15` & HA `2026.12.2`; built least-privilege `MatterNativeBridge` with `batched_device_commands` & `FeatureMap` enforcement.
+- [x] **Phase 6 — Groupcast:** Built `MatterGroupManager` + drift reconciliation + unicast fallback + `docs/UPSTREAM_MATTERJS_GROUPCAST_PROPOSAL.md`.
+- [x] **Phase 7 — `LumenBench`:** Built 6-architecture comparative suite cleanly separating offline/theoretical vs physical optical measurements.
+- [x] **Phase 8 — Hardware & Adaptive Intelligence:** Built `HardwareProfileRegistry` + manual anonymized JSON export + `LumenAdaptiveGovernor`.
+- [x] **Phase 9 — `LumenStudio`:** Built 3-tier UI (`Simple`, `Advanced`, `Laboratory`), 11-step wizard, EN/FR i18n, a11y, `prefers-reduced-motion`.
+- [x] **Phase 10 — Release & Security Audit:** `hacs.json`, `sbom.spdx.json`, full bilingual user & engineering docs, `docs/SECURITY_AUDIT_v3.0.0.md`, 31 Python + 5 Node tests passing.
 
-## Operational Governance & Continuity Requirements
-- [x] Minimum-libraries policy strictly enforced (`"requirements": []`, zero unvetted external runtime packages).
-- [x] Continuous per-project `CONTEXTE.md` updates and milestone tags (`backup/v2.0.0-pre-nextgen`, `checkpoint/phase1-foundation` through `checkpoint/phase4-render`).
-- [ ] **GitHub Push (Milestone Sync):** Push `feat/nextgen-phases-2-4` and tags from `crostini-brya` (container lacks GitHub SSH host-key verification).
-- [ ] **Phase 5 Gate (Pending Owner & Tailnet):** Inspect live `matterjs-server` and Home Assistant versions on `nixcenter` and evaluate `matterjs-server` upgrade for Matter Groupcast / Groups support.
-
-## Upcoming Phases
-- [ ] **Hardware Validation (Pending Owner):** Test `feat/nextgen-phases-2-4` against real Home Assistant + `matterjs-server` + physical Matter bulbs.
-- [ ] **Phase 5 (Matter Native Mode):** Implement least-privilege `batched_device_commands` bridge after inspecting live `matterjs-server` version/schema on `nixcenter`.
-- [ ] **Phase 6 (Groupcast):** Matter 1.6.1 Groupcast discovery, unicast fallback, upstream PR proposal if needed.
-- [ ] **Phase 7-10:** `LumenBench` optical/hardware WLED comparison, `LumenHardware`, `LumenAdaptive`, `LumenStudio` 3-tier UI + wizard, complete bilingual user & engineering docs, HACS + SBOM.
+## Next Pending Owner Actions (Live Environment)
+- [ ] **GitHub Sync & Main Merge:** Review `feat/nextgen-phases-5-10`, push tags/branches, and merge into `main` when ready.
+- [ ] **Live Hardware Validation (`nixcenter` + Tapo Bulbs):** Deploy validated branch to Home Assistant on `nixcenter`, measure real RTT/optical photodiode response vs WLED, and record non-simulated hardware numbers in `BENCHMARKS.md`.
+- [ ] **Upstream Contribution (Optional, Requires Owner Approval):** Submit `docs/UPSTREAM_MATTERJS_GROUPCAST_PROPOSAL.md` after testing a minimal virtual `@matter/main` multicast reproduction.
 
 ## Future Optional Cloud Infrastructure — Deferred
 - [ ] Community hardware compatibility database (voluntary anonymized JSON uploads).
-- [ ] Voluntary anonymized benchmark submission portal & Matter performance leaderboard.
+- [ ] Voluntary anonymized benchmark portal & comparative Matter performance dashboard.
 - [ ] Community effect, palette, and choreography sharing catalog.
-- [ ] Hosted interactive documentation & optional config sync.
+- [ ] Hosted interactive documentation & optional opt-in config sync.

@@ -171,9 +171,14 @@ from ai_music_lights.effects import (  # noqa: E402
     compute_choreography_tick,
     room_group_of,
 )
+from ai_music_lights.lumen_adaptive import (  # noqa: E402
+    LumenAdaptiveGovernor,
+    ResourceTelemetry,
+)
 from ai_music_lights.lumen_clock import LatencyBreakdown, LumenClock  # noqa: E402
 from ai_music_lights.lumen_dsp import LumenDspEngine  # noqa: E402
 from ai_music_lights.lumen_guard import PhotosensitiveGuard  # noqa: E402
+from ai_music_lights.lumen_hardware import HardwareProfileRegistry  # noqa: E402
 from ai_music_lights.lumen_predict import PredictiveTransitionOptimizer  # noqa: E402
 from ai_music_lights.lumen_render import (  # noqa: E402
     VirtualCanvas,
@@ -189,10 +194,31 @@ from ai_music_lights.lumen_render import (  # noqa: E402
     oklch_to_xy,
     srgb_to_oklab,
 )
+from ai_music_lights.matter_groupcast import (  # noqa: E402
+    MatterGroupManager,
+    build_add_group_cmd,
+    inspect_group_capability,
+)
+from ai_music_lights.matter_native import (  # noqa: E402
+    CLUSTER_GROUPS,
+    CLUSTER_LEVEL_CONTROL,
+    COLOR_FEAT_ENHANCED_HUE,
+    COLOR_FEAT_HS,
+    COLOR_FEAT_XY,
+    MatterNativeBridge,
+    MatterNodeTarget,
+    async_verify_matter_host_resolution,
+    build_color_command,
+    build_level_command,
+    build_stop_command,
+    build_ws_invoke_payload,
+    is_safe_matter_server_url,
+)
 from ai_music_lights.media_watcher import inspect_media_entity  # noqa: E402
 from ai_music_lights.number import AiMusicLightsSyncOffsetNumber  # noqa: E402
 from ai_music_lights.preemption import PreemptionManager  # noqa: E402
 from ai_music_lights.scheduler import GlobalTokenBucket, MatterHyperScheduler  # noqa: E402
+from ai_music_lights.select import AiMusicLightsPerfProfileSelect  # noqa: E402
 from ai_music_lights.sensor import AiMusicLightsStatusSensor  # noqa: E402
 from ai_music_lights.switch import AiMusicLightsMasterSwitch  # noqa: E402
 from linux_audio_bridge import (  # noqa: E402
@@ -1008,6 +1034,190 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
             prev_b = res.brightness_pct
             self.assertEqual(len(targets), len(TEST_LIGHTS))
         self.assertLessEqual(high_contrast / 4.0, 2.5)
+
+
+class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
+    def test_matter_native_ssrf_featuremap_batching_and_least_privilege(self) -> None:
+        self.assertTrue(is_safe_matter_server_url("ws://10.50.41.165:5580/ws"))
+        self.assertTrue(is_safe_matter_server_url("wss://127.0.0.1:5580/ws"))
+        for bad in (
+            "http://10.50.41.165:5580/ws",
+            "ws://169.254.169.254:5580/ws",
+            "ws://8.8.8.8:5580/ws",
+            "ws://user:pass@10.50.41.165:5580/ws",
+            "ws://10.50.41.165:5580/ws?x=1",
+        ):
+            self.assertFalse(is_safe_matter_server_url(bad), f"Expected blocked WS URL: {bad}")
+
+        # Tapo-like bulb: HS + XY + CT (25), NO EnhancedHue (bit 1 == 0)
+        tapo = MatterNodeTarget(
+            entity_id="light.bulb_1",
+            node_id=105,
+            color_feature_map=25,
+            vendor="Tapo",
+            product="Smart Multicolor Bulb",
+            software_version="1.3.0",
+        )
+        lvl = build_level_command(50, 0.4)
+        self.assertEqual(lvl["command_name"], "MoveToLevelWithOnOff")
+        self.assertEqual(lvl["payload"]["transitionTime"], 4)
+
+        col = build_color_command(
+            (180.0, 90.0), 0.4, color_feature_map=tapo.color_feature_map, prefer_enhanced_hue=True
+        )
+        assert col is not None
+        self.assertEqual(col["command_name"], "MoveToHueAndSaturation")
+
+        xy_only = build_color_command(
+            (180.0, 90.0), 0.5, color_feature_map=COLOR_FEAT_XY, xy_color=(0.3, 0.3)
+        )
+        assert xy_only is not None
+        self.assertEqual(xy_only["command_name"], "MoveToColor")
+
+        enh_bulb = build_color_command(
+            (180.0, 90.0), 0.5, color_feature_map=(COLOR_FEAT_HS | COLOR_FEAT_ENHANCED_HUE), prefer_enhanced_hue=True
+        )
+        assert enh_bulb is not None
+        self.assertEqual(enh_bulb["command_name"], "EnhancedMoveToHueAndSaturation")
+
+        batched = build_ws_invoke_payload(tapo, [lvl, col], message_id="m1", supports_batching=True)
+        self.assertEqual(batched["command"], "batched_device_commands")
+        self.assertEqual(len(batched["args"]["commands"]), 2)
+
+        # Least privilege: disallow non-lighting cluster invocation & non-configured entities
+        with self.assertRaises(PermissionError):
+            build_ws_invoke_payload(tapo, [{"cluster_id": CLUSTER_GROUPS, "command_name": "AddGroup", "payload": {}}], message_id="m2")
+
+        bridge = MatterNativeBridge(["light.bulb_1"], ws_url="ws://10.50.41.165:5580/ws", mode="auto")
+        bridge.register_targets([
+            tapo,
+            MatterNodeTarget(entity_id="light.unconfigured_other", node_id=199),
+        ])
+        self.assertIsNotNone(bridge.get_target("light.bulb_1"))
+        self.assertIsNone(bridge.get_target("light.unconfigured_other"))
+        stop_cmd = build_stop_command()
+        self.assertEqual(stop_cmd["cluster_id"], CLUSTER_LEVEL_CONTROL)
+        self.assertEqual(stop_cmd["command_name"], "StopWithOnOff")
+
+    def test_matter_groupcast_fallback_and_reconciliation(self) -> None:
+        tapo = MatterNodeTarget(entity_id="light.g1", node_id=105, clusters_ep0=(63,), clusters_ep1=(4, 6, 8, 768))
+        tapo2 = MatterNodeTarget(entity_id="light.g2", node_id=106, clusters_ep0=(63,), clusters_ep1=(4, 6, 8, 768))
+        cap = inspect_group_capability(tapo)
+        self.assertTrue(cap.has_groups_cluster)
+        self.assertTrue(cap.has_group_key_mgmt)
+        self.assertFalse(cap.has_groupcast_cluster)
+        self.assertEqual(cap.tier, "matter_1_x_groups")
+
+        mgr = MatterGroupManager(server_supports_groupcast_invoke=False, max_drift_mismatches=2)
+        mgr.inspect_targets([tapo, tapo2])
+        # Schema 15 lacks groupcast API -> honest automatic fallback to parallel unicast
+        grp_s15 = mgr.plan_group(1001, "sync", ["light.g1", "light.g2"], targets={"light.g1": tapo, "light.g2": tapo2})
+        self.assertEqual(grp_s15.effective_transport, "unicast_fallback")
+        self.assertEqual(grp_s15.fallback_reason, "server_groupcast_api_unavailable")
+
+        # When server supports multicast, homogeneous cues use groupcast; spatial heterogeneous cues fall back
+        mgr.set_server_groupcast_support(True)
+        grp_ok = mgr.plan_group(1001, "sync", ["light.g1", "light.g2"], targets={"light.g1": tapo, "light.g2": tapo2}, per_bulb_colors_differ=False)
+        self.assertEqual(grp_ok.effective_transport, "groupcast")
+        grp_wave = mgr.plan_group(1002, "wave", ["light.g1", "light.g2"], targets={"light.g1": tapo, "light.g2": tapo2}, per_bulb_colors_differ=True)
+        self.assertEqual(grp_wave.effective_transport, "unicast_fallback")
+
+        # Repeated drift downgrades faulty bulb automatically
+        self.assertFalse(mgr.record_reconciliation_mismatch("light.g2"))
+        self.assertTrue(mgr.record_reconciliation_mismatch("light.g2"))
+        grp_downgraded = mgr.plan_group(1001, "sync", ["light.g1", "light.g2"], targets={"light.g1": tapo, "light.g2": tapo2})
+        self.assertEqual(grp_downgraded.effective_transport, "unicast_fallback")
+        self.assertIn("downgraded", grp_downgraded.fallback_reason)
+
+        cmd = build_add_group_cmd(1001, "lumen_sync")
+        self.assertEqual(cmd["cluster_id"], CLUSTER_GROUPS)
+        with self.assertRaises(ValueError):
+            build_add_group_cmd(0, "invalid")
+
+    def test_lumen_hardware_invalidation_anonymization_and_adaptive_governor(self) -> None:
+        reg = HardwareProfileRegistry()
+        t_v1 = MatterNodeTarget(
+            entity_id="light.secret_personal_bulb",
+            node_id=105,
+            vendor="Tapo",
+            product="Smart Multicolor Bulb",
+            software_version="1.3.0",
+            level_feature_map=3,
+            color_feature_map=25,
+        )
+        p1, inv1 = reg.register_or_update(t_v1, p50_ms=26.0, p95_ms=42.0)
+        self.assertFalse(inv1)
+        self.assertEqual(p1.invalidations, 0)
+
+        # Firmware bump must auto-invalidate prior hash
+        t_v2 = MatterNodeTarget(
+            entity_id="light.secret_personal_bulb",
+            node_id=105,
+            vendor="Tapo",
+            product="Smart Multicolor Bulb",
+            software_version="1.4.0",
+            level_feature_map=3,
+            color_feature_map=25,
+        )
+        p2, inv2 = reg.register_or_update(t_v2, p50_ms=21.0, p95_ms=35.0)
+        self.assertTrue(inv2)
+        self.assertEqual(p2.invalidations, 1)
+
+        exported = reg.export_anonymized_json()
+        self.assertNotIn("secret_personal_bulb", exported)
+        self.assertNotIn("105", exported)
+        self.assertIn("Smart Multicolor Bulb", exported)
+
+        gov = LumenAdaptiveGovernor(profile="quality")
+        d_severe = gov.evaluate(ResourceTelemetry(cpu_pct=92.0, mem_pct=60.0, is_active=True))
+        self.assertTrue(d_severe.security_intact)
+        self.assertTrue(d_severe.suspend_ollama)
+        self.assertEqual(d_severe.degradation_level, 3)
+
+        hass = FakeHass()
+        entry = types.SimpleNamespace(
+            entry_id="e_prof",
+            data={"light_entities": [], "media_entities": [], "preempt_entities": [], "perf_profile": "balanced"},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+        sel = AiMusicLightsPerfProfileSelect(rt, "e_prof")
+        self.assertEqual(sel.current_option, "balanced")
+        diag = rt.get_anonymized_diagnostics()
+        self.assertIn("hardware_compatibility_json", diag)
+
+    def test_security_audit_regressions_dns_rebinding_and_nan_validation(self) -> None:
+        # Matter host DNS rebinding to metadata IP or public IP must fail closed
+        with mock.patch(
+            "ai_music_lights.matter_native.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("169.254.169.254", 5580))],
+        ):
+            res_meta = asyncio.run(async_verify_matter_host_resolution("ws://matter.lan:5580/ws"))
+            self.assertIsNone(res_meta)
+        with mock.patch(
+            "ai_music_lights.matter_native.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 5580))],
+        ):
+            res_pub = asyncio.run(async_verify_matter_host_resolution("ws://matter.local:5580/ws"))
+            self.assertIsNone(res_pub)
+        with mock.patch(
+            "ai_music_lights.matter_native.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("10.50.41.165", 5580))],
+        ):
+            res_ok = asyncio.run(async_verify_matter_host_resolution("ws://matter.lan:5580/ws"))
+            self.assertEqual(res_ok, "10.50.41.165")
+
+        hass = FakeHass()
+        entry = types.SimpleNamespace(entry_id="e_sec", data={"light_entities": [], "media_entities": [], "preempt_entities": []}, options={})
+        rt = AiMusicLightsRuntime(hass, entry)
+        rt.set_palette_name("invalid_palette_xss")
+        self.assertEqual(rt.palette_name, "ai_auto")
+        rt.set_intensity(float("nan"))
+        self.assertEqual(rt.intensity_pct, 95.0)
+        rt.set_speed(float("inf"))
+        self.assertEqual(rt.speed_mult, 1.0)
+        rt.set_matter_budget(float("-inf"))
+        self.assertEqual(rt.matter_budget, 28.0)
 
 
 if __name__ == "__main__":

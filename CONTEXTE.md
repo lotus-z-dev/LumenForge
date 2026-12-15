@@ -12,8 +12,10 @@
   - `checkpoint/phase6-groupcast` (`3865928`)
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
+  - `checkpoint/phase9-lumenstudio` (`191874f`)
+  - `checkpoint/phase10-v3.0.0` (`v3.0.0`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.9.0-dev` (Phase 9 — `LumenStudio` complétée hors-ligne)
+- **Version courante :** `3.0.0` (Phases 1 à 10 complétées hors-ligne + Audit de Sécurité HA `PASS`)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -68,6 +70,15 @@
 11. **Phase 9 — `LumenStudio` (`v2.9.0-dev`, `PASS` hors-ligne simulé / navigateur HA réel `UNKNOWN`) :**
     - `www/ai-music-lights-card.js` : interface 3 niveaux (`Simple`, `Avancé`, `Laboratoire`), assistant interactif en 11 étapes avec transparence honnête sur les limites de capture audio (Cast/Android/Linux/onglets), navigation clavier (`tablist`), messages d'erreur contextualisés (`Problem / Cause / Fix`), traduction dynamique EN/FR, support `prefers-reduced-motion`, et export JSON anonymisé manuel.
 
-## Prochaines étapes prioritaires
+12. **Phase 10 — Release `v3.0.0`, Documentation Vulgarisée & Audit de Sécurité HA (`PASS` hors-ligne / matériel réel `UNKNOWN`) :**
+    - Packaging & chaîne logistique : `hacs.json`, `sbom.spdx.json` (`"requirements": []`, zéro package externe), `LICENSE` conservée intacte.
+    - Documentation bilingue vulgarisée et d'ingénierie : `README.md`, `README.fr.md`, `QUICK_START.md`, `CHANGELOG.md`, `SECURITY.md`, `COMPATIBILITY.md`, `BENCHMARKS.md`, `CONTRIBUTING.md`, `ROADMAP.md`, `TODO.md`, `docs/USER_GUIDE.md`, `docs/GUIDE_UTILISATEUR.fr.md`, `docs/MATTER_PROTOCOL.md` (explication vulgarisée + protocolaire complète de `matter.js` Schema 15), `docs/ARCHITECTURE.md` et l'ensemble des guides techniques (`DSP_ENGINE.md`, `BEAT_TRACKING.md`, `CLOCK_SYNCHRONIZATION.md`, `RENDER_ENGINE.md`, `SCHEDULER.md`, `HARDWARE_PROFILES.md`, `GROUPCAST.md`, `SECURITY_MODEL.md`, `THREAT_MODEL.md`, `BENCHMARK_METHODOLOGY.md`, `DEVELOPMENT.md`, `TESTING.md`, `API.md`).
+    - Audit de sécurité complet (`docs/SECURITY_AUDIT_v3.0.0.md`) : 2 faiblesses de défense en profondeur trouvées et corrigées immédiatement avant la release :
+      1. `matter_native.py` : ajout de `async_verify_matter_host_resolution()` anti-DNS-rebinding (blocage `169.254.0.0/16` et IPs publiques, caractères de contrôle interdits) et liaison directe sur l'IP validée.
+      2. `__init__.py` : gardes `math.isfinite()` sur `set_intensity`, `set_speed`, `set_matter_budget` et liste blanche `PALETTE_OPTIONS` dans `set_palette_name`.
+    - Vérification finale complète : `32` tests Python (`unittest`) PASS, `5` tests Node (`node --test`) PASS, `node --check` PASS sur 3 fichiers JS, `run_baseline.py` PASS, `lumen_bench.py` PASS, scan anti-fuites propre.
 
-1. Phase 10 — Documentation vulgarisée bilingue complète (`matter.js` expliqué simplement), `hacs.json`, `sbom.spdx.json`, tests Phases 5–9, audit de sécurité complet Home Assistant et tag `checkpoint/phase10-v3.0.0`.
+## Prochaines étapes prioritaires (Hôte réel `crostini-brya` & `nixcenter`)
+
+1. Pousser la branche `feat/nextgen-phases-5-10` et les tags vers GitHub depuis `crostini-brya` (`git -C ~/IA-DATA/ha-ai-lights push -u origin feat/nextgen-phases-5-10 --tags`).
+2. Valider avec Maître la fusion vers `main` et/ou déployer en essai contrôlé sur Home Assistant (`nixcenter`) pour mesurer la latence optique réelle sur les ampoules Tapo.

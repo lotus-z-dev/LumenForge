@@ -1,0 +1,32 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "LumenForge-v3.0.0-SBOM",
+  "documentNamespace": "https://github.com/lotus-z-dev/LumenForge/spdx/3.0.0",
+  "creationInfo": {
+    "created": "2026-12-15T00:00:00Z",
+    "creators": [
+      "Organization: lotus-z-dev"
+    ]
+  },
+  "packages": [
+    {
+      "name": "lumenforge",
+      "SPDXID": "SPDXRef-Package-LumenForge",
+      "versionInfo": "3.0.0",
+      "downloadLocation": "https://github.com/lotus-z-dev/LumenForge",
+      "filesAnalyzed": false,
+      "licenseDeclared": "LicenseRef-LumenForge-Source-Available-1.0",
+      "copyrightText": "Copyright (c) 2026 lotus-z-dev. All rights reserved.",
+      "summary": "Zero-cloud local Matter music lighting integration and browser AudioWorklet DSP engine using exclusively Python standard library and browser Web Audio / DOM APIs (requirements: [])."
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-Package-LumenForge"
+    }
+  ]
+}

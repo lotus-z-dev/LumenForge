@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import {
+  buildAnonymizedExportBlob,
+  buildSetupWizardSteps,
   computeSpectrumFeatures,
   discoverLumenForgeEntities,
+  getLocalizedStrings,
   hzToBin,
 } from "../www/ai-music-lights-card.js";
 import { LumenDspEngine } from "../www/lumen-dsp-core.js";
@@ -66,6 +69,7 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
     "number.lumenforge_speed": { state: "1.2", attributes: {} },
     "number.lumenforge_matter_budget": { state: "28", attributes: {} },
     "number.lumenforge_music_sync_offset": { state: "0", attributes: {} },
+    "select.lumenforge_performance_profile": { state: "adaptive", attributes: {} },
     "sensor.custom_music_status": {
       state: "idle",
       attributes: { ai_backend: "deterministic_local", security_preempted: false },
@@ -81,10 +85,28 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
   assert.equal(found.speed_number, "number.lumenforge_speed");
   assert.equal(found.budget_number, "number.lumenforge_matter_budget");
   assert.equal(found.sync_offset_number, "number.lumenforge_music_sync_offset");
+  assert.equal(found.perf_profile_select, "select.lumenforge_performance_profile");
   assert.equal(found.status_sensor, "sensor.custom_music_status");
 
   const overridden = discoverLumenForgeEntities(states, { master_switch: "switch.my_override" });
   assert.equal(overridden.master_switch, "switch.my_override");
+});
+
+test("LumenStudio i18n, 11-step setup wizard, and anonymized export blob", () => {
+  const en = getLocalizedStrings("en");
+  const fr = getLocalizedStrings("fr");
+  assert.equal(en.tab_simple, "Simple");
+  assert.equal(fr.tab_advanced, "Avancé");
+
+  const stepsEn = buildSetupWizardSteps("en", { lightCount: 8, audioSource: "tab", transportMode: "matter_native" });
+  const stepsFr = buildSetupWizardSteps("fr", { lightCount: 8, audioSource: "linux", transportMode: "universal" });
+  assert.equal(stepsEn.length, 11);
+  assert.equal(stepsFr.length, 11);
+  assert.ok(stepsEn[1].body.includes("8"));
+
+  const blob = JSON.parse(buildAnonymizedExportBlob({ version: "3.0.0" }));
+  assert.equal(blob.upload_policy, "manual_local_export_only");
+  assert.equal(blob.diagnostics.version, "3.0.0");
 });
 
 test("LumenDspEngine JS tracks 120/140 BPM, suppresses FM vibrato, detects silence, and matches Python", () => {
