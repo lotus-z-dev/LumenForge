@@ -5,8 +5,9 @@
 - **Tags & Archive de secours :**
   - `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
   - `checkpoint/phase1-foundation` (`b6b1633`)
+  - `checkpoint/phase2-audio` (`a771f0c`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.2.0-dev` (Phase 2 — Audio Intelligence complétée hors-ligne; en cours vers Phases 3 et 4 avant arrêt à l'entrée de Phase 5)
+- **Version courante :** `2.3.0-dev` (Phase 3 — Temporal Engine complétée hors-ligne; en cours vers Phase 4)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -33,8 +34,11 @@
    - `audio_ws.py` + `effects.py` : extension stricte de `AudioFrame` (`beat_phase`, `downbeat`, `beat_in_bar`, `onset_strength`, `spectral_*`, `harmonic_change`, `dominant_chroma`, `section_change`, `is_silent`, `loudness`) et verrouillage sans perte des `beat` et `downbeat` sous plafond 20 Hz.
    - `clients/linux_audio_bridge.py` + `www/ai-music-lights-card.js` : pont Linux et carte Lovelace unifiés sur `LumenDspEngine` (`AudioWorkletNode` hors thread UI avec repli automatique `AnalyserNode`).
 
+5. **Phase 3 — Temporal Engine (`v2.3.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**
+   - `lumen_clock.py` : référence temporelle monotone `LumenClock`, estimateur d'écart/dérive NTP minimum-delay (ppM borné, réinitialisation automatique sur changement de session/discontinuité `> 500 ms`/silence `> 1.5 s`, rejet des trames tardives), modèle explicite des 6 étages de latence + réglage utilisateur `[-250, +250] ms`.
+   - `number.py`, `config_flow.py`, `translations/{en,fr}.json`, `__init__.py`, `www/ai-music-lights-card.js` : entité `Music Sync Offset` et curseur accessible dans la carte.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 3 — Temporal Engine (`LumenClock`, compensation de dérive et latence multi-étapes).
-2. Phase 4 — Adaptive Rendering (`LumenRender` OKLab/OKLCH + `LumenPredict` transitions matérielles).
-3. Phase 5 — Matter Native Mode (vérification de `matterjs-server` sur `nixcenter` après accord et bascule tailnet de Maître).
+1. Phase 4 — Adaptive Rendering (`LumenRender` OKLab/OKLCH + `LumenPredict` transitions matérielles).
+2. Phase 5 — Matter Native Mode (vérification de `matterjs-server` sur `nixcenter` après accord et bascule tailnet de Maître).

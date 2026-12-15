@@ -23,6 +23,7 @@ from .const import (
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
+    CONF_SYNC_OFFSET_MS,
     DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
@@ -31,9 +32,12 @@ from .const import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
+    DEFAULT_SYNC_OFFSET_MS,
     DOMAIN,
     MAX_MATTER_BUDGET,
+    MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
+    MIN_SYNC_OFFSET_MS,
 )
 from .director import is_safe_local_ollama_url
 
@@ -83,6 +87,18 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_ALLOW_HARD_BLACKOUT,
                 default=defaults.get(CONF_ALLOW_HARD_BLACKOUT, False),
             ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_SYNC_OFFSET_MS,
+                default=defaults.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=MIN_SYNC_OFFSET_MS,
+                    max=MAX_SYNC_OFFSET_MS,
+                    step=10,
+                    unit_of_measurement="ms",
+                    mode=selector.NumberSelectorMode.SLIDER,
+                )
+            ),
             vol.Optional(
                 CONF_AUDIO_ALLOWED_USERS,
                 default=defaults.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS),
@@ -135,6 +151,12 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_RESTORE_SCENE: bool(raw.get(CONF_RESTORE_SCENE, True)),
             CONF_CINEMA_AUTO: bool(raw.get(CONF_CINEMA_AUTO, True)),
             CONF_ALLOW_HARD_BLACKOUT: bool(raw.get(CONF_ALLOW_HARD_BLACKOUT, False)),
+            CONF_SYNC_OFFSET_MS: int(
+                max(
+                    MIN_SYNC_OFFSET_MS,
+                    min(MAX_SYNC_OFFSET_MS, int(raw.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS))),
+                )
+            ),
             CONF_AUDIO_ALLOWED_USERS: str(raw.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)).strip(),
             CONF_OLLAMA_ENABLED: ollama_enabled,
             CONF_OLLAMA_URL: ollama_url,

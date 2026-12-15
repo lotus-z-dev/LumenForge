@@ -276,6 +276,12 @@ class MatterHyperScheduler:
         st = self._stats.get(entity_id)
         return st.lead_time_sec() if st else 0.0
 
+    def get_bulb_latency_ms(self, entity_id: str) -> float:
+        st = self._stats.get(entity_id)
+        if st is None:
+            return 55.0
+        return st.percentiles_ms()[0]
+
     def get_bulb_min_interval(self, entity_id: str) -> float:
         """Return per-bulb adaptive interval without contamination from slower bulbs."""
         st = self._stats.get(entity_id)

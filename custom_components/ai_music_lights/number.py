@@ -9,7 +9,15 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AiMusicLightsRuntime, device_info_for_entry
-from .const import DOMAIN, MAX_MATTER_BUDGET, MIN_MATTER_BUDGET, SIGNAL_STATE_UPDATE
+from .const import (
+    DEFAULT_SYNC_OFFSET_MS,
+    DOMAIN,
+    MAX_MATTER_BUDGET,
+    MAX_SYNC_OFFSET_MS,
+    MIN_MATTER_BUDGET,
+    MIN_SYNC_OFFSET_MS,
+    SIGNAL_STATE_UPDATE,
+)
 
 
 async def async_setup_entry(
@@ -23,6 +31,7 @@ async def async_setup_entry(
         AiMusicLightsIntensityNumber(runtime, entry.entry_id),
         AiMusicLightsSpeedNumber(runtime, entry.entry_id),
         AiMusicLightsBudgetNumber(runtime, entry.entry_id),
+        AiMusicLightsSyncOffsetNumber(runtime, entry.entry_id),
     ])
 
 
@@ -102,3 +111,22 @@ class AiMusicLightsBudgetNumber(_BaseNumber):
 
     async def async_set_native_value(self, value: float) -> None:
         self._runtime.set_matter_budget(value)
+
+
+class AiMusicLightsSyncOffsetNumber(_BaseNumber):
+    """Accessible manual sync offset (-250ms ahead .. +250ms behind)."""
+
+    _attr_name = "Music Sync Offset"
+    _attr_unique_id = "ai_music_lights_sync_offset"
+    _attr_icon = "mdi:clock-sync"
+    _attr_native_min_value = float(MIN_SYNC_OFFSET_MS)
+    _attr_native_max_value = float(MAX_SYNC_OFFSET_MS)
+    _attr_native_step = 10.0
+    _attr_native_unit_of_measurement = "ms"
+
+    @property
+    def native_value(self) -> float:
+        return getattr(self._runtime, "sync_offset_ms", float(DEFAULT_SYNC_OFFSET_MS))
+
+    async def async_set_native_value(self, value: float) -> None:
+        self._runtime.set_sync_offset_ms(value)

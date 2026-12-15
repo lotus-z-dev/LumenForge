@@ -34,6 +34,7 @@ from .const import (
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
+    CONF_SYNC_OFFSET_MS,
     DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
@@ -42,16 +43,20 @@ from .const import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
+    DEFAULT_SYNC_OFFSET_MS,
     DOMAIN,
     EFFECTS,
     FRONTEND_CARD_URL,
     MAX_MATTER_BUDGET,
+    MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
+    MIN_SYNC_OFFSET_MS,
     SIGNAL_STATE_UPDATE,
     VERSION,
 )
 from .director import AiLightingDirector
 from .effects import ChoreographyPlan, compute_choreography_tick
+from .lumen_clock import LumenClock
 from .lumen_guard import PhotosensitiveGuard
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
@@ -118,8 +123,12 @@ class AiMusicLightsRuntime:
         self.matter_budget = float(
             max(MIN_MATTER_BUDGET, min(MAX_MATTER_BUDGET, int(cfg.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET))))
         )
+        self.sync_offset_ms = float(
+            max(MIN_SYNC_OFFSET_MS, min(MAX_SYNC_OFFSET_MS, int(cfg.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS))))
+        )
 
         self.audio_store = AudioFrameStore()
+        self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
         self.guard = PhotosensitiveGuard()
         self._state_lock = asyncio.Lock()
 
@@ -180,6 +189,7 @@ class AiMusicLightsRuntime:
             self.intensity_pct,
             self.speed_mult,
             self.matter_budget,
+            self.sync_offset_ms,
             self._active_plan.mood,
             self.director.backend_status,
             audio.source if audio else "none",
@@ -270,6 +280,7 @@ class AiMusicLightsRuntime:
                 return
             await self.scheduler.async_pause_and_drain()
             self.scheduler.reset_session_cache()
+            self.clock.reset()
             self.guard.reset()
             await self.preemption.async_end_session()
             self._status_label = "disabled"
@@ -302,6 +313,10 @@ class AiMusicLightsRuntime:
     def set_matter_budget(self, cmd_per_sec: float) -> None:
         self.matter_budget = max(float(MIN_MATTER_BUDGET), min(float(MAX_MATTER_BUDGET), float(cmd_per_sec)))
         self.scheduler.set_budget(self.matter_budget)
+        self._notify_ui(force=True)
+
+    def set_sync_offset_ms(self, offset_ms: float) -> None:
+        self.sync_offset_ms = self.clock.set_user_sync_offset_ms(offset_ms)
         self._notify_ui(force=True)
 
     async def async_calibrate(self) -> dict[str, Any]:
@@ -396,6 +411,7 @@ class AiMusicLightsRuntime:
                         self._idle_since = time.monotonic()
                     elif (time.monotonic() - self._idle_since) >= 4.0:
                         self.scheduler.reset_session_cache()
+                        self.clock.reset()
                         self.guard.reset()
                         await self.preemption.async_end_session()
                     self._status_label = "idle"
@@ -429,11 +445,13 @@ class AiMusicLightsRuntime:
                 if self.cinema_auto and snap.is_cinema and effective_mode == "ai_director":
                     effective_mode = "cinema_ambient"
 
+                now = time.monotonic()
+                if audio is not None:
+                    self.clock.ingest_audio(audio, now_monotonic=now)
                 lead_times = {
-                    eid: self.scheduler.get_lead_time_sec(eid)
+                    eid: self.clock.get_bulb_lead_time_sec(self.scheduler.get_bulb_latency_ms(eid))
                     for eid in self.light_entities
                 }
-                now = time.monotonic()
                 targets, sleep_sec, room_hz = compute_choreography_tick(
                     self.light_entities,
                     effective_mode,
@@ -490,6 +508,8 @@ class AiMusicLightsRuntime:
             "palette": self.palette_name,
             "intensity_pct": self.intensity_pct,
             "speed_mult": self.speed_mult,
+            "sync_offset_ms": self.sync_offset_ms,
+            "clock": self.clock.get_telemetry(),
             "mood": self._active_plan.mood,
             "bpm": round(audio.bpm, 1) if audio else None,
             "tempo_hint_bpm": round(self._active_plan.bpm, 1),

@@ -87,6 +87,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
     intensity_number: overrides.intensity_number || null,
     speed_number: overrides.speed_number || null,
     budget_number: overrides.budget_number || null,
+    sync_offset_number: overrides.sync_offset_number || null,
     status_sensor: overrides.status_sensor || null,
   };
 
@@ -116,6 +117,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
       if (low.includes("intensity")) resolved.intensity_number = resolved.intensity_number || eid;
       else if (low.includes("speed")) resolved.speed_number = resolved.speed_number || eid;
       else if (low.includes("budget")) resolved.budget_number = resolved.budget_number || eid;
+      else if (low.includes("sync")) resolved.sync_offset_number = resolved.sync_offset_number || eid;
     } else if (low.startsWith("sensor.")) {
       resolved.status_sensor = resolved.status_sensor || eid;
     }
@@ -466,6 +468,19 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.slIntensity = this._makeSlider(sliders, "Intensity", 10, 100, 5, "%", () => this._entities.intensity_number, "Intensity slider");
     this._els.slSpeed = this._makeSlider(sliders, "Speed", 0.5, 2.5, 0.1, "x", () => this._entities.speed_number, "Speed slider");
     this._els.slBudget = this._makeSlider(sliders, "Matter Budget", 8, 40, 1, " cmd/s", () => this._entities.budget_number, "Matter budget slider");
+    this._els.slSync = this._makeSlider(
+      sliders,
+      "Music Sync",
+      -250,
+      250,
+      10,
+      " ms",
+      () => this._entities.sync_offset_number,
+      "Music Sync Timing"
+    );
+    this._els.slSync.input.title = "Negative: lights ahead of music | Positive: lights behind music";
+    const syncHint = this._el("div", "sub", "Sync timing: - lights earlier <- 0 -> + lights later");
+    sliders.appendChild(syncHint);
     card.appendChild(sliders);
 
     root.appendChild(card);
@@ -566,6 +581,9 @@ export class AiMusicLightsCard extends BaseElement {
     }
     if (this._entities.budget_number) {
       this._syncSlider(this._els.slBudget, s[this._entities.budget_number]?.state);
+    }
+    if (this._entities.sync_offset_number) {
+      this._syncSlider(this._els.slSync, s[this._entities.sync_offset_number]?.state);
     }
 
     const status = this._entities.status_sensor ? s[this._entities.status_sensor] : null;
