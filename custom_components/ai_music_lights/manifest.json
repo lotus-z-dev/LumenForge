@@ -1,7 +1,7 @@
 {
   "domain": "ai_music_lights",
   "name": "LumenForge (AI Music Lights)",
-  "version": "2.5.0-dev",
+  "version": "2.6.0-dev",
   "documentation": "https://github.com/lotus-z-dev/LumenForge",
   "config_flow": true,
   "dependencies": ["http", "websocket_api", "frontend"],

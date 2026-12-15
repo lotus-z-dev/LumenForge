@@ -63,6 +63,7 @@ from .effects import ChoreographyPlan, compute_choreography_tick
 from .lumen_clock import LumenClock
 from .lumen_guard import PhotosensitiveGuard
 from .lumen_predict import PredictiveTransitionOptimizer
+from .matter_groupcast import MatterGroupManager
 from .matter_native import (
     MatterNativeBridge,
     build_color_command,
@@ -146,6 +147,7 @@ class AiMusicLightsRuntime:
             ws_url=str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL)),
             mode=str(cfg.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)),
         )
+        self.group_manager = MatterGroupManager(server_supports_groupcast_invoke=False)
         self._state_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
@@ -582,6 +584,7 @@ class AiMusicLightsRuntime:
             "clock": self.clock.get_telemetry(),
             "render_optimizer": self.predictor.get_telemetry(),
             "matter_native": self.matter_bridge.get_telemetry(),
+            "groupcast": self.group_manager.get_telemetry(),
             "mood": self._active_plan.mood,
             "bpm": round(audio.bpm, 1) if audio else None,
             "tempo_hint_bpm": round(self._active_plan.bpm, 1),

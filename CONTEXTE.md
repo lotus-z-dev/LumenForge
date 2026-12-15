@@ -8,8 +8,9 @@
   - `checkpoint/phase2-audio` (`a771f0c`)
   - `checkpoint/phase3-clock` (`c4b21d7`)
   - `checkpoint/phase4-render` (`7e5335e`)
+  - `checkpoint/phase5-matter-native` (`d90195d`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.5.0-dev` (Phase 5 — Matter Native Mode complétée hors-ligne après inspection réelle en lecture seule sur `nixcenter`)
+- **Version courante :** `2.6.0-dev` (Phase 6 — Groupcast & Matter Groups complétée hors-ligne)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -50,7 +51,11 @@
    - Capacités observées sur les 8 ampoules Tapo `Smart Multicolor Bulb` fw `1.3.0` (7 en ligne, 1 hors ligne) : `LevelControl` FeatureMap `3` (transition matérielle supportée), `ColorControl` FeatureMap `25` (HS + XY + CT supportés, `EnhancedHue` absent), `Groups` (`0x0004`) = Oui, `GroupKeyManagement` (`0x003F`) = Oui, `ScenesManagement` (`0x0062`) = Non, `Groupcast` (`0x0065`) = Non.
    - `matter_native.py` : intermédiaire à moindre privilège strictement borné aux entités autorisées et clusters `{0x0006, 0x0008, 0x0300}`, transport `batched_device_commands` pur stdlib, respect strict du `FeatureMap`, validation anti-SSRF locale/privée `ws(s)://`, arrêt `StopWithOnOff` sur préemption et repli transparent vers Universal Mode.
 
+8. **Phase 6 — Groupcast & Matter Groups (`v2.6.0-dev`, `PASS` hors-ligne simulé / `UNKNOWN` matériel réel) :**
+   - `matter_groupcast.py` : découverte des capacités de groupe (`Groups` `0x0004`, `GroupKeyManagement` `0x003F`, `ScenesManagement` `0x0062`, `Groupcast` `0x0065`), gestion de groupes logiques (`1..65279`), repli automatique vers unicast parallèle synchronisé quand le serveur ne supporte pas le multicast WS (vérifié sur Schema 15) ou pour les effets spatiaux hétérogènes, et réconciliation d'état avec rétrogradation automatique des ampoules en dérive.
+   - `docs/UPSTREAM_MATTERJS_GROUPCAST_PROPOSAL.md` : proposition technique prête pour revue (non envoyée) ciblant Schema 16 dans `matterjs-server`.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 6 — Groupcast & Matter Groups + proposition upstream `matterjs-server`.
-2. Phases 7 à 10 — `LumenBench`, `LumenHardware` + `LumenAdaptive`, `LumenStudio`, documentation vulgarisée bilingue complète, audit de sécurité final HA et release `v3.0.0`.
+1. Phase 7 — `LumenBench` suite scientifique comparative.
+2. Phases 8 à 10 — `LumenHardware`, `LumenAdaptive`, `LumenStudio`, documentation bilingue vulgarisée, audit de sécurité complet et release `v3.0.0`.
