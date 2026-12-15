@@ -173,6 +173,7 @@ class LumenDspEngine:
         self._mel_long_ema = [0.0] * self.num_mel_bands
 
         self._noise_floor = 0.002
+        self._bass_ema = 0.0
         self._silent_frames = 0
         self._silence_frames_threshold = max(8, int(round(0.9 * self.frame_rate)))
         self._frame_count = 0
@@ -233,7 +234,14 @@ class LumenDspEngine:
 
         vals = list(self._onset_ring)
         mean_val = sum(vals) / float(n)
-        centered = [max(0.0, v - mean_val * 0.5) for v in vals]
+        raw_centered = [max(0.0, v - mean_val * 0.5) for v in vals]
+        # 3-tap binomial smoothing bridges fractional beat lags (e.g. 40.38 frames at 128 BPM).
+        centered = [
+            0.25 * (raw_centered[i - 1] if i > 0 else 0.0)
+            + 0.5 * raw_centered[i]
+            + 0.25 * (raw_centered[i + 1] if i + 1 < n else 0.0)
+            for i in range(n)
+        ]
         total_energy = sum(x * x for x in centered)
         if total_energy <= 1e-8:
             return (self._bpm, 0.0)
@@ -250,9 +258,9 @@ class LumenDspEngine:
                 lim2 = n - lag2
                 r2 = sum(centered[i] * centered[i + lag2] for i in range(lim2)) / float(lim2)
             bpm_cand = 60.0 * self.frame_rate / float(lag)
-            # Gentle Rayleigh-like prior centered near 120 BPM to resolve octave ambiguity cleanly.
-            prior = math.exp(-0.5 * ((bpm_cand - 120.0) / 50.0) ** 2)
-            scores.append((lag, (r1 + 0.45 * r2) * (0.75 + 0.25 * prior)))
+            # Standard perceptual tempo resonance prior (~122 BPM) resolves subharmonic octaves cleanly.
+            prior = math.exp(-0.5 * ((bpm_cand - 122.0) / 38.0) ** 2)
+            scores.append((lag, (r1 + 0.45 * r2) * (0.62 + 0.38 * prior)))
 
         if not scores:
             return (self._bpm, 0.0)
@@ -263,7 +271,7 @@ class LumenDspEngine:
             return (self._bpm, 0.0)
 
         ratio = best_score / mean_score
-        conf = max(0.0, min(1.0, (ratio - 1.25) / 2.2))
+        conf = max(0.0, min(1.0, (ratio - 1.18) / 1.9))
         bpm_est = max(60.0, min(190.0, 60.0 * self.frame_rate / float(best_lag)))
         return (bpm_est, conf)
 
@@ -306,6 +314,8 @@ class LumenDspEngine:
             return min(1.0, math.sqrt(s2) * 2.5)
 
         bass = _band_rms(self._bass_bins)
+        bass_transient = max(0.0, bass - max(0.06, self._bass_ema * 1.22))
+        self._bass_ema = 0.88 * self._bass_ema + 0.12 * bass
         mid = _band_rms(self._mid_bins)
         high = _band_rms(self._high_bins)
         energy = min(1.0, bass * 0.55 + mid * 0.30 + high * 0.15)
@@ -382,11 +392,12 @@ class LumenDspEngine:
             sec_diff += abs(self._mel_short_ema[i] - self._mel_long_ema[i])
         section_change = max(0.0, min(1.0, (sec_diff / float(self.num_mel_bands)) * 1.5))
 
-        # Adaptive SuperFlux thresholding -> onset strength
-        self._flux_history.append(superflux)
+        # Adaptive SuperFlux + bass-kick thresholding -> onset strength
+        combined_flux = superflux + 0.22 * bass_transient
+        self._flux_history.append(combined_flux)
         mean_flux = sum(self._flux_history) / float(len(self._flux_history))
-        onset_raw = max(0.0, superflux - max(0.02, 1.35 * mean_flux))
-        onset_strength = 0.0 if is_silent else min(1.0, onset_raw * 6.0)
+        onset_raw = max(0.0, combined_flux - max(0.015, 1.22 * mean_flux))
+        onset_strength = 0.0 if is_silent else min(1.0, onset_raw * 7.5)
         self._onset_ring.append(0.0 if is_silent else onset_raw)
 
         # NeuralBeat tempo & PLL tracking
@@ -414,19 +425,19 @@ class LumenDspEngine:
             self._beat_phase = (prev_phase + phase_inc) % 1.0
 
             # PLL phase nudge toward 0.0 on strong causal onset
-            if onset_strength > 0.22:
+            if onset_strength > 0.18:
                 err = self._beat_phase
                 if err > 0.5:
                     err -= 1.0
-                self._beat_phase = (self._beat_phase - 0.28 * onset_strength * err) % 1.0
+                self._beat_phase = (self._beat_phase - 0.34 * onset_strength * err) % 1.0
 
             wrapped = (prev_phase + phase_inc) >= 1.0
             strong_onset_beat = (
-                onset_strength > 0.42
-                and (now - self._last_beat_time) >= 0.24
-                and (self._beat_phase < 0.18 or self._beat_phase > 0.82 or self._bpm_confidence < 0.30)
+                onset_strength > 0.34
+                and (now - self._last_beat_time) >= 0.23
+                and (self._beat_phase < 0.20 or self._beat_phase > 0.80 or self._bpm_confidence < 0.35)
             )
-            if (wrapped and (self._bpm_confidence >= 0.25 or onset_strength > 0.15)) or strong_onset_beat:
+            if (wrapped and (self._bpm_confidence >= 0.22 or onset_strength > 0.12)) or strong_onset_beat:
                 if (now - self._last_beat_time) >= 0.22:
                     beat = True
                     self._last_beat_time = now

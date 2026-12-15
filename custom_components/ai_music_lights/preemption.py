@@ -126,21 +126,34 @@ class PreemptionManager:
 
             self._preempted_since_snapshot = False
             try:
-                await self._hass.services.async_call(
-                    "scene",
-                    "create",
-                    {"scene_id": SCENE_SNAPSHOT_ID, "snapshot_entities": online},
-                    blocking=True,
+                await asyncio.wait_for(
+                    self._hass.services.async_call(
+                        "scene",
+                        "create",
+                        {"scene_id": SCENE_SNAPSHOT_ID, "snapshot_entities": online},
+                        blocking=True,
+                    ),
+                    timeout=3.0,
                 )
                 if self.is_preempted():
                     self._preempted_since_snapshot = True
-                    await self._hass.services.async_call(
-                        "scene", "delete", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=False
-                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._hass.services.async_call(
+                                "scene", "delete", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=False
+                            ),
+                            timeout=2.0,
+                        )
+                    except asyncio.TimeoutError:
+                        _LOGGER.warning("Scene delete timed out on preemption abort; continuing cleanly")
                     self._snapshot_active = False
                     return False
                 self._snapshot_active = True
                 return True
+            except asyncio.TimeoutError:
+                _LOGGER.warning("Scene create timed out; continuing without blocking LumenForge")
+                self._snapshot_active = False
+                return not self.is_preempted()
             except Exception as exc:
                 _LOGGER.debug("Scene snapshot skipped: %s", exc)
                 return not self.is_preempted()
@@ -159,25 +172,44 @@ class PreemptionManager:
             scene_eid = f"scene.{SCENE_SNAPSHOT_ID}"
             if skip_restore or was_preempted:
                 try:
-                    await self._hass.services.async_call(
-                        "scene", "delete", {"entity_id": scene_eid}, blocking=False
+                    await asyncio.wait_for(
+                        self._hass.services.async_call(
+                            "scene", "delete", {"entity_id": scene_eid}, blocking=False
+                        ),
+                        timeout=2.0,
                     )
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("Scene delete timed out; continuing without blocking LumenForge")
                 except Exception as exc:
                     _LOGGER.debug("Scene delete skipped: %s", exc)
                 return
 
             try:
                 if self.is_preempted():
-                    await self._hass.services.async_call(
-                        "scene", "delete", {"entity_id": scene_eid}, blocking=False
-                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._hass.services.async_call(
+                                "scene", "delete", {"entity_id": scene_eid}, blocking=False
+                            ),
+                            timeout=2.0,
+                        )
+                    except asyncio.TimeoutError:
+                        _LOGGER.warning("Scene delete timed out on preemption; continuing cleanly")
                     return
-                await self._hass.services.async_call(
-                    "scene", "turn_on", {"entity_id": scene_eid}, blocking=True
+                await asyncio.wait_for(
+                    self._hass.services.async_call(
+                        "scene", "turn_on", {"entity_id": scene_eid}, blocking=True
+                    ),
+                    timeout=3.5,
                 )
                 await asyncio.sleep(0.05)
-                await self._hass.services.async_call(
-                    "scene", "delete", {"entity_id": scene_eid}, blocking=False
+                await asyncio.wait_for(
+                    self._hass.services.async_call(
+                        "scene", "delete", {"entity_id": scene_eid}, blocking=False
+                    ),
+                    timeout=2.0,
                 )
+            except asyncio.TimeoutError:
+                _LOGGER.warning("Scene restore timed out; continuing without blocking LumenForge")
             except Exception as exc:
                 _LOGGER.debug("Scene restore skipped: %s", exc)

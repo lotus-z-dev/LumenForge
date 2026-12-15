@@ -13,9 +13,9 @@
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
   - `checkpoint/phase9-lumenstudio` (`191874f`)
-  - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0` et `v3.1.0` (sur `main`)
+  - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (sur `main`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `3.1.0` (Auto-découverte Matter Native plug-and-play + synchronisation calibration vers `HardwareProfileRegistry` implémentées hors-ligne; prêt pour déploiement `v3.1.0` et tests matériels sur `nixcenter`)
+- **Version courante :** `3.2.0` (Correctif complet du blocage/gel live observé sur `nixcenter`, synchronisation rythmique renforcée sur mix commerciaux denses en parité Python/JS, et refonte visuelle incluant 6 nouveaux effets optiques, cymatiques et hypnagogiques sûrs)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -78,11 +78,16 @@
       2. `__init__.py` : gardes `math.isfinite()` sur `set_intensity`, `set_speed`, `set_matter_budget` et liste blanche `PALETTE_OPTIONS` dans `set_palette_name`.
     - Vérification finale complète : `32` tests Python (`unittest`) PASS, `5` tests Node (`node --test`) PASS, `node --check` PASS sur 3 fichiers JS, `run_baseline.py` PASS, `lumen_bench.py` PASS, scan anti-fuites propre.
 
-13. **Version `3.1.0` — Auto-Découverte Plug-and-Play Matter Native (`PASS` hors-ligne / live `UNKNOWN` jusqu'au déploiement) :**
-    - `matter_native.py` : `parse_matter_entity_address()` (extraction `node_id`/`endpoint_id` depuis `entity_registry`/`device_registry` sans conserver le `fabric_id`), `detect_node_transport()`, `parse_matter_node_attributes()`, `discover_matter_ws_url_from_hass()` (sous garde SSRF stricte), `async_fetch_nodes()` (`get_nodes` lecture seule).
-    - `__init__.py` & `services.yaml` : `async_discover_matter_targets()` exécuté en tâche de fond non bloquante au démarrage, service admin `ai_music_lights.refresh_matter_nodes`, et synchronisation automatique des latences `P50/P95/jitter` mesurées lors de `async_calibrate()` vers `HardwareProfileRegistry`.
+13. **Version `3.1.0` — Auto-Découverte Plug-and-Play Matter Native (`PASS` inspection + hors-ligne) :**
+    - `matter_native.py` : `parse_matter_entity_address()` (extraction `node_id`/`endpoint_id` sans conserver le `fabric_id`), `detect_node_transport()`, `parse_matter_node_attributes()`, `discover_matter_ws_url_from_hass()`, `async_fetch_nodes()` (`get_nodes` lecture seule), déployée sur `nixcenter`.
+
+14. **Version `3.2.0` — Correctifs du Gel Live `nixcenter`, DSP Mix Dense & Optique / Cymatique / Hypnagogique (`PASS` hors-ligne / déploiement réel en attente) :**
+    - **Diagnostic empirique sur `nixcenter` :** `journalctl -u podman-home-assistant.service` montrait `1 130` avertissements `[asyncio] socket.send() raised exception.` et `Circuit breaker open 15s ... after 3 errors ()` suite à l'absence de `Pong` RFC 6455 (`0x0A`) sur les `Ping` (`0x09`) serveur, au non-nettoyage de `_connected = False` sur socket mort, à la contention de `_io_lock`, et aux appels `scene.turn_on`/`scene.create` sans timeout dans `PreemptionManager`.
+    - **Correctifs implémentés & testés :** lecteur WS asynchrone `_reader_loop()` avec réponse `Pong`, multiplexage parallèle `message_id` (plafond 64), déconnexion immédiate + backoff `15..300 s`, timeouts bornés `scene.*`, workers résilients + reset des circuit breakers à la réactivation, correction de la course critique `set_enabled(False -> True)` par `_toggle_seq`, et réveil immédiat (`notify_audio_event`) sur battement/onset/changement d'effet.
+    - **DSP & Optique/Cymatique/Hypnagogique :** fusion transitoire basses + lissage autocorrélation 3-tap (parité exacte Python/JS validée sur mix dense `128 BPM` + pad + hi-hats, 0 faux battement sur vibrato FM), et 6 nouveaux effets (`cymatic_chladni`, `hypnagogic_ganzfeld`, `chromatic_mirage`, `chromostereopsis`, `prism_vortex`, `purkinje_hypnosis`) respectant strictement `PhotosensitiveGuard <= 2.5 Hz`.
+    - **Validation v3.2.0 (`SIMULATED_OFFLINE` + serveur WS loopback local) :** `41/41` tests Python `unittest` PASS, `6/6` tests Node `node --test` PASS, `node --check` PASS, `run_baseline.py` & `lumen_bench.py` PASS.
 
 ## Prochaines étapes prioritaires (Hôte réel `crostini-brya` & `nixcenter`)
 
-1. Pousser `main` et le tag `v3.1.0` vers GitHub depuis `crostini-brya` (`git -C ~/IA-DATA/ha-ai-lights push origin main --tags`).
-2. Déployer `v3.1.0` sur `nixcenter` via `bash ~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh`, vérifier dans `LumenStudio` -> Laboratoire l'auto-mapping des 7 ampoules Tapo en `matter_native` + `batched_device_commands`, et lancer `Calibrate 3s` pour enregistrer les vraies latences matérielles.
+1. Pousser `main` et le tag `v3.2.0` vers GitHub depuis `crostini-brya` (`git -C ~/IA-DATA/ha-ai-lights push origin main --tags`).
+2. Déployer `v3.2.0` sur `nixcenter` via `bash ~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh`, tester en conditions réelles les nouveaux effets (`cymatic_chladni`, `hypnagogic_ganzfeld`, `chromatic_mirage`, `chromostereopsis`, `prism_vortex`, `purkinje_hypnosis`), le basculement `Marche / Arrêt`, et confirmer la disparition des warnings `socket.send()`.

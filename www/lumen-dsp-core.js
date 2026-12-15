@@ -163,6 +163,7 @@ export class LumenDspEngine {
     this._onsetWrite = 0;
 
     this._noiseFloor = 0.002;
+    this._bassEma = 0.0;
     this._silentFrames = 0;
     this._silenceFramesThreshold = Math.max(8, Math.round(0.9 * this.frameRate));
     this._frameCount = 0;
@@ -241,7 +242,10 @@ export class LumenDspEngine {
     const centered = this._onsetCentered;
     let totalEnergy = 0;
     for (let i = 0; i < n; i++) {
-      const v = Math.max(0, this._onsetRing[(start + i) % cap] - meanVal * 0.5);
+      const prev = i > 0 ? Math.max(0, this._onsetRing[(start + i - 1) % cap] - meanVal * 0.5) : 0;
+      const cur = Math.max(0, this._onsetRing[(start + i) % cap] - meanVal * 0.5);
+      const next = i + 1 < n ? Math.max(0, this._onsetRing[(start + i + 1) % cap] - meanVal * 0.5) : 0;
+      const v = 0.25 * prev + 0.5 * cur + 0.25 * next;
       centered[i] = v;
       totalEnergy += v * v;
     }
@@ -269,8 +273,8 @@ export class LumenDspEngine {
       }
 
       const bpmCand = (60.0 * this.frameRate) / lag;
-      const prior = Math.exp(-0.5 * Math.pow((bpmCand - 120.0) / 50.0, 2));
-      const score = (r1 + 0.45 * r2) * (0.75 + 0.25 * prior);
+      const prior = Math.exp(-0.5 * Math.pow((bpmCand - 122.0) / 38.0, 2));
+      const score = (r1 + 0.45 * r2) * (0.62 + 0.38 * prior);
       scoreSum += score;
       scoreCount++;
       if (score > bestScore) {
@@ -284,7 +288,7 @@ export class LumenDspEngine {
     if (meanScore <= 1e-9) return [this._bpm, 0.0];
 
     const ratio = bestScore / meanScore;
-    const conf = Math.max(0.0, Math.min(1.0, (ratio - 1.25) / 2.2));
+    const conf = Math.max(0.0, Math.min(1.0, (ratio - 1.18) / 1.9));
     const bpmEst = Math.max(60.0, Math.min(190.0, (60.0 * this.frameRate) / bestLag));
     return [bpmEst, conf];
   }
@@ -325,6 +329,8 @@ export class LumenDspEngine {
     };
 
     const bass = bandRms(this._bassBins);
+    const bassTransient = Math.max(0.0, bass - Math.max(0.06, this._bassEma * 1.22));
+    this._bassEma = 0.88 * this._bassEma + 0.12 * bass;
     const mid = bandRms(this._midBins);
     const high = bandRms(this._highBins);
     const energy = Math.min(1.0, bass * 0.55 + mid * 0.30 + high * 0.15);
@@ -418,15 +424,16 @@ export class LumenDspEngine {
     }
     const sectionChange = Math.max(0, Math.min(1, (secDiff / this.numMelBands) * 1.5));
 
-    this._fluxRing[this._fluxWrite] = superflux;
+    const combinedFlux = superflux + 0.22 * bassTransient;
+    this._fluxRing[this._fluxWrite] = combinedFlux;
     this._fluxWrite = (this._fluxWrite + 1) % this._fluxCap;
     if (this._fluxCount < this._fluxCap) this._fluxCount++;
     let fluxSum = 0;
     for (let i = 0; i < this._fluxCount; i++) fluxSum += this._fluxRing[i];
     const meanFlux = fluxSum / this._fluxCount;
 
-    const onsetRaw = Math.max(0, superflux - Math.max(0.02, 1.35 * meanFlux));
-    const onsetStrength = isSilent ? 0 : Math.min(1.0, onsetRaw * 6.0);
+    const onsetRaw = Math.max(0, combinedFlux - Math.max(0.015, 1.22 * meanFlux));
+    const onsetStrength = isSilent ? 0 : Math.min(1.0, onsetRaw * 7.5);
     this._onsetRing[this._onsetWrite] = isSilent ? 0 : onsetRaw;
     this._onsetWrite = (this._onsetWrite + 1) % this._onsetCap;
     if (this._onsetCount < this._onsetCap) this._onsetCount++;
@@ -452,19 +459,19 @@ export class LumenDspEngine {
       const phaseInc = dtHop * (this._bpm / 60.0);
       this._beatPhase = (prevPhase + phaseInc) % 1.0;
 
-      if (onsetStrength > 0.22) {
+      if (onsetStrength > 0.18) {
         let err = this._beatPhase;
         if (err > 0.5) err -= 1.0;
-        this._beatPhase = (((this._beatPhase - 0.28 * onsetStrength * err) % 1.0) + 1.0) % 1.0;
+        this._beatPhase = (((this._beatPhase - 0.34 * onsetStrength * err) % 1.0) + 1.0) % 1.0;
       }
 
       const wrapped = prevPhase + phaseInc >= 1.0;
       const strongOnsetBeat =
-        onsetStrength > 0.42 &&
-        now - this._lastBeatTime >= 0.24 &&
-        (this._beatPhase < 0.18 || this._beatPhase > 0.82 || this._bpmConfidence < 0.30);
+        onsetStrength > 0.34 &&
+        now - this._lastBeatTime >= 0.23 &&
+        (this._beatPhase < 0.20 || this._beatPhase > 0.80 || this._bpmConfidence < 0.35);
 
-      if ((wrapped && (this._bpmConfidence >= 0.25 || onsetStrength > 0.15)) || strongOnsetBeat) {
+      if ((wrapped && (this._bpmConfidence >= 0.22 || onsetStrength > 0.12)) || strongOnsetBeat) {
         if (now - this._lastBeatTime >= 0.22) {
           beat = true;
           this._lastBeatTime = now;

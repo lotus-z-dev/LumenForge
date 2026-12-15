@@ -9,21 +9,27 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.1.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.2.0";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto Mood", label_fr: "Ambiance Auto" },
-  { id: "ambient_flow", label: "Ambient Flow", label_fr: "Flux Ambiant" },
-  { id: "aurora_borealis", label: "Aurora", label_fr: "Aurore" },
-  { id: "harmonic_flow", label: "Harmonic Flow", label_fr: "Flux Harmonique" },
-  { id: "color_chase", label: "Color Waves", label_fr: "Vagues Couleur" },
-  { id: "bass_reactor", label: "Bass Smooth", label_fr: "Basses Fluides" },
+  { id: "cymatic_chladni", label: "Cymatic Chladni", label_fr: "Chladni Cymatique" },
+  { id: "hypnagogic_ganzfeld", label: "Hypnagogic Trance", label_fr: "Transe Hypnagogique" },
+  { id: "chromatic_mirage", label: "Chromatic Mirage", label_fr: "Mirage Chromatique" },
+  { id: "chromostereopsis", label: "3D Chromostereopsis", label_fr: "Abysse 3D Optique" },
+  { id: "prism_vortex", label: "Prism Vortex", label_fr: "Vortex Prismatique" },
+  { id: "purkinje_hypnosis", label: "Purkinje Hypnosis", label_fr: "Hypnose Purkinje" },
+  { id: "bass_reactor", label: "Bass Punch", label_fr: "Impact Basses" },
   { id: "spatial_strobe", label: "Spatial Strobe", label_fr: "Pulse Spatial" },
   { id: "hyper_strobe", label: "Hyper Pulse", label_fr: "Hyper Pulse" },
   { id: "concert_drop", label: "Concert Drop", label_fr: "Concert Drop" },
   { id: "electronic", label: "Electronic", label_fr: "Électronique" },
   { id: "cyberpunk_overdrive", label: "Cyberpunk", label_fr: "Cyberpunk" },
+  { id: "harmonic_flow", label: "Harmonic Flow", label_fr: "Flux Harmonique" },
+  { id: "color_chase", label: "Color Waves", label_fr: "Vagues Couleur" },
+  { id: "aurora_borealis", label: "Aurora", label_fr: "Aurore" },
   { id: "inferno_ember", label: "Ember", label_fr: "Braise" },
+  { id: "ambient_flow", label: "Ambient Flow", label_fr: "Flux Ambiant" },
   { id: "chill", label: "Chill", label_fr: "Détente" },
   { id: "jazz_lounge", label: "Jazz Lounge", label_fr: "Salon Jazz" },
   { id: "classical", label: "Classical", label_fr: "Classique" },
@@ -34,6 +40,9 @@ const EFFECTS = [
 
 const PALETTES = [
   "ai_auto",
+  "optical_opponent",
+  "psychedelic_prism",
+  "hypnagogic_aura",
   "aurora",
   "cyberpunk",
   "inferno",
@@ -282,6 +291,7 @@ export class AiMusicLightsCard extends BaseElement {
     this._fluxHistory = [];
     this._beatTimestamps = [];
     this._lastBeatTime = 0;
+    this._beatInBar = 0;
     this._bpm = 124;
     this._frameSeq = 0;
     this._sessionId = `card_${Math.random().toString(36).slice(2, 10)}`;
@@ -1043,9 +1053,12 @@ export class AiMusicLightsCard extends BaseElement {
     const meanFlux = this._fluxHistory.reduce((a, b) => a + b, 0) / this._fluxHistory.length;
 
     const now = performance.now();
-    const beat = flux > Math.max(0.05, meanFlux * 1.85) && now - this._lastBeatTime > 220;
+    const onsetRatio = meanFlux > 1e-4 ? flux / meanFlux : 0;
+    const onsetStrength = Math.max(0, Math.min(1, (onsetRatio - 1.1) * 0.85));
+    const beat = flux > Math.max(0.035, meanFlux * 1.55) && now - this._lastBeatTime > 220;
     if (beat) {
       this._lastBeatTime = now;
+      this._beatInBar = (this._beatInBar + 1) % 4;
       this._beatTimestamps.push(now);
       if (this._beatTimestamps.length > 8) this._beatTimestamps.shift();
       if (this._beatTimestamps.length >= 3) {
@@ -1056,16 +1069,24 @@ export class AiMusicLightsCard extends BaseElement {
     }
 
     const beatIntervalMs = 60000 / Math.max(60, this._bpm);
-    const nextBeatMs = Math.max(0, Math.min(2000, beatIntervalMs - (now - this._lastBeatTime)));
+    const elapsedSinceBeat = Math.max(0, now - this._lastBeatTime);
+    const beatPhase = (elapsedSinceBeat % beatIntervalMs) / beatIntervalMs;
+    const nextBeatMs = Math.max(0, Math.min(2000, beatIntervalMs - (elapsedSinceBeat % beatIntervalMs)));
     this._sendDspTelemetry({
       bass,
       mid,
       high,
       energy,
       beat,
+      downbeat: beat && this._beatInBar === 0,
+      beat_in_bar: this._beatInBar,
+      beat_phase: Number(beatPhase.toFixed(4)),
+      onset_strength: Number(onsetStrength.toFixed(3)),
+      loudness: energy,
+      is_silent: energy < 0.02,
       bpm: this._bpm,
       next_beat_ms: nextBeatMs,
-      bpm_confidence: this._beatTimestamps.length >= 3 ? 0.5 : 0.0,
+      bpm_confidence: this._beatTimestamps.length >= 3 ? 0.65 : 0.0,
     });
   }
 

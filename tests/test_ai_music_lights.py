@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime
+import hashlib
 import json
 import math
 import pathlib
 import struct
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -159,6 +162,7 @@ from ai_music_lights.capabilities import (  # noqa: E402
     build_service_payload,
     inspect_light_capability,
 )
+from ai_music_lights.const import EFFECTS  # noqa: E402
 from ai_music_lights.director import (  # noqa: E402
     AiLightingDirector,
     is_maintenance_window,
@@ -1408,6 +1412,320 @@ class TestV310MatterAutoDiscovery(unittest.IsolatedAsyncioTestCase):
         prof = rt.hardware_registry.get_compatibility_matrix()[0]
         self.assertEqual(prof["p50_ms"], 24.5)
         self.assertEqual(prof["p95_ms"], 38.0)
+
+
+class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _ws_server_frame(opcode: int, payload: bytes) -> bytes:
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(payload)
+        if n < 126:
+            hdr.append(n)
+        elif n < 65536:
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", n))
+        return bytes(hdr) + payload
+
+    @staticmethod
+    async def _ws_read_client_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+        b1, b2 = await reader.readexactly(2)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        ln = b2 & 0x7F
+        if ln == 126:
+            ln = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif ln == 127:
+            ln = struct.unpack("!Q", await reader.readexactly(8))[0]
+        mkey = await reader.readexactly(4) if masked else b""
+        data = await reader.readexactly(ln) if ln else b""
+        if masked:
+            data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
+        return opcode, data
+
+    async def test_matter_native_pong_multiplex_and_instant_disconnect_on_dead_socket(self) -> None:
+        pong_received = asyncio.Event()
+        pong_payloads: list[bytes] = []
+        server_writers: list[asyncio.StreamWriter] = []
+
+        async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            server_writers.append(writer)
+            try:
+                raw_hdr = await reader.readuntil(b"\r\n\r\n")
+                key = ""
+                for line in raw_hdr.decode("latin-1").split("\r\n"):
+                    if line.lower().startswith("sec-websocket-key:"):
+                        key = line.split(":", 1)[1].strip()
+                        break
+                accept = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                ).decode("ascii")
+                writer.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await writer.drain()
+
+                # 1. Server hello (schema 15) + unsolicited event + Ping frame
+                writer.write(self._ws_server_frame(0x01, json.dumps({"sdk_version": "matter-server/1.6.1", "schema_version": 15}).encode("utf-8")))
+                writer.write(self._ws_server_frame(0x01, json.dumps({"event": "attribute_updated", "data": ["0/40/1"]}).encode("utf-8")))
+                writer.write(self._ws_server_frame(0x09, b"hb42"))
+                await writer.drain()
+
+                cmd_count = 0
+                while cmd_count < 4:
+                    op, data = await asyncio.wait_for(self._ws_read_client_frame(reader), timeout=2.0)
+                    if op == 0x0A:
+                        pong_payloads.append(data)
+                        pong_received.set()
+                        continue
+                    if op == 0x01:
+                        req = json.loads(data.decode("utf-8"))
+                        writer.write(self._ws_server_frame(0x01, json.dumps({"message_id": req["message_id"], "result": None}).encode("utf-8")))
+                        await writer.drain()
+                        cmd_count += 1
+            except Exception:
+                pass
+
+        server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        bulbs = [f"light.b{i}" for i in range(4)]
+        bridge = MatterNativeBridge(bulbs, ws_url=f"ws://127.0.0.1:{port}/ws", mode="matter_native", timeout_sec=1.5)
+        bridge.register_targets([MatterNodeTarget(entity_id=eid, node_id=100 + i) for i, eid in enumerate(bulbs)])
+        try:
+            self.assertTrue(await bridge.async_connect())
+            # Wait briefly so background reader processes unsolicited event + Ping -> Pong
+            await asyncio.wait_for(pong_received.wait(), timeout=2.0)
+            self.assertEqual(pong_payloads, [b"hb42"])
+            self.assertGreaterEqual(bridge.pongs_sent, 1)
+
+            # Dispatch 4 concurrent commands in parallel (must not queue-starve!)
+            results = await asyncio.gather(
+                *(bridge.async_send_commands(eid, [build_level_command(80, 0.1)]) for eid in bulbs)
+            )
+            self.assertEqual(len(results), 4)
+
+            # Abruptly drop TCP socket from server side -> reader must flip connected=False immediately
+            for w in server_writers:
+                w.close()
+            await asyncio.sleep(0.08)
+            self.assertFalse(bridge.get_telemetry()["connected"])
+            self.assertGreaterEqual(bridge.disconnect_count, 1)
+            self.assertFalse(bridge.is_native_ready_for("light.b0"))
+            self.assertFalse(bridge.can_attempt_reconnect())
+        finally:
+            await bridge.async_disconnect()
+            server.close()
+            await server.wait_closed()
+
+    async def test_preemption_scene_timeout_never_deadlocks_runtime(self) -> None:
+        hass = FakeHass()
+        hass.states_map["light.a"] = FakeState("on")
+
+        async def _slow_call(domain: str, service: str, data: dict, blocking: bool = False) -> None:
+            hass.service_calls.append((domain, service, dict(data)))
+            if domain == "scene" and service == "turn_on":
+                await asyncio.sleep(10.0)
+
+        hass.services = types.SimpleNamespace(async_call=_slow_call)
+        pm = PreemptionManager(hass, lambda p: None, preempt_entities=[], security_guard=False, restore_scene=True)
+        self.assertTrue(await pm.async_begin_session(["light.a"]))
+        self.assertTrue(pm._snapshot_active)
+
+        t0 = time.monotonic()
+        await pm.async_end_session()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 4.3)
+        self.assertFalse(pm._snapshot_active)
+        self.assertFalse(pm._lock.locked())
+        self.assertTrue(await pm.async_begin_session(["light.a"]))
+
+    async def test_rapid_toggle_race_circuit_breaker_reset_and_instant_wakeup(self) -> None:
+        hass = FakeHass()
+        for eid in TEST_LIGHTS[:2]:
+            hass.states_map[eid] = FakeState("on", {"supported_color_modes": ["hs"]})
+
+        async def _delayed_call(domain: str, service: str, data: dict, blocking: bool = False) -> None:
+            hass.service_calls.append((domain, service, dict(data)))
+            if domain == "scene":
+                await asyncio.sleep(0.02)
+
+        hass.services = types.SimpleNamespace(async_call=_delayed_call)
+        entry = types.SimpleNamespace(
+            entry_id="e_v32_race",
+            data={"light_entities": TEST_LIGHTS[:2], "media_entities": [], "preempt_entities": [], "transport_mode": "universal"},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+        rt.scheduler.async_start()
+        try:
+            # Trip breaker artificially on bulb 0
+            st = rt.scheduler._stats[TEST_LIGHTS[0]]
+            st.consecutive_errors = 3
+            st.circuit_open_until = time.monotonic() + 30.0
+            self.assertTrue(st.is_circuit_open())
+
+            # Rapid OFF -> ON toggle race must never leave scheduler paused or breaker open
+            rt.set_enabled(False)
+            rt.set_enabled(True)
+            await asyncio.sleep(0.08)
+            self.assertTrue(rt.enabled)
+            self.assertFalse(rt.scheduler._paused)
+            self.assertFalse(st.is_circuit_open())
+
+            # Effect change clears predictor cache and sets _wakeup; beat notification wakes loop
+            rt.predictor.optimize_target(TEST_LIGHTS[0], (10.0, 95.0), 80, 0.5)
+            self.assertTrue(bool(rt.predictor._last_state))
+            rt._wakeup.clear()
+            rt.set_effect_mode("cymatic_chladni")
+            self.assertEqual(rt.predictor._last_state, {})
+            self.assertTrue(rt._wakeup.is_set())
+
+            rt._wakeup.clear()
+            rt.notify_audio_event(is_beat=True)
+            self.assertTrue(rt._wakeup.is_set())
+        finally:
+            await rt.async_stop()
+
+    def test_dense_mix_rhythm_sync_and_vibrato_immunity(self) -> None:
+        sr = 44100
+        bpm = 128.0
+        period = 60.0 / bpm
+        n = int(sr * 8.0)
+        mix: list[float] = [0.0] * n
+        for i in range(n):
+            t = i / sr
+            # Continuous harmonic chord pad + punchy 128 BPM kick + offbeat hi-hats
+            pad = 0.22 * math.sin(2.0 * math.pi * 220.0 * t) + 0.16 * math.sin(2.0 * math.pi * 329.63 * t)
+            pos = t % period
+            kick = 0.72 * math.exp(-pos * 42.0) * math.sin(2.0 * math.pi * (52.0 + 95.0 * math.exp(-pos * 60.0)) * pos) if pos < 0.08 else 0.0
+            hat_pos = (t + period * 0.5) % period
+            hat = 0.18 * math.exp(-hat_pos * 85.0) * math.sin(2.0 * math.pi * 6500.0 * t) if hat_pos < 0.03 else 0.0
+            mix[i] = max(-0.98, min(0.98, pad + kick + hat))
+
+        eng = LumenDspEngine(sample_rate=sr, fft_size=1024, hop_size=512)
+        res = eng.process_samples(mix)
+        last = res[-1]
+        self.assertAlmostEqual(last.bpm, bpm, delta=3.5)
+        self.assertGreaterEqual(last.bpm_confidence, 0.40)
+        self.assertGreaterEqual(sum(1 for r in res if r.beat), 8)
+
+        # Ensure FM vibrato immunity remains strict (0 false beats after warmup)
+        vib_eng = LumenDspEngine(sample_rate=sr, fft_size=1024, hop_size=512)
+        phase = 0.0
+        vib = []
+        for i in range(int(sr * 4.0)):
+            t = i / sr
+            phase += 2.0 * math.pi * (440.0 + 18.0 * math.sin(2.0 * math.pi * 6.0 * t)) / sr
+            vib.append(0.4 * math.sin(phase))
+        vib_res = vib_eng.process_samples(vib)
+        self.assertEqual(sum(1 for r in vib_res[20:] if r.beat), 0)
+
+    def test_optical_cymatic_and_hypnagogic_effects_distinct_and_photosensitive_safe(self) -> None:
+        plan = classify_track_deterministic("Hypnotic Resonance", "LumenArtist", "music", TEST_LIGHTS)
+        audio = AudioFrame(
+            bass=0.88,
+            mid=0.52,
+            high=0.76,
+            energy=0.82,
+            beat=True,
+            downbeat=True,
+            beat_in_bar=0,
+            beat_phase=0.05,
+            onset_strength=0.85,
+            spectral_centroid=0.55,
+            harmonic_change=0.45,
+            dominant_chroma=4,
+            bpm=128.0,
+            confidence=0.92,
+            source="tab",
+        )
+
+        # Compare signatures of the new optical/cymatic/hypnagogic effects + key classic effects
+        inspected = (
+            "chromatic_mirage",
+            "chromostereopsis",
+            "prism_vortex",
+            "purkinje_hypnosis",
+            "cymatic_chladni",
+            "hypnagogic_ganzfeld",
+            "bass_reactor",
+            "concert_drop",
+            "cyberpunk_overdrive",
+            "harmonic_flow",
+        )
+        signatures: dict[str, tuple[tuple[tuple[float, float], int], ...]] = {}
+        for eff in inspected:
+            targets, _, _ = compute_choreography_tick(
+                TEST_LIGHTS, eff, "ai_auto", plan, audio, step_idx=2, elapsed_sec=1.5, intensity_pct=100.0
+            )
+            self.assertEqual(len(targets), len(TEST_LIGHTS))
+            signatures[eff] = tuple((t.hs_color, t.brightness_pct) for t in targets)
+        self.assertEqual(len(set(signatures.values())), len(inspected))
+
+        # Chromatic Mirage: holds high brightness while flipping ~180 deg opponent colors across beats
+        m0, _, _ = compute_choreography_tick(
+            TEST_LIGHTS, "chromatic_mirage", "ai_auto", plan, audio, step_idx=0, elapsed_sec=1.0, intensity_pct=100.0
+        )
+        audio_b1 = AudioFrame(
+            bass=0.82, mid=0.5, high=0.6, energy=0.8, beat=True, beat_in_bar=1,
+            beat_phase=0.02, onset_strength=0.8, dominant_chroma=4, bpm=128.0, confidence=0.9, source="tab"
+        )
+        m1, _, _ = compute_choreography_tick(
+            TEST_LIGHTS, "chromatic_mirage", "ai_auto", plan, audio_b1, step_idx=1, elapsed_sec=1.5, intensity_pct=100.0
+        )
+        self.assertTrue(all(t.brightness_pct >= 65 for t in m0))
+        hue_diff_bulb0 = abs((m1[0].hs_color[0] - m0[0].hs_color[0] + 180.0) % 360.0 - 180.0)
+        self.assertGreaterEqual(hue_diff_bulb0, 140.0)
+
+        # Chromostereopsis: clear crimson vs cobalt plane separation + brightness depth contrast
+        c_targets, _, _ = compute_choreography_tick(
+            TEST_LIGHTS, "chromostereopsis", "ai_auto", plan, audio, step_idx=0, elapsed_sec=1.0, intensity_pct=100.0
+        )
+        bright_vals = [t.brightness_pct for t in c_targets]
+        self.assertGreater(max(bright_vals) - min(bright_vals), 40)
+        self.assertTrue(any((t.hs_color[0] < 35.0 or t.hs_color[0] > 325.0) for t in c_targets))
+        self.assertTrue(any((220.0 <= t.hs_color[0] <= 275.0) for t in c_targets))
+
+        # Cymatic Chladni: non-uniform nodal vs antinode standing wave distribution
+        ch_targets, _, _ = compute_choreography_tick(
+            TEST_LIGHTS, "cymatic_chladni", "ai_auto", plan, audio, step_idx=0, elapsed_sec=1.0, intensity_pct=100.0
+        )
+        self.assertGreater(len({t.brightness_pct for t in ch_targets}), 1)
+
+        # Hypnagogic Ganzfeld: smooth transitions (is_fast_effect=False, transition_sec>=0.25)
+        hg_targets, _, _ = compute_choreography_tick(
+            TEST_LIGHTS, "hypnagogic_ganzfeld", "ai_auto", plan, audio, step_idx=0, elapsed_sec=1.0, intensity_pct=100.0
+        )
+        self.assertTrue(all((not t.is_fast_effect and t.transition_sec >= 0.25) for t in hg_targets))
+
+        # Non-bypassable PhotosensitiveGuard safety ceiling across EVERY single effect in EFFECTS
+        for eff in EFFECTS:
+            guard = PhotosensitiveGuard(max_flash_hz=2.5)
+            prev_b = 100
+            flashes = 0
+            for step in range(50):
+                t_sec = step * 0.1
+                tick_targets, _, _ = compute_choreography_tick(
+                    TEST_LIGHTS, eff, "ai_auto", plan, audio, step_idx=step, elapsed_sec=t_sec, intensity_pct=100.0
+                )
+                g = guard.enforce(
+                    TEST_LIGHTS[0],
+                    tick_targets[0].brightness_pct,
+                    tick_targets[0].transition_sec,
+                    prev_brightness_pct=prev_b,
+                    now=t_sec,
+                )
+                if abs(g.brightness_pct - prev_b) >= 25 and g.transition_sec < 0.25:
+                    flashes += 1
+                prev_b = g.brightness_pct
+            self.assertLessEqual(flashes / 5.0, 2.5, f"Photosensitive limit exceeded on effect {eff}")
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ class PredictiveTransitionOptimizer:
     def __init__(
         self,
         *,
-        delta_e_threshold: float = 0.015,
+        delta_e_threshold: float = 0.012,
         min_brightness_delta_pct: int = 2,
     ) -> None:
         self._delta_e_threshold = max(0.001, float(delta_e_threshold))

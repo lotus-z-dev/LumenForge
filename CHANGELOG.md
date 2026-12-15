@@ -1,5 +1,18 @@
 # Changelog
 
+## `v3.2.0` (2026-12-15) — Freeze Root-Cause Fixes, Real-Music DSP Sync & Optical/Cymatic/Hypnagogic Effects
+
+- **Critical Live Freeze & Deadlock Fixes (`matter_native.py`, `preemption.py`, `scheduler.py`, `__init__.py`, `audio_ws.py`):**
+  - Eliminated the `socket.send() raised exception` / circuit-breaker wedge in `MatterNativeBridge` by replacing serial `_io_lock` RPC polling with a continuous background `_reader_loop()` + masked RFC 6455 Pong (`0x0A`) replies to server Pings (`0x09`), concurrent `message_id` future multiplexing (bounded 64 in-flight requests), immediate `async_disconnect()` + reconnect backoff (`15s..300s`) on broken sockets or consecutive timeouts, and bounded parallel `StopWithOnOff` dispatch (`0.6s`).
+  - Added strict timeouts (`asyncio.wait_for`) around `scene.create` (`3.0s`), `scene.turn_on` (`3.5s`), and `scene.delete` (`2.0s`) in `PreemptionManager` so an offline bulb can never deadlock the runtime lock.
+  - Hardened `MatterHyperScheduler` workers against silent exit (`ensure_workers_alive()`), added `reset_circuit_breakers()`, lowered fast-bulb interval floor (`0.10s`), fixed the `set_enabled(False -> True)` toggle race via monotonic `_toggle_seq` + task cancellation, cleared `predictor` & `scheduler` caches on effect/palette switches, and woke `_choreography_loop()` immediately (`notify_audio_event`) on live beats and strong onsets.
+- **Crisper Real-Music Rhythm Sync (`lumen_dsp.py`, `www/lumen-dsp-core.js`, `www/ai-music-lights-card.js`):**
+  - Added bass-kick transient fusion (`0.22 * bass_transient`) to SuperFlux onset detection while preserving strict 0-false-beat FM vibrato immunity, plus 3-tap binomial lag smoothing in the autocorrelation comb so fractional beat periods lock cleanly without half-tempo octave drift (verified in lockstep Python/JS parity).
+  - Enriched the Web Audio `AnalyserNode` fallback with `onset_strength`, `beat_phase`, `beat_in_bar`, `downbeat`, `loudness`, and `is_silent`, and removed silent effect hijacking of user-chosen rhythmic effects into `ambient_flow` (gently dimming only on real silence).
+- **Optical Science, Cymatics & Safe Hypnagogic Light Effects (`lumen_render.py`, `const.py`, `services.yaml`, `www/ai-music-lights-card.js`):**
+  - Added 6 peer-reviewed optical/acoustic/hypnagogic effects (`cymatic_chladni`, `hypnagogic_ganzfeld`, `chromatic_mirage`, `chromostereopsis`, `prism_vortex`, `purkinje_hypnosis`) and 3 high-chroma palettes (`optical_opponent`, `psychedelic_prism`, `hypnagogic_aura`), plus dramatic OKLCH gamut-edge contrast and musical punch across existing effects.
+  - All visual effects remain strictly governed by non-bypassable `PhotosensitiveGuard <= 2.5 Hz` (high-contrast immersion driven via isoluminant opponent flips, 2D Chladni standing waves, Klüver log-polar spatial flow, and sub-2 Hz Ganzfeld optical beating rather than unsafe 3–30 Hz luminance flashing).
+
 ## `v3.1.0` (2026-12-15) — Plug-and-Play Matter Native Auto-Discovery & Live Calibration Sync
 
 - Added automatic Home Assistant Matter registry mapping (`parse_matter_entity_address`, extracting `node_id` & `endpoint_id` strictly without retaining fabric IDs) and automatic local/private WS URL discovery from Home Assistant's built-in `matter` integration (`discover_matter_ws_url_from_hass`).

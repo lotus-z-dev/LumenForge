@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.1.0"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.1.0"
+VERSION = "3.2.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.2.0"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -34,6 +34,12 @@ EFFECTS: tuple[str, ...] = (
     "electronic",
     "immersive_room",
     "custom_choreography",
+    "chromatic_mirage",
+    "chromostereopsis",
+    "prism_vortex",
+    "purkinje_hypnosis",
+    "cymatic_chladni",
+    "hypnagogic_ganzfeld",
 )
 
 LIGHT_ROLES: tuple[str, ...] = (
@@ -54,6 +60,9 @@ PALETTE_PRESETS: dict[str, tuple[tuple[float, float], ...]] = {
     "sunset_vapor": ((340.0, 95.0), (28.0, 100.0), (285.0, 90.0), (195.0, 85.0)),
     "deep_ocean": ((215.0, 100.0), (188.0, 98.0), (248.0, 92.0), (168.0, 95.0)),
     "monochrome_strobe": ((210.0, 15.0), (210.0, 5.0), (35.0, 10.0), (210.0, 10.0)),
+    "optical_opponent": ((325.0, 100.0), (145.0, 100.0), (248.0, 100.0), (52.0, 100.0)),
+    "psychedelic_prism": ((315.0, 100.0), (185.0, 100.0), (62.0, 100.0), (265.0, 100.0)),
+    "hypnagogic_aura": ((278.0, 100.0), (332.0, 100.0), (186.0, 100.0), (42.0, 100.0)),
 }
 
 PALETTE_OPTIONS: tuple[str, ...] = tuple(PALETTE_PRESETS.keys())

@@ -233,6 +233,7 @@ class MatterHyperScheduler:
         }
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._workers: list[asyncio.Task[None]] = []
+        self._worker_map: dict[str, asyncio.Task[None]] = {}
         self._paused = False
         self._running = False
         self._calibrating = False
@@ -298,9 +299,9 @@ class MatterHyperScheduler:
         )
         if not active_latencies:
             return 0.25
-        # Use fastest-quartile / lower-half latency so one 350 ms bulb never stalls fast bulbs.
+        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs.
         q25 = _percentile(active_latencies, 25.0)
-        return max(0.18, min(0.50, q25 * 2.4))
+        return max(0.10, min(0.45, q25 * 2.0))
 
     def async_start(self) -> None:
         if self._running:
@@ -308,8 +309,24 @@ class MatterHyperScheduler:
         self._running = True
         self._paused = False
         self._session_id = uuid.uuid4().hex[:12]
+        self.ensure_workers_alive()
+
+    def ensure_workers_alive(self) -> None:
+        """Respawn any stopped or missing per-bulb worker tasks while scheduler is running."""
+        if not self._running:
+            return
         for eid in self._entity_ids:
-            self._workers.append(asyncio.create_task(self._worker_loop(eid)))
+            existing = self._worker_map.get(eid)
+            if existing is None or existing.done():
+                self._worker_map[eid] = asyncio.create_task(self._worker_loop(eid))
+        self._workers = [self._worker_map[eid] for eid in self._entity_ids if eid in self._worker_map]
+
+    def reset_circuit_breakers(self) -> None:
+        """Clear open circuit breakers and error backoff across all bulbs."""
+        for st in self._stats.values():
+            st.consecutive_errors = 0
+            st.circuit_open_until = 0.0
+            st.next_allowed_ts = 0.0
 
     async def async_stop(self) -> None:
         self._running = False
@@ -319,6 +336,7 @@ class MatterHyperScheduler:
         if self._workers:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+        self._worker_map.clear()
 
     async def async_pause_and_drain(self) -> None:
         """Immediately increment generation, drain mailboxes, and fence in-flight RPCs."""
@@ -405,145 +423,145 @@ class MatterHyperScheduler:
         while self._running:
             try:
                 await mb.wait_ready()
-            except asyncio.CancelledError:
-                return
 
-            peeked = mb.peek()
-            if peeked is None:
-                continue
+                peeked = mb.peek()
+                if peeked is None:
+                    continue
 
-            now = time.monotonic()
-            if self._paused or self._calibrating:
-                if mb.clear():
+                now = time.monotonic()
+                if self._paused or self._calibrating:
+                    if mb.clear():
+                        st.dropped_stale_generation += 1
+                    continue
+                if st.is_circuit_open(now):
+                    mb.pop_latest()
+                    continue
+                if peeked.generation != self._generation or peeked.session_id != self._session_id:
+                    mb.pop_latest()
                     st.dropped_stale_generation += 1
-                continue
-            if st.is_circuit_open(now):
-                mb.pop_latest()
-                continue
-            if peeked.generation != self._generation or peeked.session_id != self._session_id:
-                mb.pop_latest()
-                st.dropped_stale_generation += 1
-                continue
-            if peeked.deadline > 0.0 and now > peeked.deadline:
-                mb.pop_latest()
-                st.dropped_expired += 1
-                continue
+                    continue
+                if peeked.deadline > 0.0 and now > peeked.deadline:
+                    mb.pop_latest()
+                    st.dropped_expired += 1
+                    continue
 
-            # Respect per-bulb AIMD pacing BEFORE acquiring global token bucket.
-            pace_wait = st.next_allowed_ts - now
-            if pace_wait > 0.001:
-                try:
+                # Respect per-bulb AIMD pacing BEFORE acquiring global token bucket.
+                pace_wait = st.next_allowed_ts - now
+                if pace_wait > 0.001:
                     await asyncio.sleep(min(0.25, pace_wait))
-                except asyncio.CancelledError:
-                    return
 
-            try:
                 await self._bucket.acquire(1.0)
-            except asyncio.CancelledError:
-                return
 
-            # Latest-wins: pop the freshest command AFTER token acquisition!
-            cmd = mb.pop_latest()
-            if cmd is None:
-                continue
+                # Latest-wins: pop the freshest command AFTER token acquisition!
+                cmd = mb.pop_latest()
+                if cmd is None:
+                    continue
 
-            now = time.monotonic()
-            if self._paused or self._calibrating:
-                st.dropped_stale_generation += 1
-                continue
-            if st.is_circuit_open(now):
-                continue
-            if cmd.generation != self._generation or cmd.session_id != self._session_id:
-                st.dropped_stale_generation += 1
-                continue
-            if cmd.deadline > 0.0 and now > cmd.deadline:
-                st.dropped_expired += 1
-                continue
+                now = time.monotonic()
+                if self._paused or self._calibrating:
+                    st.dropped_stale_generation += 1
+                    continue
+                if st.is_circuit_open(now):
+                    continue
+                if cmd.generation != self._generation or cmd.session_id != self._session_id:
+                    st.dropped_stale_generation += 1
+                    continue
+                if cmd.deadline > 0.0 and now > cmd.deadline:
+                    st.dropped_expired += 1
+                    continue
 
-            prev_b = st.last_sent.brightness_pct if (st.last_sent and st.last_sent.is_on) else None
-            guarded = self._guard.enforce(
-                entity_id,
-                cmd.brightness_pct,
-                cmd.transition_sec,
-                prev_brightness_pct=prev_b,
-                now=now,
-            )
-
-            cap = self.get_capability(entity_id)
-            built = build_service_payload(
-                cap,
-                cmd.hs_color,
-                guarded.brightness_pct,
-                guarded.transition_sec,
-                st.last_sent,
-                allow_hard_blackout=cmd.allow_hard_blackout,
-                is_fast_effect=cmd.is_fast_effect,
-                force_full=cmd.force_full,
-            )
-            if built is None:
-                st.skipped_redundant += 1
-                continue
-
-            svc_name, payload, new_state, split_saved = built
-            t0 = time.monotonic()
-            rpc_task = asyncio.create_task(
-                asyncio.wait_for(
-                    self._call_light(svc_name, payload),
-                    timeout=self._call_timeout_sec,
+                prev_b = st.last_sent.brightness_pct if (st.last_sent and st.last_sent.is_on) else None
+                guarded = self._guard.enforce(
+                    entity_id,
+                    cmd.brightness_pct,
+                    cmd.transition_sec,
+                    prev_brightness_pct=prev_b,
+                    now=now,
                 )
-            )
-            self._inflight[entity_id] = rpc_task
-            try:
-                await rpc_task
+
+                cap = self.get_capability(entity_id)
+                built = build_service_payload(
+                    cap,
+                    cmd.hs_color,
+                    guarded.brightness_pct,
+                    guarded.transition_sec,
+                    st.last_sent,
+                    allow_hard_blackout=cmd.allow_hard_blackout,
+                    is_fast_effect=cmd.is_fast_effect,
+                    force_full=cmd.force_full,
+                )
+                if built is None:
+                    st.skipped_redundant += 1
+                    continue
+
+                svc_name, payload, new_state, split_saved = built
+                t0 = time.monotonic()
+                rpc_task = asyncio.create_task(
+                    asyncio.wait_for(
+                        self._call_light(svc_name, payload),
+                        timeout=self._call_timeout_sec,
+                    )
+                )
+                self._inflight[entity_id] = rpc_task
+                try:
+                    await rpc_task
+                except asyncio.CancelledError:
+                    if not rpc_task.done():
+                        rpc_task.cancel()
+                        await asyncio.gather(rpc_task, return_exceptions=True)
+                    if not self._running:
+                        return
+                    # Cancelled mid-flight due to pause/preemption: do not mutate state or error count.
+                    continue
+                except Exception as exc:
+                    err_now = time.monotonic()
+                    st.record_error(err_now)
+                    st.consecutive_errors += 1
+                    if st.consecutive_errors >= self._max_errors:
+                        st.circuit_open_until = err_now + self._circuit_breaker_sec
+                        _LOGGER.warning(
+                            "Circuit breaker open %.0fs for %s after %d errors (%s)",
+                            self._circuit_breaker_sec,
+                            entity_id,
+                            st.consecutive_errors,
+                            exc,
+                        )
+                    else:
+                        _LOGGER.debug("Light worker error for %s: %s", entity_id, exc)
+                    continue
+                finally:
+                    if self._inflight.get(entity_id) is rpc_task:
+                        self._inflight.pop(entity_id, None)
+
+                done_now = time.monotonic()
+                dt = max(0.002, done_now - t0)
+                st.record_ack(dt, done_now)
+                if cmd.generation == self._generation and cmd.session_id == self._session_id:
+                    st.last_sent = new_state
+
+                st.ha_calls_sent += 1
+                cluster_ops = 0
+                if "hs_color" in payload or "rgb_color" in payload or "xy_color" in payload or "color_temp_kelvin" in payload:
+                    cluster_ops += 1
+                    st.color_call_ms = round(dt * 1000.0, 1)
+                if "brightness_pct" in payload:
+                    cluster_ops += 1
+                    if cluster_ops == 1:
+                        st.level_call_ms = round(dt * 1000.0, 1)
+                if cluster_ops == 0:
+                    cluster_ops = 1
+                st.estimated_cluster_ops_sent += cluster_ops
+                if split_saved:
+                    st.split_saved_cluster_ops += 1
+                st.consecutive_errors = 0
             except asyncio.CancelledError:
-                if not rpc_task.done():
-                    rpc_task.cancel()
-                    await asyncio.gather(rpc_task, return_exceptions=True)
                 if not self._running:
                     return
-                # Cancelled mid-flight due to pause/preemption: do not mutate state or error count.
                 continue
             except Exception as exc:
-                err_now = time.monotonic()
-                st.record_error(err_now)
-                st.consecutive_errors += 1
-                if st.consecutive_errors >= self._max_errors:
-                    st.circuit_open_until = err_now + self._circuit_breaker_sec
-                    _LOGGER.warning(
-                        "Circuit breaker open %.0fs for %s after %d errors (%s)",
-                        self._circuit_breaker_sec,
-                        entity_id,
-                        st.consecutive_errors,
-                        exc,
-                    )
-                else:
-                    _LOGGER.debug("Light worker error for %s: %s", entity_id, exc)
+                _LOGGER.warning("Unexpected worker loop error for %s: %s", entity_id, exc)
+                await asyncio.sleep(0.25)
                 continue
-            finally:
-                if self._inflight.get(entity_id) is rpc_task:
-                    self._inflight.pop(entity_id, None)
-
-            done_now = time.monotonic()
-            dt = max(0.002, done_now - t0)
-            st.record_ack(dt, done_now)
-            if cmd.generation == self._generation and cmd.session_id == self._session_id:
-                st.last_sent = new_state
-
-            st.ha_calls_sent += 1
-            cluster_ops = 0
-            if "hs_color" in payload or "rgb_color" in payload or "xy_color" in payload or "color_temp_kelvin" in payload:
-                cluster_ops += 1
-                st.color_call_ms = round(dt * 1000.0, 1)
-            if "brightness_pct" in payload:
-                cluster_ops += 1
-                if cluster_ops == 1:
-                    st.level_call_ms = round(dt * 1000.0, 1)
-            if cluster_ops == 0:
-                cluster_ops = 1
-            st.estimated_cluster_ops_sent += cluster_ops
-            if split_saved:
-                st.split_saved_cluster_ops += 1
-            st.consecutive_errors = 0
 
     async def async_calibrate(
         self, should_abort_fn: Callable[[], bool] | None = None

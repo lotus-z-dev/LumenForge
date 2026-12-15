@@ -27,6 +27,7 @@ import re
 import socket
 import ssl
 import struct
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -475,12 +476,19 @@ class MatterNativeBridge:
         self._server_sdk_version = ""
         self._server_schema_version = 0
         self._msg_seq = 0
-        self._io_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self._consecutive_timeouts = 0
+        self._reconnect_backoff_sec = 15.0
+        self._reconnect_not_before = 0.0
 
         self.batched_invokes_sent = 0
         self.single_invokes_sent = 0
         self.batch_packets_saved = 0
         self.fallback_to_universal_count = 0
+        self.disconnect_count = 0
+        self.pongs_sent = 0
         self.last_error = ""
 
     @property
@@ -538,13 +546,23 @@ class MatterNativeBridge:
             return False
         return self._connected and self.get_target(entity_id) is not None
 
+    def can_attempt_reconnect(self, now: float | None = None) -> bool:
+        """Return True when Matter Native should attempt a backoff-gated reconnect."""
+        if self._mode_requested == "universal" or self._connected or not self._ws_url:
+            return False
+        t = time.monotonic() if now is None else float(now)
+        return t >= self._reconnect_not_before
+
     async def async_connect(self) -> bool:
         """Connect over pure-stdlib WS to a DNS-verified local/private matterjs-server URL."""
         if self._mode_requested == "universal":
             return False
+        await self.async_disconnect()
         verified_ip = await async_verify_matter_host_resolution(self._ws_url)
         if not verified_ip:
             self.last_error = "Matter WS URL missing, invalid, or resolved outside local/private ranges."
+            self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+            self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
             return False
 
         parsed = urlparse(self._ws_url.strip())
@@ -592,30 +610,55 @@ class MatterNativeBridge:
             self._server_sdk_version = re.sub(r"[\x00-\x1f\x7f]", "", raw_sdk)
             self._server_schema_version = int(hello.get("schema_version", 0) or 0)
             self._connected = True
+            self._consecutive_timeouts = 0
+            self._reconnect_backoff_sec = 15.0
+            self._reconnect_not_before = 0.0
             self.last_error = ""
+            self._reader_task = asyncio.create_task(self._reader_loop())
             return True
         except Exception as exc:
             self.last_error = str(exc)
+            self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+            self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
             await self.async_disconnect()
             return False
 
-    async def async_disconnect(self) -> None:
+    async def _cleanup_connection(self, reason: str = "") -> None:
+        was_connected = self._connected
         self._connected = False
-        if self._writer is not None:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:
-                pass
+        if was_connected:
+            self.disconnect_count += 1
+
+        pending = list(self._pending.values())
+        self._pending.clear()
+        err_msg = reason or "Matter WS disconnected"
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(ConnectionError(err_msg))
+
+        writer = self._writer
         self._writer = None
         self._reader = None
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
 
-    async def _send_frame(self, text: str) -> None:
-        assert self._writer is not None
-        payload = text.encode("utf-8")
+    async def async_disconnect(self) -> None:
+        self._connected = False
+        task = self._reader_task
+        self._reader_task = None
+        if task is not None and not task.done() and asyncio.current_task() is not task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await self._cleanup_connection(reason="Matter WS closed")
+
+    async def _send_raw_frame(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
         n = len(payload)
-        hdr = bytearray([0x81])
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
         if n < 126:
             hdr.append(0x80 | n)
         elif n < 65536:
@@ -626,37 +669,111 @@ class MatterNativeBridge:
             hdr.extend(struct.pack("!Q", n))
         hdr.extend(mask)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._writer.write(bytes(hdr) + masked)
-        await self._writer.drain()
+        async with self._write_lock:
+            if self._writer is None:
+                raise ConnectionError("Matter WS writer is closed")
+            self._writer.write(bytes(hdr) + masked)
+            await self._writer.drain()
+
+    async def _send_frame(self, text: str) -> None:
+        await self._send_raw_frame(0x01, text.encode("utf-8"))
 
     async def _recv_frame(self) -> str:
-        assert self._reader is not None
         chunks: list[bytes] = []
         while True:
-            b1, b2 = await self._reader.readexactly(2)
+            reader = self._reader
+            if reader is None:
+                raise ConnectionError("Matter WS reader is closed")
+            b1, b2 = await reader.readexactly(2)
             fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             ln = b2 & 0x7F
             if ln == 126:
-                ln = struct.unpack("!H", await self._reader.readexactly(2))[0]
+                ln = struct.unpack("!H", await reader.readexactly(2))[0]
             elif ln == 127:
-                ln = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+                ln = struct.unpack("!Q", await reader.readexactly(8))[0]
             if ln > 2_097_152:
                 raise RuntimeError("Matter WS frame exceeded 2 MiB safety cap")
-            mkey = await self._reader.readexactly(4) if masked else b""
-            data = await self._reader.readexactly(ln) if ln else b""
+            mkey = await reader.readexactly(4) if masked else b""
+            data = await reader.readexactly(ln) if ln else b""
             if masked:
                 data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
             if opcode == 0x08:
                 raise EOFError("Matter WS closed")
             if opcode == 0x09:
+                # RFC 6455 requires answering Ping (0x09) with masked Pong (0x0A).
+                if self._writer is not None:
+                    await self._send_raw_frame(0x0A, data[:125])
+                    self.pongs_sent += 1
                 continue
             if opcode == 0x0A:
                 continue
             chunks.append(data)
             if fin:
                 return b"".join(chunks).decode("utf-8", "replace")
+
+    async def _reader_loop(self) -> None:
+        """Continuously drain WS frames, reply to Pings, and dispatch message_id responses."""
+        try:
+            while self._connected and self._reader is not None:
+                raw = await self._recv_frame()
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mid = msg.get("message_id")
+                if isinstance(mid, str):
+                    fut = self._pending.get(mid)
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            self.last_error = str(exc)
+            self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+            self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
+            _LOGGER.debug("Matter Native WS reader closed (%s); falling back to Universal Mode", exc)
+            await self._cleanup_connection(reason=str(exc))
+
+    async def _async_rpc(self, payload: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
+        if not self._connected or self._writer is None or self._reader is None:
+            raise ConnectionError("Matter Native WebSocket is not connected")
+        if len(self._pending) >= 64:
+            raise RuntimeError("Matter Native pending request queue full (64)")
+
+        mid = str(payload["message_id"])
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[mid] = fut
+        try:
+            try:
+                await asyncio.wait_for(
+                    self._send_frame(json.dumps(payload)),
+                    timeout=min(0.8, timeout_sec),
+                )
+            except Exception as exc:
+                self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+                self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
+                await self.async_disconnect()
+                raise ConnectionError(f"Matter WS send failed: {exc}") from exc
+
+            try:
+                msg = await asyncio.wait_for(fut, timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= 3:
+                    self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+                    self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
+                    await self.async_disconnect()
+                raise
+
+            self._consecutive_timeouts = 0
+            return msg
+        finally:
+            self._pending.pop(mid, None)
 
     async def async_send_commands(
         self,
@@ -671,59 +788,55 @@ class MatterNativeBridge:
             self.fallback_to_universal_count += 1
             raise ConnectionError("Matter Native WebSocket is not connected")
 
-        async with self._io_lock:
-            self._msg_seq += 1
-            mid = f"lf_{self._msg_seq}"
-            payload = build_ws_invoke_payload(
-                target,
-                commands,
-                message_id=mid,
-                supports_batching=self.supports_batching,
-            )
-            await asyncio.wait_for(self._send_frame(json.dumps(payload)), timeout=self._timeout_sec)
-            while True:
-                raw = await asyncio.wait_for(self._recv_frame(), timeout=self._timeout_sec)
-                msg = json.loads(raw)
-                if msg.get("message_id") == mid:
-                    if "error_code" in msg:
-                        raise RuntimeError(f"Matter error {msg.get('error_code')}: {msg.get('details', '')}")
-                    if payload["command"] == "batched_device_commands":
-                        self.batched_invokes_sent += 1
-                        self.batch_packets_saved += max(0, len(commands) - 1)
-                    else:
-                        self.single_invokes_sent += 1
-                    return msg
+        self._msg_seq += 1
+        mid = f"lf_{self._msg_seq}"
+        payload = build_ws_invoke_payload(
+            target,
+            commands,
+            message_id=mid,
+            supports_batching=self.supports_batching,
+        )
+        # Bound native RPC wait so Universal Mode fallback still completes inside scheduler timeout.
+        msg = await self._async_rpc(payload, timeout_sec=min(1.2, self._timeout_sec))
+        if "error_code" in msg:
+            raise RuntimeError(f"Matter error {msg.get('error_code')}: {msg.get('details', '')}")
+        if payload["command"] == "batched_device_commands":
+            self.batched_invokes_sent += 1
+            self.batch_packets_saved += max(0, len(commands) - 1)
+        else:
+            self.single_invokes_sent += 1
+        return msg
 
     async def async_stop_all_transitions(self) -> int:
-        """Send StopWithOnOff to all connected native targets (e.g. security preemption)."""
-        if not self._connected:
+        """Send StopWithOnOff to all connected native targets in parallel (bounded 0.6s)."""
+        if not self._connected or not self._targets:
             return 0
-        stopped = 0
-        for eid in list(self._targets):
-            try:
-                await self.async_send_commands(eid, [build_stop_command()])
-                stopped += 1
-            except Exception as exc:
-                _LOGGER.debug("Failed StopWithOnOff on %s: %s", eid, exc)
-        return stopped
+        eids = list(self._targets)
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(self.async_send_commands(eid, [build_stop_command()]) for eid in eids),
+                    return_exceptions=True,
+                ),
+                timeout=0.6,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.debug("Timed out broadcasting StopWithOnOff across %d native targets", len(eids))
+            return 0
+        return sum(1 for r in results if not isinstance(r, BaseException))
 
     async def async_fetch_nodes(self) -> list[dict[str, Any]]:
         """Query read-only get_nodes snapshot from connected matterjs-server."""
         if not self._connected or self._writer is None or self._reader is None:
             raise ConnectionError("Matter Native WebSocket is not connected")
-        async with self._io_lock:
-            self._msg_seq += 1
-            mid = f"lf_{self._msg_seq}"
-            payload = {"message_id": mid, "command": "get_nodes"}
-            await asyncio.wait_for(self._send_frame(json.dumps(payload)), timeout=self._timeout_sec)
-            while True:
-                raw = await asyncio.wait_for(self._recv_frame(), timeout=self._timeout_sec)
-                msg = json.loads(raw)
-                if msg.get("message_id") == mid:
-                    if "error_code" in msg:
-                        raise RuntimeError(f"Matter get_nodes error {msg.get('error_code')}")
-                    res = msg.get("result")
-                    return res if isinstance(res, list) else []
+        self._msg_seq += 1
+        mid = f"lf_{self._msg_seq}"
+        payload = {"message_id": mid, "command": "get_nodes"}
+        msg = await self._async_rpc(payload, timeout_sec=self._timeout_sec)
+        if "error_code" in msg:
+            raise RuntimeError(f"Matter get_nodes error {msg.get('error_code')}")
+        res = msg.get("result")
+        return res if isinstance(res, list) else []
 
     def get_telemetry(self) -> dict[str, Any]:
         return {
@@ -738,4 +851,6 @@ class MatterNativeBridge:
             "single_invokes_sent": self.single_invokes_sent,
             "batch_packets_saved": self.batch_packets_saved,
             "fallback_to_universal_count": self.fallback_to_universal_count,
+            "pongs_sent": self.pongs_sent,
+            "disconnect_count": self.disconnect_count,
         }

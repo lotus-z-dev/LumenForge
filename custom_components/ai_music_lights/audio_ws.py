@@ -298,6 +298,15 @@ def ws_audio_frame(
         return
     try:
         accepted = runtime.audio_store.ingest(msg)
+        if hasattr(runtime, "notify_audio_event"):
+            try:
+                onset_val = float(msg.get("onset_strength", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                onset_val = 0.0
+            runtime.notify_audio_event(
+                is_beat=bool(msg.get("beat") or msg.get("downbeat")),
+                onset_strength=onset_val,
+            )
         connection.send_result(msg["id"], {"accepted": accepted})
     except ValueError as exc:
         connection.send_error(msg["id"], "invalid_frame", str(exc))

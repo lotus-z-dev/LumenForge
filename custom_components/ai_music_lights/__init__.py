@@ -235,12 +235,20 @@ class AiMusicLightsRuntime:
         self._last_track_key: tuple[str, str, str] = ("", "", "")
         self._bg_ai_task: asyncio.Task[None] | None = None
         self._main_task: asyncio.Task[None] | None = None
+        self._disable_task: asyncio.Task[None] | None = None
+        self._matter_reconnect_task: asyncio.Task[None] | None = None
+        self._toggle_seq = 0
         self._wakeup = asyncio.Event()
         self._running = False
         self._last_coarse_sig: tuple[Any, ...] | None = None
         self._idle_since: float | None = None
         self._status_label = "idle"
         self._start_ts = time.monotonic()
+
+    def notify_audio_event(self, *, is_beat: bool = False, onset_strength: float = 0.0) -> None:
+        """Wake the choreography loop immediately on beats, strong onsets, or wake from idle."""
+        if is_beat or onset_strength >= 0.45 or self._status_label == "idle":
+            self._wakeup.set()
 
     def _coarse_signature(self) -> tuple[Any, ...]:
         audio = self.audio_store.get_active_frame()
@@ -279,7 +287,7 @@ class AiMusicLightsRuntime:
                 self.predictor.reset()
                 await self.preemption.async_end_session(skip_restore=True)
                 self._status_label = "preempted_by_security"
-                _LOGGER.info(
+                _LOGGER.warning(
                     "LumenForge yielded immediately (%s)",
                     self.preemption.preemption_reason,
                 )
@@ -407,6 +415,10 @@ class AiMusicLightsRuntime:
     async def async_stop(self) -> None:
         self._running = False
         self._wakeup.set()
+        if self._disable_task is not None and not self._disable_task.done():
+            self._disable_task.cancel()
+        if self._matter_reconnect_task is not None and not self._matter_reconnect_task.done():
+            self._matter_reconnect_task.cancel()
         if self._bg_ai_task is not None:
             self._bg_ai_task.cancel()
         if self._main_task is not None:
@@ -420,42 +432,76 @@ class AiMusicLightsRuntime:
         await self.preemption.async_end_session()
 
     def set_enabled(self, enabled: bool) -> None:
+        self._toggle_seq += 1
+        seq = self._toggle_seq
         self.enabled = bool(enabled)
         if not self.enabled:
-            self.hass.async_create_task(self._handle_disable_async())
+            if self._disable_task is not None and not self._disable_task.done():
+                self._disable_task.cancel()
+            self._disable_task = self.hass.async_create_task(self._handle_disable_async(seq))
         else:
+            if self._disable_task is not None and not self._disable_task.done():
+                self._disable_task.cancel()
+            self.scheduler.reset_circuit_breakers()
+            self.scheduler.reset_session_cache()
+            self.predictor.reset()
+            self.scheduler.ensure_workers_alive()
             if not self.preemption.is_preempted():
                 self.scheduler.resume()
+            if self._running and (self._main_task is None or self._main_task.done()):
+                self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
             self._wakeup.set()
         self._notify_ui(force=True)
 
-    async def _handle_disable_async(self) -> None:
-        async with self._state_lock:
-            if self.enabled:
-                return
-            await self.scheduler.async_pause_and_drain()
-            self.scheduler.reset_session_cache()
-            self.clock.reset()
-            self.guard.reset()
-            self.predictor.reset()
-            await self.preemption.async_end_session()
-            self._status_label = "disabled"
+    async def _handle_disable_async(self, seq: int) -> None:
+        try:
+            async with self._state_lock:
+                if seq != self._toggle_seq or self.enabled:
+                    return
+                await self.scheduler.async_pause_and_drain()
+                self.scheduler.reset_session_cache()
+                self.clock.reset()
+                self.guard.reset()
+                self.predictor.reset()
+                if seq != self._toggle_seq or self.enabled:
+                    if not self.preemption.is_preempted():
+                        self.scheduler.resume()
+                    return
+                await self.preemption.async_end_session()
+                if seq != self._toggle_seq or self.enabled:
+                    if not self.preemption.is_preempted():
+                        self.scheduler.resume()
+                    return
+                self._status_label = "disabled"
+        except asyncio.CancelledError:
+            if self.enabled and not self.preemption.is_preempted():
+                self.scheduler.resume()
+            return
         self._notify_ui(force=True)
 
     def set_force_show(self, force_show: bool) -> None:
         self.force_show = bool(force_show)
+        if self.force_show:
+            self.scheduler.reset_circuit_breakers()
+            self.predictor.reset()
+            self.scheduler.reset_session_cache()
+            self.scheduler.ensure_workers_alive()
         self._wakeup.set()
         self._notify_ui(force=True)
 
     def set_effect_mode(self, effect_mode: str) -> None:
         if effect_mode in EFFECTS:
             self.effect_mode = effect_mode
+            self.predictor.reset()
+            self.scheduler.reset_session_cache()
             self._wakeup.set()
             self._notify_ui(force=True)
 
     def set_palette_name(self, palette_name: str) -> None:
         if palette_name in PALETTE_OPTIONS:
             self.palette_name = palette_name
+            self.predictor.reset()
+            self.scheduler.reset_session_cache()
             self._wakeup.set()
             self._notify_ui(force=True)
 
@@ -634,6 +680,14 @@ class AiMusicLightsRuntime:
                     effective_mode = "cinema_ambient"
 
                 now = time.monotonic()
+                if self.matter_bridge.can_attempt_reconnect(now) and (
+                    self._matter_reconnect_task is None or self._matter_reconnect_task.done()
+                ):
+                    self._matter_reconnect_task = self._spawn_background(
+                        self._async_bg_matter_discovery(),
+                        "lumenforge_matter_reconnect",
+                    )
+
                 if audio is not None:
                     self.clock.ingest_audio(audio, now_monotonic=now)
                 clock_snap = self.clock.get_snapshot(now)
@@ -657,7 +711,9 @@ class AiMusicLightsRuntime:
                 )
                 self.scheduler.update_room_hz(room_hz)
 
-                is_beat_accent = bool(audio and (audio.beat or audio.downbeat))
+                is_beat_accent = bool(
+                    audio and (audio.beat or audio.downbeat or audio.onset_strength >= 0.45)
+                )
                 for tgt in targets:
                     opt = self.predictor.optimize_target(
                         tgt.entity_id,
@@ -689,13 +745,18 @@ class AiMusicLightsRuntime:
                 step_idx += 1
                 self._notify_ui()
 
-                # Monotonic deadline scheduling avoids cumulative asyncio.sleep drift.
+                # Monotonic deadline scheduling avoids cumulative drift while allowing instant wakeup.
                 next_deadline += sleep_sec
                 after = time.monotonic()
                 if next_deadline < after - sleep_sec:
                     next_deadline = after + sleep_sec
                 wait_sec = max(0.005, next_deadline - after)
-                await asyncio.sleep(wait_sec)
+                self._wakeup.clear()
+                try:
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=wait_sec)
+                    next_deadline = time.monotonic()
+                except asyncio.TimeoutError:
+                    pass
             except asyncio.CancelledError:
                 return
             except Exception as exc:

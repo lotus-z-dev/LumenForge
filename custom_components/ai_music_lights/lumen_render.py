@@ -272,6 +272,43 @@ class VirtualCanvas:
             )
 
 
+def _max_chroma_hs(L: float, h_deg: float, chroma: float = 0.37) -> tuple[float, float]:
+    """Map OKLCH hue onto the exact sRGB gamut boundary for maximum Helmholtz-Kohlrausch chroma."""
+    return oklch_to_hs(L, chroma, h_deg % 360.0)
+
+
+def _musical_pulse(
+    audio: AudioFrame | None,
+    live_audio: bool,
+    beat_phase: float,
+    step_idx: int,
+) -> tuple[bool, bool, float, float, float, float, float]:
+    """Extract unified (beat_hit, downbeat_hit, onset, bass, mid, high, energy) from live audio or clock."""
+    if live_audio and audio is not None:
+        beat_hit = bool(audio.beat or audio.downbeat or audio.onset_strength >= 0.45)
+        downbeat_hit = bool(audio.downbeat)
+        return (
+            beat_hit,
+            downbeat_hit,
+            float(audio.onset_strength),
+            float(audio.bass),
+            float(audio.mid),
+            float(audio.high),
+            float(audio.energy),
+        )
+    beat_hit = (beat_phase < 0.22) or (step_idx % 2 == 0)
+    downbeat_hit = (step_idx % 8) == 0
+    return (
+        beat_hit,
+        downbeat_hit,
+        0.90 if beat_hit else 0.15,
+        0.92 if beat_hit else 0.14,
+        0.50 + 0.45 * math.sin(beat_phase * math.tau),
+        0.88 if (step_idx % 4 == 1) else 0.12,
+        0.78 if beat_hit else 0.32,
+    )
+
+
 def render_musical_scene(
     entity_ids: list[str],
     effect_mode: str,
@@ -325,241 +362,421 @@ def render_musical_scene(
         else (audio.beat_in_bar if live_audio else (step_idx % 4))
     )
     bar_phase = ((beat_in_bar + beat_phase) / 4.0) % 1.0
-
-    # Confidence-gated calm fallback: never fabricate artificial flashes during silence
-    # or uncertain rhythm unless an immediate beat or anticipated beat is present.
-    anticipated_any = bool(
-        live_audio
-        and lead_times
-        and audio is not None
-        and audio.next_beat_ms > 0.0
-        and any(audio.next_beat_ms <= lead_times.get(eid, 0.0) * 1000.0 for eid in entity_ids)
+    beat_hit, downbeat_hit, onset, bass, mid, high, energy = _musical_pulse(
+        audio, live_audio, beat_phase, step_idx
     )
-    rhythmic_effects = {
-        "spatial_strobe",
-        "hyper_strobe",
-        "bass_reactor",
-        "cyberpunk_overdrive",
-        "concert_drop",
-        "electronic",
-    }
-    if live_audio and audio is not None and effect in rhythmic_effects:
-        if audio.is_silent or (
-            audio.confidence < 0.25
-            and not audio.beat
-            and audio.onset_strength < 0.35
-            and not anticipated_any
-        ):
-            effect = "ambient_flow"
+    centroid = audio.spectral_centroid if live_audio and audio is not None else 0.4
+    dom_chroma = audio.dominant_chroma if live_audio and audio is not None else (step_idx % 12)
+    harm_chg = audio.harmonic_change if live_audio and audio is not None else 0.3
+    sec_chg = audio.section_change if live_audio and audio is not None else 0.2
+
+    def _bulb_anticipated(eid: str) -> bool:
+        if not (live_audio and audio is not None and lead_times and audio.next_beat_ms > 0.0):
+            return False
+        return audio.next_beat_ms <= lead_times.get(eid, 0.0) * 1000.0
+
+    # Safe silence handling: never flash during genuine audio silence.
+    if live_audio and audio is not None and audio.is_silent:
+        sil_targets: list[LightTarget] = []
+        for i, node in enumerate(canvas.nodes):
+            wave = 0.5 + 0.5 * math.sin((elapsed_sec * 0.6) + i * PHI)
+            c1 = oklch_palette[i % len(oklch_palette)]
+            c2 = oklch_palette[(i + 1) % len(oklch_palette)]
+            hs = oklch_to_hs(*interpolate_oklch(c1, c2, wave))
+            b = perceptual_brightness_pct(0.14 * scale, min_pct=5, max_pct=18)
+            sil_targets.append(LightTarget(node.entity_id, hs, b, 1.6, False))
+        return (sil_targets, 1.0, 1.0)
+
+    # Guard only raw strobe effects against unconfident noise while never hijacking user effects.
+    anticipated_any = any(_bulb_anticipated(eid) for eid in entity_ids)
+    if (
+        live_audio
+        and audio is not None
+        and effect in ("hyper_strobe", "spatial_strobe")
+        and audio.confidence < 0.20
+        and not audio.beat
+        and audio.onset_strength < 0.25
+        and audio.bass < 0.45
+        and not anticipated_any
+    ):
+        effect = "ambient_flow"
 
     targets: list[LightTarget] = []
 
-    if effect == "spatial_strobe":
-        active_pair = (step_idx % n, (step_idx + max(1, n // 2)) % n)
-        bar_color_idx = (step_idx // max(4, n)) % len(colors)
-        accent_color_idx = (bar_color_idx + 1) % len(colors)
-        for i, eid in enumerate(entity_ids):
-            if i == active_pair[0]:
-                hs = colors[bar_color_idx]
-                b = int(round(100 * scale))
-            elif n >= 4 and i == active_pair[1]:
-                hs = ((colors[accent_color_idx][0] + 180.0) % 360.0, 100.0)
-                b = int(round(92 * scale))
-            else:
-                hs = colors[bar_color_idx]
-                b = 1
-            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        sub_step = max(0.042, min(0.11, (min_bulb_interval * 1.15) / max(1.0, n / 2.0) / speed))
-        return (targets, sub_step, round(1.0 / sub_step, 1))
-
-    if effect == "hyper_strobe":
-        color_idx = (step_idx // 8) % len(colors)
-        base_flash = (step_idx % 2) == 0
-        for eid in entity_ids:
-            lead_ms = (lead_times.get(eid, 0.0) * 1000.0) if lead_times else 0.0
-            anticipated = live_audio and audio is not None and audio.next_beat_ms > 0.0 and audio.next_beat_ms <= lead_ms
-            flash_on = base_flash or (live_audio and audio is not None and (audio.beat or anticipated))
-            hs = colors[color_idx]
-            b = int(round(100 * scale)) if flash_on else 1
-            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        interval = max(min_bulb_interval, min(0.45, (0.24 / speed)))
+    if effect == "chromatic_mirage":
+        # Hering Opponent-Process Isoluminant Afterimage Surge: constant lightness, 180 deg opponent flips on beats.
+        base_rot = (dom_chroma * 15.0 + bar_phase * 45.0) % 360.0
+        flip_parity = (beat_in_bar + (1 if beat_hit else 0)) % 2
+        trans = 0.0 if beat_hit else 0.25
+        for i, node in enumerate(canvas.nodes):
+            pal_idx = (beat_in_bar // 2 + i) % len(oklch_palette) if palette_name != "ai_auto" else 0
+            h_a = (oklch_palette[pal_idx][2] + base_rot) % 360.0
+            h_b = (h_a + 180.0) % 360.0
+            group = (i + flip_parity) % 2
+            hs = _max_chroma_hs(0.68, h_a if group == 0 else h_b, 0.37)
+            b = max(70, min(95, int(round((78.0 + 16.0 * max(energy, onset)) * scale))))
+            targets.append(LightTarget(node.entity_id, hs, b, trans, True))
+        interval = max(min_bulb_interval, min(0.32, 0.22 / speed))
         return (targets, interval, round(1.0 / interval, 1))
 
-    if effect == "bass_reactor":
-        assert audio is not None or not live_audio
-        bass = audio.bass if live_audio and audio is not None else (0.95 if (step_idx % 2 == 0) else 0.18)
-        mid = audio.mid if live_audio and audio is not None else (0.5 + 0.45 * math.sin(beat_phase * math.tau))
-        high = audio.high if live_audio and audio is not None else (0.90 if (step_idx % 4 == 1) else 0.15)
-        beat = audio.beat if live_audio and audio is not None else (step_idx % 2 == 0)
-
-        for i, eid in enumerate(entity_ids):
-            role = plan.roles.get(eid, "bass_punch")
-            lead_ms = (lead_times.get(eid, 0.0) * 1000.0) if lead_times else 0.0
-            bulb_beat = beat or (live_audio and audio is not None and audio.next_beat_ms > 0.0 and audio.next_beat_ms <= lead_ms)
-            if role in ("lead_strobe", "bass_punch"):
-                hs = colors[0 if not bulb_beat else (beat_in_bar % len(colors))]
-                b = int(round((12 + 88 * min(1.0, (1.0 if bulb_beat else bass) * 1.15)) * scale))
-                trans = 0.0
-            elif role == "sparkle_high":
-                hs = ((colors[1 % len(colors)][0] + high * 60.0) % 360.0, 98.0)
-                b = int(round((100 if (high > 0.55 or bulb_beat) else 12) * scale))
-                trans = 0.0
+    if effect == "chromostereopsis":
+        # Brewster/Einthoven Optical 3D Depth: true OKLCH crimson (~29 deg, L=0.63 -> HSV ~0 deg)
+        # vs deep spectral cobalt (~265 deg, L=0.46 -> HSV ~239 deg).
+        plane_vals = [node.x + node.y for node in canvas.nodes]
+        has_2d_span = (max(plane_vals) - min(plane_vals)) >= 0.15
+        invert_planes = (beat_in_bar % 2 == 1) or sec_chg > 0.35
+        is_swap = beat_hit or downbeat_hit or sec_chg > 0.35
+        trans = 0.1 if is_swap else 0.35
+        use_spectral = palette_name in ("ai_auto", "optical_opponent", "cyberpunk", "club_neon")
+        red_h = (27.0 + bass * 4.0) % 360.0 if use_spectral else oklch_palette[0][2]
+        blue_h = (266.0 - high * 4.0) % 360.0 if use_spectral else ((red_h + 180.0) % 360.0)
+        for i, node in enumerate(canvas.nodes):
+            in_front = (node.x + node.y >= 1.0) if has_2d_span else (i % 2 == 0)
+            if invert_planes:
+                in_front = not in_front
+            if in_front:
+                hs = _max_chroma_hs(0.63, red_h, 0.37)
+                b = int(round(98 * scale))
             else:
-                hue = (colors[2 % len(colors)][0] + mid * 120.0 + i * 28.0) % 360.0
-                hs = (round(hue, 1), 95.0)
-                b = int(round((30 + 68 * max(bass * 0.5, mid)) * scale))
-                trans = 0.25
-            targets.append(LightTarget(eid, hs, max(1, b), trans, True))
+                hs = _max_chroma_hs(0.46, blue_h, 0.37)
+                b = int(round((22 + 20 * high) * scale))
+            targets.append(LightTarget(node.entity_id, hs, max(8, b), trans, True))
         interval = max(min_bulb_interval, 0.22 / speed)
         return (targets, interval, round(1.0 / interval, 1))
 
-    if effect in ("color_chase", "color_waves", "spatial_chase"):
-        trans = max(0.5, min(1.6, (60.0 / max(60.0, bpm)) / speed))
+    if effect == "prism_vortex":
+        # Polar Phi-Phenomenon Rotational Vortex with bar-reversal and counter-rotating luminance crest.
+        xs_u = {round(node.x, 2) for node in canvas.nodes}
+        ys_u = {round(node.y, 2) for node in canvas.nodes}
+        collinear = len(xs_u) <= 1 or len(ys_u) <= 1
+        bar_dir = 1.0 if ((step_idx // 8) + (1 if downbeat_hit else 0)) % 2 == 0 else -1.0
+        beat_jump = beat_in_bar * 60.0 + (45.0 if beat_hit else 0.0)
+        crest_angle = (-bar_dir * bar_phase * math.tau + elapsed_sec * 1.5 * speed) % math.tau
         for i, node in enumerate(canvas.nodes):
-            pos = (node.x + node.y * 0.5 + bar_phase) % 1.0
+            theta = (
+                (i / float(max(1, n))) * math.tau
+                if collinear
+                else (math.atan2(node.y - 0.5, node.x - 0.5) % math.tau)
+            )
+            h_deg = (math.degrees(theta) + bar_dir * bar_phase * 360.0 + beat_jump) % 360.0
+            hs = _max_chroma_hs(0.70, h_deg, 0.37)
+            ang_dist = abs(((theta - crest_angle + math.pi) % math.tau) - math.pi)
+            phi_env = math.exp(-0.5 * (ang_dist / 0.85) ** 2)
+            bulb_beat = beat_hit or _bulb_anticipated(node.entity_id)
+            env = max(phi_env, 0.95 if (bulb_beat and phi_env > 0.35) else phi_env)
+            b = int(round((12 + 88 * min(1.0, env)) * scale))
+            targets.append(LightTarget(node.entity_id, hs, max(8, b), 0.15 if bulb_beat else 0.25, True))
+        interval = max(min_bulb_interval, 0.16 / speed)
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "purkinje_hypnosis":
+        # Mesopic Rod-Cone Purkinje Shift: dim cyan-emerald rods erupt into photopic crimson/magenta cones on kicks.
+        kick_drive = min(1.0, max(bass * 1.15, onset * 1.1, 1.0 if beat_hit else 0.0))
+        for i, node in enumerate(canvas.nodes):
+            breath = 0.5 + 0.5 * math.sin(bar_phase * math.tau + i * math.pi)
+            local_drive = min(1.0, max(0.0, kick_drive * 0.78 + breath * 0.32 - (0.35 if (not beat_hit and i % 2 == 1) else 0.0)))
+            if local_drive >= 0.52:
+                # Photopic cone peak (magenta / vermilion / molten amber)
+                h_photopic = (330.0 + ((dom_chroma * 11.0 + i * 18.0) % 68.0)) % 360.0
+                hs = _max_chroma_hs(0.66, h_photopic, 0.37)
+                b = int(round((68 + 32 * local_drive) * scale))
+                trans = 0.0 if beat_hit else 0.2
+            else:
+                # Mesopic rod peak (cyan-emerald / deep sapphire)
+                h_mesopic = (176.0 + (i % 3) * 26.0) % 360.0
+                hs = _max_chroma_hs(0.58, h_mesopic, 0.32)
+                b = int(round((6 + 14 * breath) * scale))
+                trans = 0.35
+            targets.append(LightTarget(node.entity_id, hs, max(4, b), trans, True))
+        interval = max(min_bulb_interval, 0.20 / speed)
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "cymatic_chladni":
+        # Real 2D Chladni Acoustic Standing-Wave Eigenmodes with eerie dark nodal lines & opponent antinodes.
+        eigenmodes = ((1, 2), (2, 3), (1, 3), (2, 4), (3, 4), (1, 4), (2, 5), (3, 5))
+        mode_idx = (dom_chroma + (beat_in_bar // 2) + int(centroid * 4.0)) % len(eigenmodes)
+        m_mode, n_mode = eigenmodes[mode_idx]
+        xs_span = max(nd.x for nd in canvas.nodes) - min(nd.x for nd in canvas.nodes)
+        ys_span = max(nd.y for nd in canvas.nodes) - min(nd.y for nd in canvas.nodes)
+        is_1d = xs_span < 0.05 or ys_span < 0.05
+        polarity = 1.0 if math.cos(beat_phase * math.pi) >= 0.0 else -1.0
+        if beat_hit:
+            polarity = 1.0 if (beat_in_bar % 2 == 0) else -1.0
+        pos_hue = (oklch_palette[0][2] + dom_chroma * 12.0) % 360.0
+        neg_hue = (pos_hue + 180.0) % 360.0
+        trans = 0.1 if (beat_hit or harm_chg > 0.28) else 0.3
+        for i, node in enumerate(canvas.nodes):
+            if is_1d:
+                u = 0.12 + 0.76 * ((i * PHI) % 1.0)
+                v = 0.12 + 0.76 * (((i + 0.5) / float(max(1, n))) % 1.0)
+            else:
+                u = 0.10 + 0.80 * node.x
+                v = 0.10 + 0.80 * node.y
+            z_raw = (
+                math.cos(m_mode * math.pi * u) * math.cos(n_mode * math.pi * v)
+                - math.cos(n_mode * math.pi * u) * math.cos(m_mode * math.pi * v)
+            )
+            z = z_raw * polarity
+            if abs(z) < 0.22:
+                hs = _max_chroma_hs(0.42, (242.0 + mid * 16.0) % 360.0, 0.30)
+                b = int(round((8 + 12 * mid) * scale))
+            elif z >= 0.0:
+                hs = _max_chroma_hs(0.69, pos_hue, 0.37)
+                b = int(round((55 + 45 * min(1.0, max(abs(z), bass))) * scale))
+            else:
+                hs = _max_chroma_hs(0.71, neg_hue, 0.37)
+                b = int(round((55 + 45 * min(1.0, max(abs(z), high))) * scale))
+            targets.append(LightTarget(node.entity_id, hs, max(5, b), trans, True))
+        interval = max(min_bulb_interval, 0.18 / speed)
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "hypnagogic_ganzfeld":
+        # Safe Hypnagogic Ganzfeld + Kluver Log-Polar Spiral + Binaural Optical Beat (sub-2 Hz smooth breathing).
+        hyp_cols = (
+            [hs_to_oklch(h, s, v=0.88) for h, s in PALETTE_PRESETS["hypnagogic_aura"]]
+            if palette_name == "ai_auto"
+            else oklch_palette
+        )
+        trans = round(max(0.25, min(0.55, 0.36 / max(0.7, speed * 0.85))), 1)
+        beat_surge = 90.0 if beat_hit else (45.0 if downbeat_hit else 0.0)
+        for i, node in enumerate(canvas.nodes):
+            dx = node.x - 0.5
+            dy = node.y - 0.5
+            if abs(dx) + abs(dy) <= 1e-4:
+                r = ((i + 1) / float(n + 1)) * 0.5
+                theta = (i / float(max(1, n))) * math.tau
+            else:
+                r = math.hypot(dx, dy)
+                theta = math.atan2(dy, dx) % math.tau
+            kluver_phase = (
+                math.log(r + 0.18) * 3.8
+                + theta * 1.5
+                - (bar_phase * math.tau * 2.0)
+                - elapsed_sec * 0.6 * speed
+            )
+            freq_ratio = 1.0 if (i % 2 == 0) else PHI
+            optical_beat = 0.5 + 0.5 * math.sin((bar_phase * math.tau * freq_ratio) + kluver_phase * 0.5)
+            pal_pos = ((kluver_phase / math.tau) % 1.0) * len(hyp_cols)
+            idx_a = int(math.floor(pal_pos)) % len(hyp_cols)
+            idx_b = (idx_a + 1) % len(hyp_cols)
+            c_mix = interpolate_oklch(hyp_cols[idx_a], hyp_cols[idx_b], pal_pos % 1.0)
+            hs = _max_chroma_hs(0.68, (c_mix[2] + beat_surge + dom_chroma * 10.0) % 360.0, 0.37)
+            b = perceptual_brightness_pct((0.38 + 0.42 * optical_beat + 0.14 * energy) * scale, min_pct=18, max_pct=96)
+            targets.append(LightTarget(node.entity_id, hs, b, trans, False))
+        sleep_s = round(max(0.22, trans * 0.72), 2)
+        return (targets, sleep_s, round(1.0 / sleep_s, 1))
+
+    if effect == "spatial_strobe":
+        # Kinetic beat-locked Phi-phenomenon jumper with vivid 180 deg opponent twin and 3% dark troughs.
+        anchor = (beat_in_bar + (step_idx // 2)) % n if live_audio else (step_idx % n)
+        active_pair = (anchor, (anchor + max(1, n // 2)) % n)
+        bar_c = oklch_palette[(beat_in_bar + (step_idx // 8)) % len(oklch_palette)]
+        for i, eid in enumerate(entity_ids):
+            if i == active_pair[0]:
+                hs = _max_chroma_hs(0.72, bar_c[2], 0.37)
+                b = int(round(100 * scale))
+            elif n >= 3 and i == active_pair[1]:
+                hs = _max_chroma_hs(0.70, (bar_c[2] + 180.0) % 360.0, 0.37)
+                b = int(round(95 * scale))
+            else:
+                hs = _max_chroma_hs(0.55, (bar_c[2] + 90.0) % 360.0, 0.30)
+                b = 3
+            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
+        sub_step = max(0.05, min(0.14, (min_bulb_interval * 1.1) / max(1.0, n / 2.0) / speed))
+        return (targets, sub_step, round(1.0 / sub_step, 1))
+
+    if effect == "hyper_strobe":
+        # Hard beat-locked room slam: 100% peak on beat/anticipation -> 1% trough between beats + opponent color jumps.
+        beat_window = (0.0 < beat_phase < 0.25) and (bass >= 0.45 or energy >= 0.55)
+        base_hue = oklch_palette[(beat_in_bar + (step_idx // 4)) % len(oklch_palette)][2]
+        for i, eid in enumerate(entity_ids):
+            bulb_beat = beat_hit or _bulb_anticipated(eid)
+            flash_on = bulb_beat or (beat_window if live_audio else (step_idx % 2 == 0))
+            hue = (base_hue + (180.0 if (not flash_on and i % 2 == 1) else 0.0)) % 360.0
+            hs = _max_chroma_hs(0.72 if flash_on else 0.52, hue, 0.37)
+            b = int(round(100 * scale)) if flash_on else 1
+            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
+        interval = max(min_bulb_interval, min(0.40, 0.20 / speed))
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "bass_reactor":
+        # Visceral low-end slam (5% -> 100% on kick), harmonic mid sweep, and crisp high-hat sparkles.
+        for i, eid in enumerate(entity_ids):
+            role = plan.roles.get(eid, "bass_punch")
+            bulb_beat = beat_hit or _bulb_anticipated(eid)
+            if role in ("lead_strobe", "bass_punch"):
+                hue = (oklch_palette[beat_in_bar % len(oklch_palette)][2] + (180.0 if downbeat_hit else 0.0)) % 360.0
+                hs = _max_chroma_hs(0.68, hue, 0.37)
+                drive = max(bass * 1.25, onset * 1.15, 1.0 if bulb_beat else 0.0)
+                b = int(round((5 + 95 * min(1.0, drive)) * scale))
+                trans = 0.0
+            elif role == "sparkle_high":
+                spark = high > 0.42 or onset > 0.45 or bulb_beat
+                hs = _max_chroma_hs(0.76, (188.0 + high * 75.0) % 360.0, 0.36)
+                b = int(round((100 if spark else 6) * scale))
+                trans = 0.0
+            else:
+                hue = (dom_chroma * 30.0 + mid * 95.0 + i * 35.0) % 360.0
+                hs = _max_chroma_hs(0.68, hue, 0.35)
+                b = int(round((18 + 80 * min(1.0, max(bass * 0.45, mid * 1.1))) * scale))
+                trans = 0.15 if bulb_beat else 0.25
+            targets.append(LightTarget(eid, hs, max(3, b), trans, True))
+        interval = max(min_bulb_interval, 0.18 / speed)
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect in ("color_chase", "color_waves", "spatial_chase"):
+        # True Beta-motion traveling luminance crest + full OKLCH rainbow sweep.
+        trans = max(0.25, min(1.1, (40.0 / max(60.0, bpm)) / speed))
+        for i, node in enumerate(canvas.nodes):
+            pos = (node.x * 0.7 + node.y * 0.3 + bar_phase + (0.15 if beat_hit else 0.0)) % 1.0
             idx_a = int(math.floor(pos * len(oklch_palette))) % len(oklch_palette)
             idx_b = (idx_a + 1) % len(oklch_palette)
-            frac = (pos * len(oklch_palette)) % 1.0
-            col = interpolate_oklch(oklch_palette[idx_a], oklch_palette[idx_b], frac)
-            hs = oklch_to_hs(*col)
-            b = perceptual_brightness_pct(0.88 * scale, min_pct=10, max_pct=100)
+            col = interpolate_oklch(oklch_palette[idx_a], oklch_palette[idx_b], (pos * len(oklch_palette)) % 1.0)
+            crest = 0.5 + 0.5 * math.sin((pos * math.tau) - beat_phase * math.tau * 0.25)
+            hs = _max_chroma_hs(0.70, col[2], 0.37)
+            b = perceptual_brightness_pct((0.14 + 0.86 * (crest ** 1.3)) * scale, min_pct=12, max_pct=100)
             targets.append(LightTarget(node.entity_id, hs, b, round(trans, 1), False))
-        sleep_s = round(max(0.25, trans * 0.8), 2)
+        sleep_s = round(max(0.20, trans * 0.75), 2)
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
     if effect in ("aurora_borealis", "aurora", "ambient_flow", "chill"):
         aurora_cols = (
-            [hs_to_oklch(h, s, v=0.85) for h, s in PALETTE_PRESETS["aurora"]]
+            [hs_to_oklch(h, s, v=0.88) for h, s in PALETTE_PRESETS["aurora"]]
             if palette_name == "ai_auto" and effect in ("aurora_borealis", "aurora")
             else oklch_palette
         )
-        energy = audio.energy if live_audio and audio is not None else 0.45
-        silent = bool(audio.is_silent) if live_audio and audio is not None else False
-        trans = max(0.8, min(3.0, 2.0 / speed))
+        trans = max(0.6, min(2.4, (1.2 if effect == "aurora_borealis" else 1.8) / speed))
         for i, node in enumerate(canvas.nodes):
-            wave = 0.5 + 0.5 * math.sin((bar_phase * math.tau) + node.x * 2.2 + i * PHI)
+            wave = 0.5 + 0.5 * math.sin((bar_phase * math.tau) + node.x * 2.4 + i * PHI)
             c1 = aurora_cols[i % len(aurora_cols)]
             c2 = aurora_cols[(i + 1) % len(aurora_cols)]
             l_val, c_val, h_val = interpolate_oklch(c1, c2, wave)
-            hs = oklch_to_hs(l_val, c_val, h_val)
-            b_norm = (0.14 if silent else (0.35 + 0.45 * energy + 0.2 * wave)) * scale
-            b = perceptual_brightness_pct(b_norm, min_pct=6, max_pct=100)
+            hs = oklch_to_hs(l_val, max(c_val, 0.22), h_val)
+            b_norm = (0.28 + 0.48 * energy + 0.24 * wave) * scale
+            b = perceptual_brightness_pct(b_norm, min_pct=8, max_pct=96)
             targets.append(LightTarget(node.entity_id, hs, b, round(trans, 1), False))
-        sleep_s = round(max(0.5, trans * 0.75), 2)
+        sleep_s = round(max(0.45, trans * 0.72), 2)
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
     if effect == "harmonic_flow":
-        chroma_hue = ((audio.dominant_chroma * 30.0) if live_audio and audio is not None else (bar_phase * 360.0)) % 360.0
-        harm_chg = audio.harmonic_change if live_audio and audio is not None else 0.3
-        energy = audio.energy if live_audio and audio is not None else 0.55
-        trans = max(0.6, min(2.0, 1.1 / speed))
+        # Scriabin/Newton synesthetic pitch-class wheel with dramatic chord-change luminance surges.
+        chroma_hue = ((dom_chroma * 30.0) if live_audio and audio is not None else (bar_phase * 360.0)) % 360.0
+        trans = 0.15 if harm_chg > 0.32 or beat_hit else max(0.35, min(1.3, 0.85 / speed))
         for i, node in enumerate(canvas.nodes):
-            base = oklch_palette[i % len(oklch_palette)]
-            target = (0.68, 0.20, (chroma_hue + node.x * 45.0 + node.y * 30.0) % 360.0)
-            col = interpolate_oklch(base, target, min(1.0, 0.35 + harm_chg * 0.65))
-            hs = oklch_to_hs(*col)
-            b = perceptual_brightness_pct((0.35 + 0.6 * energy) * scale, min_pct=10, max_pct=100)
+            target_h = (chroma_hue + node.x * 55.0 + node.y * 35.0 + (180.0 if harm_chg > 0.40 and i % 2 == 1 else 0.0)) % 360.0
+            hs = _max_chroma_hs(0.70, target_h, 0.37)
+            swell = 0.5 + 0.5 * math.sin(beat_phase * math.tau + i * 0.9)
+            b = perceptual_brightness_pct((0.18 + 0.52 * energy + 0.30 * max(swell, harm_chg)) * scale, min_pct=12, max_pct=100)
             targets.append(LightTarget(node.entity_id, hs, b, round(trans, 1), False))
-        sleep_s = round(trans * 0.7, 2)
-        return (targets, sleep_s, round(1.0 / max(0.2, sleep_s), 1))
+        sleep_s = round(max(0.22, trans * 0.7), 2)
+        return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
     if effect in ("jazz_lounge", "classical"):
-        trans = 1.6 if effect == "jazz_lounge" else 2.2
-        loud = audio.loudness if live_audio and audio is not None else 0.5
-        centroid = audio.spectral_centroid if live_audio and audio is not None else 0.35
-        base_cols = [(0.65, 0.14, 38.0), (0.62, 0.12, 240.0), (0.68, 0.15, 25.0), (0.60, 0.16, 285.0)]
+        trans = 1.4 if effect == "jazz_lounge" else 1.9
+        loud = audio.loudness if live_audio and audio is not None else 0.55
+        base_cols = [(0.66, 0.22, 34.0), (0.62, 0.24, 248.0), (0.68, 0.22, 22.0), (0.60, 0.24, 290.0)]
         for i, node in enumerate(canvas.nodes):
             c1 = base_cols[i % len(base_cols)]
             c2 = base_cols[(i + 1) % len(base_cols)]
-            u = (0.5 + 0.5 * math.sin(bar_phase * math.tau + node.x * 1.5 + centroid * 2.0))
+            u = 0.5 + 0.5 * math.sin(bar_phase * math.tau + node.x * 1.7 + centroid * 2.4)
             hs = oklch_to_hs(*interpolate_oklch(c1, c2, u))
-            b = perceptual_brightness_pct((0.25 + 0.55 * loud) * scale, min_pct=8, max_pct=92)
+            b = perceptual_brightness_pct((0.20 + 0.65 * loud + 0.15 * harm_chg) * scale, min_pct=8, max_pct=94)
             targets.append(LightTarget(node.entity_id, hs, b, round(trans / speed, 1), False))
-        sleep_s = round(max(0.6, (trans / speed) * 0.75), 2)
+        sleep_s = round(max(0.5, (trans / speed) * 0.72), 2)
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
     if effect == "immersive_room":
-        energy = audio.energy if live_audio and audio is not None else 0.6
-        sec_chg = audio.section_change if live_audio and audio is not None else 0.2
-        trans = max(0.5, min(1.8, (0.9 + sec_chg * 0.6) / speed))
+        # Concentric beat shockwaves expanding radially outward from room center (0.5, 0.5).
+        shock = beat_phase
+        trans = 0.15 if beat_hit else 0.35
         for i, node in enumerate(canvas.nodes):
-            radial = math.hypot(node.x - 0.5, node.y - 0.5)
-            idx = int(math.floor((bar_phase + radial + sec_chg) * len(oklch_palette))) % len(oklch_palette)
-            nxt = (idx + 1) % len(oklch_palette)
-            col = interpolate_oklch(oklch_palette[idx], oklch_palette[nxt], beat_phase)
-            hs = oklch_to_hs(*col)
-            b = perceptual_brightness_pct((0.35 + 0.65 * energy) * scale, min_pct=12, max_pct=100)
-            targets.append(LightTarget(node.entity_id, hs, b, round(trans, 1), False))
-        sleep_s = round(max(0.3, trans * 0.7), 2)
+            radial = math.hypot(node.x - 0.5, node.y - 0.5) * 1.414
+            ring_wave = 0.5 + 0.5 * math.cos((radial - shock) * math.tau)
+            hue = (oklch_palette[beat_in_bar % len(oklch_palette)][2] + radial * 150.0 + bar_phase * 90.0) % 360.0
+            hs = _max_chroma_hs(0.70, hue, 0.37)
+            b = perceptual_brightness_pct((0.18 + 0.82 * max(ring_wave, 0.9 if beat_hit else 0.0) * (0.55 + 0.45 * energy)) * scale, min_pct=12, max_pct=100)
+            targets.append(LightTarget(node.entity_id, hs, b, trans, True if beat_hit else False))
+        sleep_s = round(max(0.18, 0.28 / speed), 2)
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
-    if effect in ("cyberpunk_overdrive", "electronic"):
-        neon = PALETTE_PRESETS["cyberpunk"] if palette_name == "ai_auto" else colors
-        pulse = audio.beat if live_audio and audio is not None else (beat_phase < 0.25)
+    if effect == "cyberpunk_overdrive":
+        # Hard-edged architectural zone split (Neon Magenta / Laser Cyan / UV) with crisp beat swaps.
+        cyber = PALETTE_PRESETS["cyberpunk"] if palette_name == "ai_auto" else colors
+        swap = (beat_in_bar + (1 if beat_hit else 0)) % 2
+        for i, node in enumerate(canvas.nodes):
+            zone_bit = ((i + swap) % 3)
+            base_h = cyber[zone_bit % len(cyber)][0]
+            hs = _max_chroma_hs(0.68, base_h, 0.37)
+            hot = ((i + beat_in_bar) % 2 == 0) or beat_hit
+            b = int(round((100 if hot else 8) * scale))
+            targets.append(LightTarget(node.entity_id, hs, max(4, b), 0.05 if beat_hit else 0.18, True))
+        interval = max(min_bulb_interval, 0.20 / speed)
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "electronic":
+        # Four-on-the-floor sidechain pump: sharp beat attack + elastic swell + acid chord snaps per beat.
+        sidechain = (1.0 - beat_phase) ** 2.2 if live_audio else (1.0 if step_idx % 2 == 0 else 0.22)
+        acid_palette = (318.0, 185.0, 92.0, 265.0)
         for i, eid in enumerate(entity_ids):
-            role = plan.roles.get(eid, "color_wave")
-            if role == "lead_strobe":
-                hs = neon[(beat_in_bar + i) % len(neon)]
-                b = 100 if (pulse or (step_idx % 2 == 0)) else 12
-                trans = 0.0
-            elif role == "sparkle_high":
-                hs = neon[(beat_in_bar + 2) % len(neon)]
-                b = 100 if ((step_idx + i) % 3 == 0) else 24
-                trans = 0.0
-            else:
-                hs = neon[(beat_in_bar + i) % len(neon)]
-                b = 86
-                trans = 0.2
-            targets.append(LightTarget(eid, hs, max(1, int(round(b * scale))), trans, True))
-        interval = max(min_bulb_interval, 0.24 / speed)
+            h_src = acid_palette[(beat_in_bar + i) % 4] if palette_name == "ai_auto" else colors[(beat_in_bar + i) % len(colors)][0]
+            hs = _max_chroma_hs(0.71, h_src, 0.37)
+            b_lvl = 10 + 90 * min(1.0, max(sidechain, 1.0 if beat_hit else 0.0))
+            targets.append(LightTarget(eid, hs, max(6, int(round(b_lvl * scale))), 0.0 if beat_hit else 0.15, True))
+        interval = max(min_bulb_interval, 0.18 / speed)
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "inferno_ember":
+        # Deep ember crimson (8%) exploding into bass-fanned incandescent white-gold (100%) on kicks.
         for i, eid in enumerate(entity_ids):
-            t_p = elapsed_sec * 2.8 * speed + i * PHI * 2.0
-            flicker = 0.5 + 0.32 * math.sin(t_p) + 0.18 * math.cos(t_p * 2.3 + i)
-            hue = 6.0 + 30.0 * max(0.0, min(1.0, flicker))
-            b = int(round((32 + 68 * max(0.0, min(1.0, flicker))) * scale))
-            targets.append(LightTarget(eid, (round(hue, 1), 98.0), max(12, b), 0.22, True))
-        interval = max(min_bulb_interval, 0.28 / speed)
+            t_p = elapsed_sec * 3.1 * speed + i * PHI * 2.0
+            flicker = 0.45 + 0.35 * math.sin(t_p) + 0.20 * math.cos(t_p * 2.3 + i)
+            burst = max(flicker, min(1.0, bass * 1.2), 1.0 if beat_hit else 0.0)
+            hue = 4.0 + 40.0 * max(0.0, min(1.0, burst))
+            sat = max(62.0, 100.0 - 34.0 * max(0.0, burst - 0.72) / 0.28)
+            b = int(round((8 + 92 * max(0.0, min(1.0, burst))) * scale))
+            targets.append(LightTarget(eid, (round(hue, 1), round(sat, 1)), max(6, b), 0.1 if beat_hit else 0.22, True))
+        interval = max(min_bulb_interval, 0.20 / speed)
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect in ("cinema_ambient", "cinematic_ambient"):
         for i, eid in enumerate(entity_ids):
-            hs = (228.0, 82.0) if (i % 2 == 0) else (28.0, 75.0)
+            hs = (228.0, 84.0) if (i % 2 == 0) else (28.0, 78.0)
             b = 12 if (i % 2 == 0) else 18
             targets.append(LightTarget(eid, hs, b, 3.0, False))
         return (targets, 4.0, 0.25)
 
     if effect == "custom_choreography":
-        trans = max(0.4, min(1.5, 0.8 / speed))
+        trans = max(0.25, min(1.2, 0.65 / speed))
         for i, node in enumerate(canvas.nodes):
             u = ((i / float(max(1, n))) + bar_phase) % 1.0
             idx = int(u * len(oklch_palette)) % len(oklch_palette)
             nxt = (idx + 1) % len(oklch_palette)
             col = interpolate_oklch(oklch_palette[idx], oklch_palette[nxt], (u * len(oklch_palette)) % 1.0)
-            b = perceptual_brightness_pct((0.45 + 0.45 * (1.0 - beat_phase)) * scale, min_pct=10, max_pct=100)
-            targets.append(LightTarget(node.entity_id, oklch_to_hs(*col), b, round(trans, 1), False))
-        sleep_s = round(max(0.3, trans * 0.75), 2)
+            hs = _max_chroma_hs(0.70, col[2], 0.37)
+            b = perceptual_brightness_pct((0.22 + 0.78 * max(1.0 - beat_phase, onset)) * scale, min_pct=10, max_pct=100)
+            targets.append(LightTarget(node.entity_id, hs, b, round(trans, 1), False))
+        sleep_s = round(max(0.22, trans * 0.72), 2)
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
-    # concert_drop: 16-beat musical buildup -> 1-beat dramatic dip -> synchronized drop!
+    # concert_drop: musical bar tension ramp -> beat 3 dark 4% blackout dip -> downbeat supernova burst!
     beat_16 = ((beat_in_bar + (step_idx // 4) * 4) % 16) if live_audio else (step_idx % 16)
-    if beat_16 == 15:
+    drop_dip = (live_audio and beat_in_bar == 3 and beat_phase > 0.55) or (beat_16 == 15)
+    drop_hit = downbeat_hit or (beat_16 in (0, 1))
+    if drop_dip:
         for eid in entity_ids:
-            targets.append(LightTarget(eid, colors[0], 1, 0.0, True))
-        interval = max(min_bulb_interval, 0.32 / speed)
+            targets.append(LightTarget(eid, _max_chroma_hs(0.45, oklch_palette[0][2], 0.35), 4, 0.0, True))
+        interval = max(min_bulb_interval, 0.22 / speed)
         return (targets, interval, round(1.0 / interval, 1))
-    if beat_16 in (0, 1, 2, 3):
+    if drop_hit:
         for i, eid in enumerate(entity_ids):
-            hs = colors[(i + beat_16) % len(colors)]
-            b = int(round((100 if (beat_16 + i) % 2 == 0 else 25) * scale))
-            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        interval = max(min_bulb_interval, 0.24 / speed)
+            hs = _max_chroma_hs(0.74, (oklch_palette[i % len(oklch_palette)][2] + i * 35.0) % 360.0, 0.37)
+            b = int(round((100 if (beat_in_bar + i) % 2 == 0 or downbeat_hit else 30) * scale))
+            targets.append(LightTarget(eid, hs, max(8, b), 0.0, True))
+        interval = max(min_bulb_interval, 0.18 / speed)
         return (targets, interval, round(1.0 / interval, 1))
-    ramp = 35 + int(60 * ((beat_16 - 3) / 11.0))
+    ramp = 28 + int(65 * ((beat_in_bar + beat_phase) / 3.0))
     for i, eid in enumerate(entity_ids):
-        hs = colors[(i + beat_16) % len(colors)]
-        targets.append(LightTarget(eid, hs, max(10, int(round(ramp * scale))), 0.25, True))
-    interval = max(min_bulb_interval, (0.45 - 0.015 * beat_16) / speed)
+        hs = _max_chroma_hs(0.68, (oklch_palette[(i + beat_in_bar) % len(oklch_palette)][2] + energy * 25.0) % 360.0, 0.36)
+        targets.append(LightTarget(eid, hs, max(10, min(95, int(round(ramp * scale)))), 0.2, True))
+    interval = max(min_bulb_interval, 0.22 / speed)
     return (targets, interval, round(1.0 / interval, 1))
