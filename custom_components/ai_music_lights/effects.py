@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from typing import TYPE_CHECKING
 
@@ -218,6 +218,7 @@ def compute_choreography_tick(
     step_idx: int,
     elapsed_sec: float,
     intensity_pct: float = 95.0,
+    contrast_pct: float = 100.0,
     speed_mult: float = 1.0,
     min_bulb_interval: float = 0.22,
     lead_times: dict[str, float] | None = None,
@@ -227,7 +228,7 @@ def compute_choreography_tick(
     """Compute per-bulb targets and optimal next sleep interval via LumenRender."""
     from .lumen_render import render_musical_scene
 
-    return render_musical_scene(
+    targets, interval, hz = render_musical_scene(
         entity_ids,
         effect_mode,
         palette_name,
@@ -242,3 +243,14 @@ def compute_choreography_tick(
         lead_times=lead_times,
         room_ids=room_ids,
     )
+    contrast = max(0.0, min(1.5, contrast_pct / 100.0))
+    if contrast == 1.0 or (audio is not None and audio.is_silent):
+        return targets, interval, hz
+    ceiling = max(10, min(100, round(intensity_pct)))
+    midpoint = ceiling / 2
+    return [
+        replace(target, brightness_pct=max(1, min(ceiling, round(
+            midpoint + (target.brightness_pct - midpoint) * contrast
+        ))))
+        for target in targets
+    ], interval, hz

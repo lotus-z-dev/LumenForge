@@ -7,7 +7,7 @@ from functools import lru_cache
 import math
 from typing import TYPE_CHECKING
 
-from .const import EFFECTS, PALETTE_PRESETS, SHOW_EFFECTS, canonical_effect
+from .const import EFFECTS, PALETTE_PRESETS, canonical_effect
 from .effects import AudioFrame, ChoreographyPlan, LightTarget, room_group_of
 
 if TYPE_CHECKING:
@@ -339,7 +339,7 @@ def _render_show(
         }
 
     if effect == "chromatic_counterpoint":
-        # An even/odd split answers a change in harmony at stable room luminance.
+        # Two color voices alternate emphasis as the musical phrase develops.
         harmony = audio.dominant_chroma if audio and audio.confidence >= 0.35 else 0
         phrase = int(elapsed / max(1.2, beat_sec * 8.0 / speed))
         palette = _perceptual_palette(colors)
@@ -347,38 +347,53 @@ def _render_show(
         right = (left[0], left[1], (left[2] + 155.0) % 360.0)
         voices = (oklch_to_hs(*left), oklch_to_hs(*right))
         cadence = max(interval_floor, min(0.65, beat_sec))
+        swell = 0.5 + 0.5 * math.cos(elapsed * speed / (4.0 * beat_sec) * math.tau)
         return [
             LightTarget(node.entity_id, voices[(lane_by_entity[node.entity_id] + phrase) % 2],
-                        max(4, int(58 * intensity)), 1.0, False)
+                        max(4, int((31 + 46 * (
+                            swell if (lane_by_entity[node.entity_id] + phrase) % 2 == 0 else 1.0 - swell
+                        )) * intensity)), 1.0, False)
             for node in nodes
         ], cadence, round(1.0 / cadence, 1)
 
     cadence = max(interval_floor, min(0.26, beat_sec / 3.0))
     if effect == "room_relay":
-        # One pool hands the lead to the next. Only the entering and departing lanes change level.
         cue_period = max(0.34, beat_sec / speed)
         cue = int(elapsed / cue_period)
         lane_count = max(lane_by_entity.values()) + 1
         active = cue % lane_count
-        targets = [
-            LightTarget(node.entity_id, colors[lane_by_entity[node.entity_id] % len(colors)],
-                        max(3, int((84 if lane_by_entity[node.entity_id] == active else 16) * intensity)),
-                        min(0.5, cue_period * 0.62), False)
-            for node in nodes
-        ]
+        palette_shift = cue // lane_count
+        targets = []
+        for node in nodes:
+            lane = lane_by_entity[node.entity_id]
+            if lane_count == 1:
+                level = (82, 55, 29, 55)[cue % 4]
+            else:
+                level = 82 if lane == active else 23
+            hs = colors[(lane + palette_shift) % len(colors)]
+            targets.append(LightTarget(
+                node.entity_id, hs, max(3, int(level * intensity)),
+                max(0.3, min(0.65, cue_period * 0.8)), False,
+            ))
         return targets, cadence, round(1.0 / cadence, 1)
 
-    # Separate percussion voices. Low-frequency hits and offbeat detail use different lights.
-    bass_hit = bool(audio and audio.bass >= 0.38 and (audio.beat or audio.onset_strength >= 0.45))
-    bass_hit = bass_hit or (phase < 0.22 and (audio is None or audio.bass >= 0.38))
-    high_hit = 0.46 <= phase < 0.77 and (audio is None or audio.high >= 0.18)
+    # Use the whole half-beat so sparse hardware sampling can see each voice.
+    # A quiet frequency band softens its accents without freezing the effect.
+    first_half = phase < 0.5
+    phrase = int(elapsed / max(1.0, 4.0 * beat_sec / speed))
+    bass_strength = 0.65 if audio is None else min(1.0, max(0.0, audio.bass))
+    high_strength = 0.55 if audio is None else min(1.0, max(0.0, audio.high))
     targets = []
     for index, node in enumerate(nodes):
         low_voice = index % 2 == 0
-        accent = bass_hit if low_voice else high_hit
-        level = (87 if beat_in_bar == 0 else 72) if accent and low_voice else (62 if accent else 21)
-        targets.append(LightTarget(node.entity_id, colors[index % len(colors)],
-                                  max(3, int(level * intensity)), 0.22 if accent else 0.4, False))
+        accent = first_half == low_voice
+        strength = bass_strength if low_voice else high_strength
+        level = 52 + 37 * strength if accent else 19 + 13 * strength
+        if accent and low_voice and beat_in_bar == 0:
+            level += 7
+        hs = colors[(index + phrase + (1 if accent else 0)) % len(colors)]
+        targets.append(LightTarget(node.entity_id, hs, max(3, int(level * intensity)),
+                                  max(0.3, min(0.55, beat_sec * 0.7)), False))
     return targets, cadence, round(1.0 / cadence, 1)
 
 
@@ -466,7 +481,9 @@ def render_musical_scene(
         if live_audio
         else (clock_snap.bpm if clock_snap and clock_snap.is_synced else plan.bpm)
     )
-    if effect in SHOW_EFFECTS and effect != "cinema_ambient" and not (audio and audio.is_silent):
+    if effect in ("color_tide", "room_relay", "drum_section", "chromatic_counterpoint") and not (
+        audio and audio.is_silent
+    ):
         return _render_show(effect, nodes, colors, audio, clock_snap, elapsed_sec,
                             bpm, speed, scale, min_bulb_interval, use_rooms=room_ids is not None)
     beat_phase = (
@@ -649,14 +666,15 @@ def render_musical_scene(
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "hypnagogic_ganzfeld":
-        # Safe Hypnagogic Ganzfeld + Kluver Log-Polar Spiral + Binaural Optical Beat (sub-2 Hz smooth breathing).
+        # A moving point of focus travels around the room. Brightness swells
+        # and releases on a slower cycle than the rotation of the palette.
         hyp_cols = (
-            [hs_to_oklch(h, s, v=0.88) for h, s in PALETTE_PRESETS["hypnagogic_aura"]]
+            _perceptual_palette(PALETTE_PRESETS["hypnagogic_aura"])
             if palette_name == "ai_auto"
             else oklch_palette
         )
-        trans = round(max(0.25, min(0.55, 0.36 / max(0.7, speed * 0.85))), 1)
-        beat_surge = 90.0 if beat_hit else (45.0 if downbeat_hit else 0.0)
+        cadence = max(min_bulb_interval, 0.65)
+        drift = (int(elapsed_sec / cadence) + 1) * cadence * speed
         for i, node in enumerate(nodes):
             dx = node.x - 0.5
             dy = node.y - 0.5
@@ -666,23 +684,17 @@ def render_musical_scene(
             else:
                 r = math.hypot(dx, dy)
                 theta = math.atan2(dy, dx) % math.tau
-            kluver_phase = (
-                math.log(r + 0.18) * 3.8
-                + theta * 1.5
-                - (bar_phase * math.tau * 2.0)
-                - elapsed_sec * 0.6 * speed
-            )
-            freq_ratio = 1.0 if (i % 2 == 0) else PHI
-            optical_beat = 0.5 + 0.5 * math.sin((bar_phase * math.tau * freq_ratio) + kluver_phase * 0.5)
-            pal_pos = ((kluver_phase / math.tau) % 1.0) * len(hyp_cols)
+            spiral = math.log(r + 0.18) * 0.9 + theta - drift * 0.52
+            focus = (0.5 + 0.5 * math.cos(spiral)) ** 2
+            breath = 0.5 + 0.5 * math.sin(drift * 0.77)
+            pal_pos = (spiral / math.tau % 1.0) * len(hyp_cols)
             idx_a = int(math.floor(pal_pos)) % len(hyp_cols)
             idx_b = (idx_a + 1) % len(hyp_cols)
             c_mix = interpolate_oklch(hyp_cols[idx_a], hyp_cols[idx_b], pal_pos % 1.0)
-            hs = _max_chroma_hs(0.68, (c_mix[2] + beat_surge + dom_chroma * 10.0) % 360.0, 0.37)
-            b = perceptual_brightness_pct((0.38 + 0.42 * optical_beat + 0.14 * energy) * scale, min_pct=18, max_pct=96)
-            targets.append(LightTarget(node.entity_id, hs, b, trans, False))
-        sleep_s = round(max(0.22, trans * 0.72), 2)
-        return (targets, sleep_s, round(1.0 / sleep_s, 1))
+            hs = oklch_to_hs(*c_mix)
+            level = 13 + 46 * focus + 33 * breath + 8 * energy
+            targets.append(LightTarget(node.entity_id, hs, max(2, round(level * scale)), cadence, False))
+        return targets, cadence, round(1.0 / cadence, 1)
 
     if effect == "spatial_strobe":
         # Kinetic beat-locked Phi-phenomenon jumper with vivid 180 deg opponent twin and 3% dark troughs.

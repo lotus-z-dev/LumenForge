@@ -29,6 +29,7 @@ async def async_setup_entry(
     runtime: AiMusicLightsRuntime = hass.data[DOMAIN]["runtime"]
     async_add_entities([
         AiMusicLightsIntensityNumber(runtime, entry.entry_id),
+        AiMusicLightsContrastNumber(runtime, entry.entry_id),
         AiMusicLightsSpeedNumber(runtime, entry.entry_id),
         AiMusicLightsBudgetNumber(runtime, entry.entry_id),
         AiMusicLightsSyncOffsetNumber(runtime, entry.entry_id),
@@ -74,6 +75,26 @@ class AiMusicLightsIntensityNumber(_BaseNumber):
     async def async_set_native_value(self, value: float) -> None:
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_intensity(value)
+
+
+class AiMusicLightsContrastNumber(_BaseNumber):
+    """Control how far the animation moves above and below its base brightness."""
+
+    _attr_name = "Effect Contrast"
+    _attr_unique_id = "ai_music_lights_effect_contrast"
+    _attr_icon = "mdi:contrast-circle"
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = 150.0
+    _attr_native_step = 5.0
+    _attr_native_unit_of_measurement = "%"
+
+    @property
+    def native_value(self) -> float:
+        return self._runtime.contrast_pct
+
+    async def async_set_native_value(self, value: float) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        self._runtime.set_contrast(value)
 
 
 class AiMusicLightsSpeedNumber(_BaseNumber):

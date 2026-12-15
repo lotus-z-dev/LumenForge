@@ -15,7 +15,15 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.4.1` sur `main`.
+- **Version de travail** `3.4.2` sur `main`.
+
+## Effets et panneau LumenStudio v3.4.2
+
+- **PASS local.** Le catalogue expose la Spirale hypnotique dans Home Assistant et LumenStudio. L’effet anime un point de focus et la luminosité par des fondus. Le Relais change de couleur et de niveau même si toutes les ampoules sont dans une seule pièce. Les Percussions utilisent des demi-temps complets, avec une amplitude modulée par l’audio. Le Contrepoint alterne aussi la luminosité. Auto bénéficie des mêmes corrections selon le mode choisi.
+- **PASS local.** Panneau Effets avec palette, luminosité, vitesse et contraste lumineux. La carte et le worklet portent le numéro de version 3.4.2. Les commandes Matter natives suivantes passent par Home Assistant après un refus ou un délai dépassé, avec réessai natif après cinq minutes. Les avertissements de délai affichent maintenant le type d’exception si le message est vide.
+- **PASS revue de sécurité séparée.** Le nouveau réglage valide les valeurs finies, demande la même autorisation admin active, passe dans l’ordonnanceur avec les protections existantes et conserve la priorité des alertes. La source et les droits audio n’ont pas été modifiés. Les relectures sur refus ou délai ne réexpédient pas le même ordre par un deuxième chemin. Audit local du code et tests simulés, sans essai matériel.
+- **Journaux sur nixcenter.** Home Assistant actif, dernier démarrage observé à 18 h 16 EST. Sur la dernière heure échantillonnée, 1 317 refus Matter natifs, surtout avant ce démarrage. Depuis le démarrage, aucun refus explicite du même type dans l’échantillon, mais 26 ouvertures de circuit avec exception sans message au dernier relevé. Le défaut physique sous-jacent reste UNKNOWN. Avertissements NIX-SOC et autres entrées suivis dans `~/IA-DATA/nix-soc/CONTEXTE.md`.
+- **En attente.** Maître déploie depuis `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` sur crostini-brya. Après redémarrage, comparer plusieurs cycles de couleur et de luminosité avec une seule pièce et un Cast depuis le téléphone. Vérifier le panneau, les délais Matter et la publication GitHub.
 
 ## Panne Cast et rejet Matter (15 décembre 2026)
 

@@ -46,6 +46,13 @@ LumenForge listens to music **100% locally in your browser or Linux computer RAM
 
 ## 4. Every Setting Explained Simply
 
+Use LumenStudio’s **Effects** tab to choose a show, palette, brightness, brightness
+contrast, and speed. Brightness sets the output scale. Contrast changes the distance
+between dim and bright moments. At zero contrast, colors can still move at a steady
+level. **Hypnotic Spiral** uses a slowly moving focus and breathing fades.
+**Room Relay** cycles each Home Assistant room and uses synchronized color and level
+changes when all lights share a room. **Drum Section** alternates percussion accents.
+
 | Setting | What It Does | Why It Exists | Recommended Default | When to Change | Consequences If Extreme | How to Reset |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Master Switch (`Start / Stop`)** | Turns music lighting on or off cleanly. | Lets you freeze animations anytime without removing the integration. | `On` when listening | Turn `Off` for normal room lighting. | Turning `Off` restores your previous light scene (unless preempted by security alert). | Toggle back `On`. |

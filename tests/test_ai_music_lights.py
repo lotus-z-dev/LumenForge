@@ -171,6 +171,7 @@ from ai_music_lights.director import (  # noqa: E402
     sanitize_metadata,
 )
 from ai_music_lights.effects import (  # noqa: E402
+    ChoreographyPlan,
     AudioFrame,
     classify_track_deterministic,
     compute_choreography_tick,
@@ -1339,13 +1340,15 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
         relay_next = render("room_relay", 60.0 / plan.bpm + 0.01)
         self.assertEqual(sum(a.brightness_pct != b.brightness_pct for a, b in zip(relay, relay_next)), 2)
         self.assertEqual([lamp.hs_color for lamp in relay], [lamp.hs_color for lamp in relay_next])
+        self.assertNotEqual(endpoint(relay), endpoint(render("room_relay", 4 * 60.0 / plan.bpm + 0.01)))
 
         bass = render("drum_section", 0.0)
         treble = render("drum_section", 30.0 / plan.bpm)
         self.assertGreater(bass[0].brightness_pct, bass[1].brightness_pct)
         self.assertGreater(treble[1].brightness_pct, treble[0].brightness_pct)
+        self.assertNotEqual(bass[0].hs_color, treble[0].hs_color)
         counterpoint = render("chromatic_counterpoint", 0.0)
-        self.assertEqual(len({lamp.brightness_pct for lamp in counterpoint}), 1)
+        self.assertGreater(len({lamp.brightness_pct for lamp in counterpoint}), 1)
         self.assertEqual(len({lamp.hs_color for lamp in counterpoint}), 2)
 
     def test_room_relay_uses_assigned_rooms_and_groups_a_single_room(self) -> None:
@@ -1371,7 +1374,42 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
         unassigned_levels = levels(rooms, 120.0 / plan.bpm + 0.01)
         self.assertGreater(unassigned_levels[3], unassigned_levels[1])
         self.assertEqual(len(set(levels(dict.fromkeys(lights, "entry")))), 1)
+        self.assertNotEqual(
+            levels(dict.fromkeys(lights, "entry")), levels(dict.fromkeys(lights, "entry"), 1.2)
+        )
         self.assertEqual(len(set(levels({})[:2])), 2)
+
+    def test_effects_keep_moving_with_one_cast_lamp_and_no_audio_frames(self) -> None:
+        lamp = ["light.one"]
+        plan = ChoreographyPlan(((190, 80), (45, 90), (280, 90)), "room_relay", 120, 0.5, "test", {}, "test")
+        for effect in ("ai_director", "room_relay", "drum_section", "hypnagogic_ganzfeld"):
+            with self.subTest(effect=effect):
+                samples = [
+                    compute_choreography_tick(
+                        lamp, effect, "ai_auto", plan, None, step_idx=i, elapsed_sec=i * 0.3,
+                        room_ids={"light.one": "room"},
+                    )[0][0]
+                    for i in range(28)
+                ]
+                self.assertGreater(len({sample.hs_color for sample in samples}), 2)
+                levels = [sample.brightness_pct for sample in samples]
+                self.assertGreater(max(levels) - min(levels), 18)
+
+    def test_contrast_slider_changes_brightness_range_without_changing_color(self) -> None:
+        lamp = ["light.one"]
+        plan = ChoreographyPlan(((190, 80), (45, 90)), "room_relay", 120, 0.5, "test", {}, "test")
+        def sample(contrast):
+            return [
+                compute_choreography_tick(
+                    lamp, "room_relay", "ai_auto", plan, None, step_idx=i, elapsed_sec=i * 0.5,
+                    contrast_pct=contrast,
+                )[0][0]
+                for i in range(8)
+            ]
+        low, high = sample(0), sample(150)
+        self.assertEqual([target.hs_color for target in low], [target.hs_color for target in high])
+        self.assertEqual(len({target.brightness_pct for target in low}), 1)
+        self.assertGreater(len({target.brightness_pct for target in high}), 2)
 
     def test_photosensitive_guard_cannot_be_bypassed_by_new_effects(self) -> None:
         guard = PhotosensitiveGuard(max_flash_hz=2.5)
@@ -1817,6 +1855,11 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bridge.is_native_ready_for(first))
             self.assertTrue(bridge.is_native_ready_for(second))
             rpc.assert_awaited_once()
+            rpc.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                await bridge.async_send_commands(second, [build_level_command(60, 0.1)])
+            self.assertFalse(bridge.is_native_ready_for(second))
+            self.assertEqual(rpc.await_count, 2)
 
     async def test_matter_native_pong_multiplex_and_instant_disconnect_on_dead_socket(self) -> None:
         pong_received = asyncio.Event()

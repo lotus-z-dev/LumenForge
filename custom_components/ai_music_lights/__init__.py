@@ -145,6 +145,7 @@ class AiMusicLightsRuntime:
         self.effect_mode = "ai_director"
         self.palette_name = "ai_auto"
         self.intensity_pct = 95.0
+        self.contrast_pct = 100.0
         self.speed_mult = 1.0
         self.matter_budget = float(
             max(MIN_MATTER_BUDGET, min(MAX_MATTER_BUDGET, int(cfg.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET))))
@@ -655,6 +656,15 @@ class AiMusicLightsRuntime:
         if not math.isfinite(val):
             return
         self.intensity_pct = max(10.0, min(100.0, val))
+        self._wakeup.set()
+        self._notify_ui(force=True)
+
+    def set_contrast(self, pct: float) -> None:
+        val = float(pct)
+        if not math.isfinite(val):
+            return
+        self.contrast_pct = max(0.0, min(150.0, val))
+        self._wakeup.set()
         self._notify_ui(force=True)
 
     def set_speed(self, speed: float) -> None:
@@ -662,6 +672,7 @@ class AiMusicLightsRuntime:
         if not math.isfinite(val):
             return
         self.speed_mult = max(0.5, min(2.5, val))
+        self._wakeup.set()
         self._notify_ui(force=True)
 
     def set_matter_budget(self, cmd_per_sec: float) -> None:
@@ -865,6 +876,7 @@ class AiMusicLightsRuntime:
                     step_idx=step_idx,
                     elapsed_sec=now - self._show_started_ts,
                     intensity_pct=self.intensity_pct,
+                    contrast_pct=self.contrast_pct,
                     speed_mult=self.speed_mult,
                     min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
                     lead_times=lead_times,

@@ -555,7 +555,7 @@ class MatterHyperScheduler:
                             cooldown,
                             entity_id,
                             st.consecutive_errors,
-                            exc,
+                            str(exc) or type(exc).__name__,
                         )
                     else:
                         _LOGGER.debug("Light worker error for %s: %s", entity_id, exc)

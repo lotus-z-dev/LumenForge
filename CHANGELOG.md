@@ -1,5 +1,12 @@
 # Changelog
 
+## `v3.4.2`
+
+- Restore Hypnotic Spiral as a selectable effect. Its moving point of focus combines a rotating color palette with gradual changes in brightness.
+- Keep Room Relay, Drum Section, and Colour Counterpoint moving through color and brightness changes, including on a single Cast-controlled room.
+- Group palette, brightness, contrast, and speed in the LumenStudio Effects panel.
+- Keep Cast choreography active when an unrelated browser tab is silent. Route future cues for a light through Home Assistant after Matter Native rejects a cue, and space out persistent failures.
+
 ## `v3.4.1`
 
 - Group the selected lights by their Home Assistant areas. An entity assignment takes priority over its device's area. Unassigned lights animate individually and area changes apply without an integration reload.

@@ -9,7 +9,7 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.1";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.2";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto", label_fr: "Auto" },
@@ -17,6 +17,7 @@ const EFFECTS = [
   { id: "room_relay", label: "Room Relay", label_fr: "Relais entre les pièces" },
   { id: "drum_section", label: "Drum Section", label_fr: "Percussions" },
   { id: "chromatic_counterpoint", label: "Colour Counterpoint", label_fr: "Contrepoint chromatique" },
+  { id: "hypnagogic_ganzfeld", label: "Hypnotic Spiral", label_fr: "Spirale hypnotique" },
   { id: "cinema_ambient", label: "Cinema", label_fr: "Cinéma" },
 ];
 
@@ -40,7 +41,7 @@ const I18N = {
   en: {
     title: "LumenStudio — LumenForge",
     subtitle_idle: "Ready and idle (zero wasted packets)",
-    tab_simple: "Simple",
+    tab_simple: "Effects",
     tab_advanced: "Advanced",
     tab_lab: "Laboratory",
     tab_wizard: "Setup Wizard",
@@ -57,6 +58,10 @@ const I18N = {
     btn_export: "Download Anonymized Diagnostics (JSON)",
     sec_mood: "Mood & Choreography",
     sec_palette: "Color Palette",
+    sec_animation: "Animation Controls",
+    effect_brightness: "Brightness",
+    effect_speed: "Speed",
+    effect_contrast: "Brightness Contrast",
     sec_preview: "Home Assistant Room Layout",
     rooms: "Rooms",
     unassigned_lights: "Unassigned lights",
@@ -73,7 +78,7 @@ const I18N = {
   fr: {
     title: "LumenStudio — LumenForge",
     subtitle_idle: "Prêt au repos (zéro trafic inutile)",
-    tab_simple: "Simple",
+    tab_simple: "Effets",
     tab_advanced: "Avancé",
     tab_lab: "Laboratoire",
     tab_wizard: "Assistant",
@@ -90,6 +95,10 @@ const I18N = {
     btn_export: "Télécharger Diagnostic Anonymisé (JSON)",
     sec_mood: "Ambiance et Chorégraphie",
     sec_palette: "Palette de Couleurs",
+    sec_animation: "Réglages de l’animation",
+    effect_brightness: "Luminosité",
+    effect_speed: "Vitesse",
+    effect_contrast: "Contraste lumineux",
     sec_preview: "Pièces Home Assistant",
     rooms: "Pièces",
     unassigned_lights: "Lumières sans pièce",
@@ -209,6 +218,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
     palette_select: overrides.palette_select || null,
     perf_profile_select: overrides.perf_profile_select || null,
     intensity_number: overrides.intensity_number || null,
+    contrast_number: overrides.contrast_number || null,
     speed_number: overrides.speed_number || null,
     budget_number: overrides.budget_number || null,
     sync_offset_number: overrides.sync_offset_number || null,
@@ -244,6 +254,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
       }
     } else if (low.startsWith("number.")) {
       if (low.includes("intensity")) resolved.intensity_number = resolved.intensity_number || eid;
+      else if (low.includes("contrast")) resolved.contrast_number = resolved.contrast_number || eid;
       else if (low.includes("speed")) resolved.speed_number = resolved.speed_number || eid;
       else if (low.includes("budget")) resolved.budget_number = resolved.budget_number || eid;
       else if (low.includes("sync")) resolved.sync_offset_number = resolved.sync_offset_number || eid;
@@ -419,6 +430,15 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.tierTabs.wizard.textContent = tr.tab_wizard;
     this._els.lblMood.textContent = tr.sec_mood;
     this._els.lblPalette.textContent = tr.sec_palette;
+    this._els.lblAnimation.textContent = tr.sec_animation;
+    for (const [slider, label] of [
+      [this._els.slIntensity, tr.effect_brightness],
+      [this._els.slSpeed, tr.effect_speed],
+      [this._els.slContrast, tr.effect_contrast],
+    ]) {
+      slider.label.textContent = label;
+      slider.input.setAttribute("aria-label", label);
+    }
     this._els.lblPreview.textContent = tr.sec_preview;
     this._els.lblPerf.textContent = tr.sec_perf;
     this._els.lblTelem.textContent = tr.sec_telemetry;
@@ -613,9 +633,13 @@ export class AiMusicLightsCard extends BaseElement {
     }
     pSimple.appendChild(palRow);
 
+    this._els.lblAnimation = this._el("div", "sec-lbl", tr.sec_animation);
+    pSimple.appendChild(this._els.lblAnimation);
     const sSliders = this._el("div", "sliders");
-    this._els.slIntensity = this._makeSlider(sSliders, "Intensity", 10, 100, 5, "%", () => this._entities.intensity_number, "Intensity slider");
-    this._els.slSpeed = this._makeSlider(sSliders, "Speed", 0.5, 2.5, 0.1, "x", () => this._entities.speed_number, "Speed slider");
+    this._els.slIntensity = this._makeSlider(sSliders, tr.effect_brightness, 10, 100, 5, "%", () => this._entities.intensity_number, "Brightness");
+    this._els.slSpeed = this._makeSlider(sSliders, tr.effect_speed, 0.5, 2.5, 0.1, "x", () => this._entities.speed_number, "Speed");
+    this._els.slContrast = this._makeSlider(sSliders, tr.effect_contrast, 0, 150, 5, "%", () => this._entities.contrast_number, "Brightness Contrast");
+    this._els.slContrast.input.disabled = true;
     pSimple.appendChild(sSliders);
     card.appendChild(pSimple);
 
@@ -711,6 +735,7 @@ export class AiMusicLightsCard extends BaseElement {
 
   async _resetDefaults() {
     if (this._entities.intensity_number) await this._callEntityService("number", "set_value", this._entities.intensity_number, "Intensity", { value: 95 });
+    if (this._entities.contrast_number) await this._callEntityService("number", "set_value", this._entities.contrast_number, "Brightness Contrast", { value: 100 });
     if (this._entities.speed_number) await this._callEntityService("number", "set_value", this._entities.speed_number, "Speed", { value: 1.0 });
     if (this._entities.sync_offset_number) await this._callEntityService("number", "set_value", this._entities.sync_offset_number, "Music Sync", { value: 0 });
     if (this._entities.perf_profile_select) await this._callEntityService("select", "select_option", this._entities.perf_profile_select, "Performance Profile", { option: "adaptive" });
@@ -751,6 +776,7 @@ export class AiMusicLightsCard extends BaseElement {
     const lbl = this._el("span", "", label);
     const input = document.createElement("input");
     input.type = "range";
+    input.setAttribute("aria-label", label);
     input.min = String(min);
     input.max = String(max);
     input.step = String(step);
@@ -763,7 +789,7 @@ export class AiMusicLightsCard extends BaseElement {
     });
     row.append(lbl, input, valLbl);
     parent.appendChild(row);
-    return { input, valLbl, unit };
+    return { input, valLbl, unit, label: lbl };
   }
 
   async _callEntityService(domain, service, entityId, friendlyName, extraData) {
@@ -846,6 +872,10 @@ export class AiMusicLightsCard extends BaseElement {
     for (const [id, btn] of Object.entries(this._els.profileBtns)) btn.classList.toggle("active", id === prof);
 
     if (this._entities.intensity_number) this._syncSlider(this._els.slIntensity, s[this._entities.intensity_number]?.state);
+    const contrastState = s[this._entities.contrast_number]?.state;
+    this._els.slContrast.input.disabled = this._hass.user?.is_admin === false
+      || contrastState == null || !Number.isFinite(Number(contrastState));
+    if (!this._els.slContrast.input.disabled) this._syncSlider(this._els.slContrast, contrastState);
     if (this._entities.speed_number) this._syncSlider(this._els.slSpeed, s[this._entities.speed_number]?.state);
     if (this._entities.budget_number) this._syncSlider(this._els.slBudget, s[this._entities.budget_number]?.state);
     if (this._entities.sync_offset_number) this._syncSlider(this._els.slSync, s[this._entities.sync_offset_number]?.state);

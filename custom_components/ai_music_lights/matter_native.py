@@ -852,7 +852,11 @@ class MatterNativeBridge:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError
-            msg = await self._async_rpc(payload, timeout_sec=remaining)
+            try:
+                msg = await self._async_rpc(payload, timeout_sec=remaining)
+            except (TimeoutError, ConnectionError):
+                self._native_retry_after[entity_id] = time.monotonic() + 300.0
+                raise
             if "error_code" in msg:
                 # Let subsequent cues use Home Assistant. This invoke may
                 # have reached the lamp, so never replay it on another path.
