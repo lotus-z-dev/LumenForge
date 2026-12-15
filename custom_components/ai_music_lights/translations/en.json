@@ -13,7 +13,9 @@
           "restore_scene": "Restore previous light state when playback stops",
           "cinema_auto": "Auto-switch to Cinema Ambient for movies/TV",
           "allow_hard_blackout": "Allow turn_off blackout strobe (smart bulbs only)",
-          "ollama_url": "Local Ollama URL (loopback/local host only)",
+          "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated usernames/IDs)",
+          "ollama_enabled": "Enable optional local Ollama AI palette director",
+          "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
           "ollama_model": "Preferred Local Ollama Model"
         }
       }
@@ -38,7 +40,9 @@
           "restore_scene": "Restore previous light state when playback stops",
           "cinema_auto": "Auto-switch to Cinema Ambient for movies/TV",
           "allow_hard_blackout": "Allow turn_off blackout strobe (smart bulbs only)",
-          "ollama_url": "Local Ollama URL (loopback/local host only)",
+          "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated usernames/IDs)",
+          "ollama_enabled": "Enable optional local Ollama AI palette director",
+          "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
           "ollama_model": "Preferred Local Ollama Model"
         }
       }

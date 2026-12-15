@@ -1,11 +1,11 @@
-"""Constants and public defaults for LumenForge (AI Music Lights v2)."""
+"""Constants and public defaults for LumenForge (AI Music Lights)."""
 
 from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "2.0.0"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=2.0.0"
+VERSION = "2.1.0-dev"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=2.1.0-dev"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -53,16 +53,20 @@ PALETTE_OPTIONS: tuple[str, ...] = tuple(PALETTE_PRESETS.keys())
 CONF_LIGHTS = "light_entities"
 CONF_MEDIA_ENTITIES = "media_entities"
 CONF_PREEMPT_ENTITIES = "preempt_entities"
+CONF_OLLAMA_ENABLED = "ollama_enabled"
 CONF_OLLAMA_URL = "ollama_url"
 CONF_OLLAMA_MODEL = "ollama_model"
+CONF_AUDIO_ALLOWED_USERS = "audio_allowed_users"
 CONF_MATTER_BUDGET = "matter_budget"
 CONF_SECURITY_GUARD = "security_guard"
 CONF_CINEMA_AUTO = "cinema_auto"
 CONF_ALLOW_HARD_BLACKOUT = "allow_hard_blackout"
 CONF_RESTORE_SCENE = "restore_scene"
 
+DEFAULT_OLLAMA_ENABLED = False
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
+DEFAULT_AUDIO_ALLOWED_USERS = ""
 PREFERRED_OLLAMA_MODELS: tuple[str, ...] = ("qwen2.5:3b", "llama3.1:8b", "qwen2.5-coder:3b")
 
 MIN_MATTER_BUDGET = 8
@@ -77,6 +81,7 @@ LLM_MAX_PER_HOUR = 30
 LLM_MAX_CACHE = 256
 LLM_BREAKER_FAILURES = 3
 LLM_BREAKER_COOLDOWN_SEC = 600.0
+MAX_OLLAMA_RESPONSE_BYTES = 65536
 MAINTENANCE_WINDOW = (3, 30, 5, 30)  # Local 03:30 - 05:30 maintenance pause window.
 
 STATUS_THROTTLE_SEC = 5.0

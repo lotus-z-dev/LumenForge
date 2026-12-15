@@ -13,7 +13,9 @@
           "restore_scene": "Restaurer les lumières à l'arrêt de la musique",
           "cinema_auto": "Mode Cinéma automatique sur films/TV",
           "allow_hard_blackout": "Autoriser le blackout turn_off (ampoules intelligentes seulement)",
-          "ollama_url": "URL Ollama local (boucle locale uniquement)",
+          "audio_allowed_users": "Utilisateurs audio non-admin autorisés (noms ou IDs séparés par virgule)",
+          "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
+          "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
           "ollama_model": "Modèle Ollama local préféré"
         }
       }
@@ -38,7 +40,9 @@
           "restore_scene": "Restaurer les lumières à l'arrêt de la musique",
           "cinema_auto": "Mode Cinéma automatique sur films/TV",
           "allow_hard_blackout": "Autoriser le blackout turn_off (ampoules intelligentes seulement)",
-          "ollama_url": "URL Ollama local (boucle locale uniquement)",
+          "audio_allowed_users": "Utilisateurs audio non-admin autorisés (noms ou IDs séparés par virgule)",
+          "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
+          "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
           "ollama_model": "Modèle Ollama local préféré"
         }
       }

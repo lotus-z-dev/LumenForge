@@ -1,4 +1,4 @@
-"""UI ConfigFlow and OptionsFlow for LumenForge (AI Music Lights v2)."""
+"""UI ConfigFlow and OptionsFlow for LumenForge (AI Music Lights)."""
 
 from __future__ import annotations
 
@@ -12,18 +12,22 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_ALLOW_HARD_BLACKOUT,
+    CONF_AUDIO_ALLOWED_USERS,
     CONF_CINEMA_AUTO,
     CONF_LIGHTS,
     CONF_MATTER_BUDGET,
     CONF_MEDIA_ENTITIES,
+    CONF_OLLAMA_ENABLED,
     CONF_OLLAMA_MODEL,
     CONF_OLLAMA_URL,
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
+    DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
     DEFAULT_MEDIA_ENTITIES,
+    DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
@@ -80,6 +84,14 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
                 default=defaults.get(CONF_ALLOW_HARD_BLACKOUT, False),
             ): selector.BooleanSelector(),
             vol.Optional(
+                CONF_AUDIO_ALLOWED_USERS,
+                default=defaults.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS),
+            ): selector.TextSelector(),
+            vol.Optional(
+                CONF_OLLAMA_ENABLED,
+                default=defaults.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED),
+            ): selector.BooleanSelector(),
+            vol.Optional(
                 CONF_OLLAMA_URL,
                 default=defaults.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL),
             ): selector.TextSelector(),
@@ -110,6 +122,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
         raw = import_data or {}
+        ollama_enabled = bool(raw.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
         ollama_url = str(raw.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
         if not is_safe_local_ollama_url(ollama_url):
             ollama_url = DEFAULT_OLLAMA_URL
@@ -122,6 +135,8 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_RESTORE_SCENE: bool(raw.get(CONF_RESTORE_SCENE, True)),
             CONF_CINEMA_AUTO: bool(raw.get(CONF_CINEMA_AUTO, True)),
             CONF_ALLOW_HARD_BLACKOUT: bool(raw.get(CONF_ALLOW_HARD_BLACKOUT, False)),
+            CONF_AUDIO_ALLOWED_USERS: str(raw.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)).strip(),
+            CONF_OLLAMA_ENABLED: ollama_enabled,
             CONF_OLLAMA_URL: ollama_url,
             CONF_OLLAMA_MODEL: str(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
         }
@@ -136,13 +151,19 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
             ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
-            if not is_safe_local_ollama_url(ollama_url):
+            if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
             else:
+                safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
                     **user_input,
-                    CONF_OLLAMA_URL: ollama_url,
+                    CONF_AUDIO_ALLOWED_USERS: str(
+                        user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
+                    ).strip(),
+                    CONF_OLLAMA_ENABLED: ollama_enabled,
+                    CONF_OLLAMA_URL: safe_url,
                     CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
                 }
                 return self.async_create_entry(title="LumenForge", data=cleaned)
@@ -164,13 +185,19 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
         current = {**self.config_entry.data, **self.config_entry.options}
 
         if user_input is not None:
+            ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
             ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
-            if not is_safe_local_ollama_url(ollama_url):
+            if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
             else:
+                safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
                     **user_input,
-                    CONF_OLLAMA_URL: ollama_url,
+                    CONF_AUDIO_ALLOWED_USERS: str(
+                        user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
+                    ).strip(),
+                    CONF_OLLAMA_ENABLED: ollama_enabled,
+                    CONF_OLLAMA_URL: safe_url,
                     CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
                 }
                 return self.async_create_entry(title="", data=cleaned)
