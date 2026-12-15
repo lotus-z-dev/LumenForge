@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Optional headless Linux/Crostini PipeWire/PulseAudio monitor loopback bridge.
+"""Headless Linux/Crostini PipeWire/PulseAudio monitor loopback bridge (zero external deps).
 
-Captures ONLY internal desktop playback monitor audio (zero microphone!) and
-streams 6-float DSP energy/beat telemetry to Home Assistant's authenticated
-WebSocket API. Requires HA_URL and HA_TOKEN in environment variables.
+Security & privacy guarantees:
+- Fails closed if no verified output monitor/sink exists (NEVER captures a microphone).
+- Uses only Python standard library (zero third-party pip packages required).
+- Enforces TLS (wss://) for all non-loopback Home Assistant URLs.
+- Streams only bounded 6-float DSP energy/beat telemetry (zero raw audio ever leaves host).
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import base64
+import cmath
+import hashlib
 import json
 import math
 import os
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
 import time
 from urllib.parse import urlparse
+import uuid
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_DEFAULT_SAMPLE_RATE = 44100
 
 
 def build_ws_url(ha_url: str) -> str:
@@ -34,85 +44,433 @@ def build_ws_url(ha_url: str) -> str:
     return f"{ws_scheme}://{parsed.netloc}/api/websocket"
 
 
-def compute_band_energies(pcm_s16le: bytes) -> tuple[float, float, float, float]:
-    """Compute rough Bass, Mid, High, and RMS energy from 16-bit mono PCM samples."""
-    count = len(pcm_s16le) // 2
-    if count < 4:
-        return (0.0, 0.0, 0.0, 0.0)
-    samples = struct.unpack(f"<{count}h", pcm_s16le[: count * 2])
+def select_pulse_monitor(
+    sources_output: str,
+    default_sink: str | None = None,
+    explicit_source: str | None = None,
+) -> str:
+    """Select a strictly verified PulseAudio/PipeWire-Pulse .monitor source."""
+    monitors: list[str] = []
+    all_sources: list[str] = []
+    for line in sources_output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            name = parts[1].strip()
+            all_sources.append(name)
+            if name.endswith(".monitor"):
+                monitors.append(name)
 
-    lp = 0.0
-    bass_sq = 0.0
-    mid_sq = 0.0
-    high_sq = 0.0
-    prev = 0.0
-    alpha = 0.085
-    for raw in samples:
-        s = raw / 32768.0
-        lp = lp + alpha * (s - lp)
-        diff = s - prev
-        prev = s
-        hp = diff * 0.5
-        mid = s - lp - hp
-        bass_sq += lp * lp
-        mid_sq += mid * mid
-        high_sq += hp * hp
+    if explicit_source is not None:
+        target = explicit_source.strip()
+        if not target.endswith(".monitor"):
+            raise RuntimeError(
+                f"Refusing non-monitor audio source '{target}' (microphone capture is forbidden)."
+            )
+        if target not in monitors:
+            raise RuntimeError(f"Requested monitor source '{target}' was not found.")
+        return target
 
-    bass = min(1.0, math.sqrt(bass_sq / count) * 3.5)
-    mid = min(1.0, math.sqrt(mid_sq / count) * 3.5)
-    high = min(1.0, math.sqrt(high_sq / count) * 4.5)
-    energy = min(1.0, bass * 0.55 + mid * 0.30 + high * 0.15)
-    return (round(bass, 3), round(mid, 3), round(high, 3), round(energy, 3))
+    if default_sink:
+        candidate = f"{default_sink.strip()}.monitor"
+        if candidate in monitors:
+            return candidate
 
+    if monitors:
+        return monitors[0]
 
-def detect_monitor_command() -> list[str]:
-    """Select PipeWire or PulseAudio monitor loopback command (never microphone)."""
-    if shutil.which("parec"):
-        return ["parec", "--format=s16le", "--channels=1", "--rate=16000", "--device=@DEFAULT_MONITOR@"]
-    if shutil.which("pw-cat"):
-        return ["pw-cat", "--record", "--format=s16", "--channels=1", "--rate=16000", "-"]
-    raise RuntimeError("Neither parec nor pw-cat found on this system.")
+    raise RuntimeError(
+        "No verified output .monitor source found via pactl; failing closed to prevent mic capture."
+    )
 
 
-async def stream_loopback(ha_url: str, ha_token: str) -> None:
-    """Connect to Home Assistant WebSocket and stream 6-float DSP frames at ~15 Hz."""
+def select_pipewire_sink(
+    pw_dump_json: str,
+    explicit_source: str | None = None,
+) -> tuple[str, str]:
+    """Select a strictly verified PipeWire Audio/Sink node (id, node_name)."""
     try:
-        import websockets  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise RuntimeError("Install Python 'websockets' package to run linux_audio_bridge.py") from exc
+        nodes = json.loads(pw_dump_json)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Failed to parse pw-dump output while verifying audio sinks.") from exc
+    if not isinstance(nodes, list):
+        raise RuntimeError("Unexpected pw-dump format.")
 
+    sinks: list[tuple[str, str]] = []
+    input_names: set[str] = set()
+    for obj in nodes:
+        if not isinstance(obj, dict):
+            continue
+        info = obj.get("info")
+        if not isinstance(info, dict):
+            continue
+        props = info.get("props")
+        if not isinstance(props, dict):
+            continue
+        media_class = str(props.get("media.class", ""))
+        node_id = str(obj.get("id", "")).strip()
+        node_name = str(props.get("node.name", "")).strip()
+        if media_class == "Audio/Source" and node_name:
+            input_names.add(node_name)
+            if node_id:
+                input_names.add(node_id)
+        elif media_class == "Audio/Sink" and node_id:
+            sinks.append((node_id, node_name or node_id))
+
+    if explicit_source is not None:
+        target = explicit_source.strip()
+        if target in input_names:
+            raise RuntimeError(f"Refusing Audio/Source input '{target}' (microphone capture is forbidden).")
+        for sid, sname in sinks:
+            if target in (sid, sname):
+                return (sid, sname)
+        raise RuntimeError(f"Requested PipeWire Audio/Sink '{target}' not found.")
+
+    if sinks:
+        return sinks[0]
+
+    raise RuntimeError(
+        "No verified PipeWire Audio/Sink found via pw-dump; failing closed to prevent mic capture."
+    )
+
+
+def detect_monitor_command(
+    explicit_source: str | None = None,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+) -> tuple[list[str], str]:
+    """Build a verified output-monitor capture command; never falls back to a microphone."""
+    rate = max(16000, min(96000, int(sample_rate)))
+
+    if shutil.which("parec") and shutil.which("pactl"):
+        src_proc = subprocess.run(
+            ["pactl", "list", "short", "sources"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if src_proc.returncode == 0:
+            sink_proc = subprocess.run(
+                ["pactl", "get-default-sink"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            default_sink = sink_proc.stdout.strip() if sink_proc.returncode == 0 else None
+            monitor = select_pulse_monitor(src_proc.stdout, default_sink, explicit_source)
+            return (
+                [
+                    "parec",
+                    "--format=s16le",
+                    "--channels=1",
+                    f"--rate={rate}",
+                    f"--device={monitor}",
+                ],
+                monitor,
+            )
+
+    if shutil.which("pw-cat") and shutil.which("pw-dump"):
+        dump_proc = subprocess.run(
+            ["pw-dump"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if dump_proc.returncode == 0:
+            sink_id, sink_name = select_pipewire_sink(dump_proc.stdout, explicit_source)
+            return (
+                [
+                    "pw-cat",
+                    "--record",
+                    "--format=s16",
+                    "--channels=1",
+                    f"--rate={rate}",
+                    f"--target={sink_id}",
+                    "-P",
+                    "stream.capture.sink=true",
+                    "-",
+                ],
+                f"{sink_name} (pw-sink:{sink_id})",
+            )
+
+    raise RuntimeError(
+        "No verified monitor capture tool available (requires parec+pactl or pw-cat+pw-dump). "
+        "Failing closed to prevent accidental microphone capture."
+    )
+
+
+def _fft_radix2(samples: list[float]) -> list[float]:
+    """Compute magnitude spectrum of a power-of-2 real signal using stdlib Cooley-Tukey FFT."""
+    n = len(samples)
+    if n <= 1:
+        return [abs(samples[0])] if n == 1 else []
+    a = [complex(x, 0.0) for x in samples]
+
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+
+    length = 2
+    while length <= n:
+        ang = -2.0 * math.pi / length
+        wlen = cmath.exp(complex(0.0, ang))
+        half = length // 2
+        for i in range(0, n, length):
+            w = complex(1.0, 0.0)
+            for k in range(half):
+                u = a[i + k]
+                v = a[i + k + half] * w
+                a[i + k] = u + v
+                a[i + k + half] = u - v
+                w *= wlen
+        length <<= 1
+
+    half_n = n // 2
+    norm = 2.0 / n
+    return [abs(a[k]) * norm for k in range(half_n)]
+
+
+def compute_dsp_metrics(
+    pcm_s16le: bytes,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    prev_mags: list[float] | None = None,
+) -> tuple[float, float, float, float, float, list[float]]:
+    """Compute sample-rate-aware Bass, Mid, High, Energy, and multi-bin Spectral Flux."""
+    count = len(pcm_s16le) // 2
+    if count < 32:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, prev_mags or [])
+
+    # Round down to power of 2 (max 2048) and apply Hann window.
+    n_fft = 1
+    while (n_fft << 1) <= min(2048, count):
+        n_fft <<= 1
+
+    raw_samples = struct.unpack(f"<{n_fft}h", pcm_s16le[: n_fft * 2])
+    denom = max(1, n_fft - 1)
+    windowed = [
+        (raw_samples[i] / 32768.0) * (0.5 * (1.0 - math.cos(2.0 * math.pi * i / denom)))
+        for i in range(n_fft)
+    ]
+    mags = _fft_radix2(windowed)
+    bin_hz = sample_rate / float(n_fft)
+
+    def _band_mean(lo_hz: float, hi_hz: float) -> float:
+        lo_bin = max(1, int(math.floor(lo_hz / bin_hz)))
+        hi_bin = min(len(mags), max(lo_bin + 1, int(math.ceil(hi_hz / bin_hz))))
+        if lo_bin >= len(mags):
+            return 0.0
+        val = sum(mags[lo_bin:hi_bin]) / max(1, hi_bin - lo_bin)
+        return min(1.0, val * 6.0)
+
+    bass = _band_mean(20.0, 180.0)
+    mid = _band_mean(180.0, 2200.0)
+    high = _band_mean(2200.0, min(11000.0, sample_rate * 0.45))
+    energy = min(1.0, bass * 0.55 + mid * 0.30 + high * 0.15)
+
+    flux = 0.0
+    if prev_mags and len(prev_mags) == len(mags):
+        hi_flux_bin = min(len(mags), max(4, int(math.ceil(8000.0 / bin_hz))))
+        diffs = sum(max(0.0, mags[i] - prev_mags[i]) for i in range(1, hi_flux_bin))
+        flux = min(1.0, (diffs / max(1, hi_flux_bin - 1)) * 12.0)
+
+    return (round(bass, 3), round(mid, 3), round(high, 3), round(energy, 3), round(flux, 4), mags)
+
+
+def compute_band_energies(
+    pcm_s16le: bytes, sample_rate: int = _DEFAULT_SAMPLE_RATE
+) -> tuple[float, float, float, float]:
+    """Backwards-compatible 4-band helper powered by the dynamic-SR FFT analyzer."""
+    bass, mid, high, energy, _, _ = compute_dsp_metrics(pcm_s16le, sample_rate=sample_rate)
+    return (bass, mid, high, energy)
+
+
+class _StdlibWsClient:
+    """Minimal stdlib RFC 6455 WebSocket client (zero external dependencies)."""
+
+    def __init__(self, ws_url: str, timeout_sec: float = 10.0) -> None:
+        self._url = ws_url
+        self._timeout = timeout_sec
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+
+    async def __aenter__(self) -> _StdlibWsClient:
+        parsed = urlparse(self._url)
+        host = parsed.hostname or ""
+        use_tls = parsed.scheme == "wss"
+        port = parsed.port or (443 if use_tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        ssl_ctx = ssl.create_default_context() if use_tls else None
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_ctx),
+            timeout=self._timeout,
+        )
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_hdr = f"{host}:{port}" if parsed.port else host
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._writer.write(req.encode("ascii"))
+        await self._writer.drain()
+
+        raw_hdr = await asyncio.wait_for(
+            self._reader.readuntil(b"\r\n\r\n"),
+            timeout=self._timeout,
+        )
+        lines = raw_hdr.decode("latin-1").split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise RuntimeError(f"WebSocket handshake failed: {lines[0] if lines else 'empty response'}")
+
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if headers.get("sec-websocket-accept") != expected:
+            raise RuntimeError("WebSocket handshake failed: invalid Sec-WebSocket-Accept")
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._writer is not None:
+            try:
+                await self._send_frame(0x88, b"")
+            except Exception:
+                pass
+            self._writer.close()
+            try:
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _send_frame(self, opcode_byte: int, payload: bytes) -> None:
+        assert self._writer is not None
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytearray([opcode_byte])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._writer.write(bytes(header) + masked)
+        await self._writer.drain()
+
+    async def send(self, text: str) -> None:
+        await self._send_frame(0x81, text.encode("utf-8"))
+
+    async def recv(self) -> str:
+        assert self._reader is not None
+        chunks: list[bytes] = []
+        while True:
+            b1, b2 = await self._reader.readexactly(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await self._reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+            if length > 1_048_576:
+                raise RuntimeError("WebSocket frame exceeded 1 MiB safety limit")
+            mask_key = await self._reader.readexactly(4) if masked else b""
+            data = await self._reader.readexactly(length) if length else b""
+            if masked:
+                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+
+            if opcode == 0x88:
+                raise EOFError("WebSocket closed by server")
+            if opcode == 0x89 & 0x0F:  # Ping (0x09)
+                await self._send_frame(0x8A, data)
+                continue
+            if opcode == 0x0A:  # Pong
+                continue
+            chunks.append(data)
+            if fin:
+                return b"".join(chunks).decode("utf-8")
+
+
+async def stream_loopback(
+    ha_url: str,
+    ha_token: str,
+    *,
+    explicit_source: str | None = None,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+) -> None:
+    """Connect to Home Assistant WebSocket and stream 6-float DSP frames from a verified monitor."""
     ws_url = build_ws_url(ha_url)
-    cmd = detect_monitor_command()
+    cmd, chosen_label = detect_monitor_command(explicit_source=explicit_source, sample_rate=sample_rate)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    prev_bass = 0.0
+    prev_mags: list[float] | None = None
+    flux_history: list[float] = []
+    beat_timestamps: list[float] = []
     last_beat = 0.0
     bpm = 122.0
     msg_id = 1
-    chunk_bytes = 2048  # 1024 samples @ 16kHz (~64 ms)
+    seq = 0
+    session_id = uuid.uuid4().hex[:12]
+    # 2048 samples @ 44.1kHz (~46 ms)
+    chunk_bytes = 4096
 
     try:
-        async with websockets.connect(ws_url) as ws:
+        async with _StdlibWsClient(ws_url) as ws:
             await ws.recv()  # auth_required
             await ws.send(json.dumps({"type": "auth", "access_token": ha_token}))
             auth_resp = json.loads(await ws.recv())
             if auth_resp.get("type") != "auth_ok":
                 raise RuntimeError("Home Assistant WebSocket authentication failed.")
 
-            print(f"Connected to {ws_url}; streaming loopback DSP (zero microphone).")
+            print(f"Connected to {ws_url}; streaming verified monitor '{chosen_label}' (zero microphone).")
             while proc.stdout is not None:
                 raw = await asyncio.to_thread(proc.stdout.read, chunk_bytes)
                 if not raw:
                     break
-                bass, mid, high, energy = compute_band_energies(raw)
+                bass, mid, high, energy, flux, prev_mags = compute_dsp_metrics(
+                    raw, sample_rate=sample_rate, prev_mags=prev_mags
+                )
+                flux_history.append(flux)
+                if len(flux_history) > 24:
+                    flux_history.pop(0)
+                mean_flux = sum(flux_history) / len(flux_history)
+
                 now = time.monotonic()
-                beat = (bass - prev_bass) > 0.14 and (now - last_beat) > 0.24
+                beat = flux > max(0.05, mean_flux * 1.85) and (now - last_beat) > 0.22
                 if beat:
-                    dt = now - last_beat
-                    if 0.25 <= dt <= 1.5:
-                        bpm = round(0.7 * bpm + 0.3 * (60.0 / dt), 1)
                     last_beat = now
-                prev_bass = bass
+                    beat_timestamps.append(now)
+                    if len(beat_timestamps) > 8:
+                        beat_timestamps.pop(0)
+                    if len(beat_timestamps) >= 3:
+                        span = beat_timestamps[-1] - beat_timestamps[0]
+                        avg_dt = span / (len(beat_timestamps) - 1)
+                        if 0.25 <= avg_dt <= 1.5:
+                            bpm = round(60.0 / avg_dt, 1)
+
+                beat_interval_ms = 60000.0 / max(40.0, bpm)
+                next_beat_ms = max(0.0, min(2000.0, beat_interval_ms - (now - last_beat) * 1000.0))
+                seq += 1
 
                 await ws.send(
                     json.dumps({
@@ -124,8 +482,11 @@ async def stream_loopback(ha_url: str, ha_token: str) -> None:
                         "energy": energy,
                         "beat": beat,
                         "bpm": bpm,
-                        "next_beat_ms": 0,
+                        "next_beat_ms": round(next_beat_ms),
                         "source": "linux",
+                        "source_ts_ms": round(now * 1000.0, 2),
+                        "seq": seq,
+                        "session_id": session_id,
                     })
                 )
                 msg_id += 1
@@ -139,16 +500,53 @@ async def stream_loopback(ha_url: str, ha_token: str) -> None:
             proc.wait(timeout=2)
 
 
-def main() -> int:
+def _list_verified_monitors() -> list[str]:
+    monitors: list[str] = []
+    if shutil.which("pactl"):
+        res = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1].endswith(".monitor"):
+                    monitors.append(f"pulse:{parts[1]}")
+    if shutil.which("pw-dump"):
+        res = subprocess.run(["pw-dump"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            try:
+                nodes = json.loads(res.stdout)
+                for obj in nodes if isinstance(nodes, list) else []:
+                    props = (obj.get("info") or {}).get("props") or {}
+                    if props.get("media.class") == "Audio/Sink":
+                        monitors.append(f"pipewire:{obj.get('id')}:{props.get('node.name', '')}")
+            except json.JSONDecodeError:
+                pass
+    return monitors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="LumenForge Linux monitor-only DSP bridge")
+    parser.add_argument("--source", default=None, help="Explicit verified monitor (.monitor / Audio/Sink)")
+    parser.add_argument("--rate", type=int, default=_DEFAULT_SAMPLE_RATE, help="Sample rate in Hz")
+    parser.add_argument("--list-monitors", action="store_true", help="List verified output monitors and exit")
+    args = parser.parse_args(argv)
+
+    if args.list_monitors:
+        for item in _list_verified_monitors():
+            print(item)
+        return 0
+
     ha_url = os.environ.get("HA_URL", "").strip()
     ha_token = os.environ.get("HA_TOKEN", "").strip()
     if not ha_url or not ha_token:
         print("ERROR: HA_URL and HA_TOKEN environment variables are required.", file=sys.stderr)
         return 1
     try:
-        asyncio.run(stream_loopback(ha_url, ha_token))
+        asyncio.run(stream_loopback(ha_url, ha_token, explicit_source=args.source, sample_rate=args.rate))
     except KeyboardInterrupt:
         print("Stopped.")
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

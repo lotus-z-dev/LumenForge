@@ -1,11 +1,12 @@
 /**
- * AI Music Lights v2 — Privacy-First Matter Hyper-Engine Lovelace Card
+ * LumenForge — Privacy-First Matter Hyper-Engine Lovelace Card
  *
  * Security & Performance guarantees:
  * - Zero external dependencies; strictly uses textContent/DOM APIs (no dynamic innerHTML).
- * - Local Web Audio DSP (2048-pt FFT + spectral flux beat detector) runs 100% in browser RAM.
- *   Zero audio bytes ever leave the device; only 6 bounded floats (~80 B) are sent via
- *   Home Assistant's already-authenticated WebSocket.
+ * - Sample-rate-aware Web Audio FFT + multi-bin half-wave Spectral Flux runs 100% in browser RAM.
+ *   Zero audio bytes ever leave the device; only bounded floats travel over Home Assistant's
+ *   authenticated WebSocket.
+ * - Dynamic entity discovery (no hardcoded personal entity IDs) and explicit error reporting.
  * - Uses content-visibility: auto + contentvisibilityautostatechange + visibilitychange
  *   to pause canvas rendering and telemetry polling when off-screen.
  */
@@ -34,7 +35,95 @@ const PALETTES = [
   "monochrome_strobe",
 ];
 
-class AiMusicLightsCard extends HTMLElement {
+export function hzToBin(freqHz, sampleRate, fftSize) {
+  const sr = Math.max(8000, Number(sampleRate) || 48000);
+  const size = Math.max(256, Number(fftSize) || 2048);
+  const binCount = Math.floor(size / 2);
+  const binHz = sr / size;
+  return Math.max(0, Math.min(binCount - 1, Math.round(freqHz / binHz)));
+}
+
+export function computeSpectrumFeatures(bins, prevSpectrum, sampleRate, fftSize) {
+  const sr = Math.max(8000, Number(sampleRate) || 48000);
+  const size = Math.max(256, Number(fftSize) || bins.length * 2);
+
+  const avgBins = (loHz, hiHz) => {
+    const lo = Math.max(1, hzToBin(loHz, sr, size));
+    const hi = Math.min(bins.length, Math.max(lo + 1, hzToBin(hiHz, sr, size) + 1));
+    let sum = 0;
+    for (let i = lo; i < hi; i++) sum += bins[i];
+    return Math.min(1, sum / Math.max(1, (hi - lo) * 255));
+  };
+
+  const bass = avgBins(20, 180);
+  const mid = avgBins(180, 2200);
+  const high = avgBins(2200, Math.min(11000, sr * 0.45));
+  const energy = Math.min(1, bass * 0.55 + mid * 0.30 + high * 0.15);
+
+  const fluxLo = Math.max(1, hzToBin(20, sr, size));
+  const fluxHi = Math.min(bins.length, Math.max(fluxLo + 1, hzToBin(8000, sr, size) + 1));
+  let fluxSum = 0;
+  for (let i = fluxLo; i < fluxHi; i++) {
+    const cur = bins[i] / 255;
+    const prev = prevSpectrum ? prevSpectrum[i] : cur;
+    const diff = cur - prev;
+    if (diff > 0) fluxSum += diff;
+    if (prevSpectrum) prevSpectrum[i] = cur;
+  }
+  const flux = Math.min(1, (fluxSum / Math.max(1, fluxHi - fluxLo)) * 6.0);
+
+  return { bass, mid, high, energy, flux };
+}
+
+export function discoverLumenForgeEntities(states, overrides = {}) {
+  const resolved = {
+    master_switch: overrides.master_switch || null,
+    live_show_switch: overrides.live_show_switch || null,
+    calibrate_button: overrides.calibrate_button || null,
+    effect_select: overrides.effect_select || null,
+    palette_select: overrides.palette_select || null,
+    intensity_number: overrides.intensity_number || null,
+    speed_number: overrides.speed_number || null,
+    budget_number: overrides.budget_number || null,
+    status_sensor: overrides.status_sensor || null,
+  };
+
+  const entries = Object.entries(states || {});
+  const isCandidate = (eid, st) => {
+    const low = eid.toLowerCase();
+    if (low.includes("ai_music_lights") || low.includes("lumenforge")) return true;
+    const attrs = st && st.attributes ? st.attributes : {};
+    return attrs.ai_backend !== undefined && attrs.security_preempted !== undefined;
+  };
+
+  for (const [eid, st] of entries) {
+    if (!isCandidate(eid, st)) continue;
+    const low = eid.toLowerCase();
+    if (low.startsWith("switch.")) {
+      if (low.includes("live_show") || low.includes("force_show")) {
+        resolved.live_show_switch = resolved.live_show_switch || eid;
+      } else {
+        resolved.master_switch = resolved.master_switch || eid;
+      }
+    } else if (low.startsWith("button.") && low.includes("calibrate")) {
+      resolved.calibrate_button = resolved.calibrate_button || eid;
+    } else if (low.startsWith("select.")) {
+      if (low.includes("effect")) resolved.effect_select = resolved.effect_select || eid;
+      else if (low.includes("palette")) resolved.palette_select = resolved.palette_select || eid;
+    } else if (low.startsWith("number.")) {
+      if (low.includes("intensity")) resolved.intensity_number = resolved.intensity_number || eid;
+      else if (low.includes("speed")) resolved.speed_number = resolved.speed_number || eid;
+      else if (low.includes("budget")) resolved.budget_number = resolved.budget_number || eid;
+    } else if (low.startsWith("sensor.")) {
+      resolved.status_sensor = resolved.status_sensor || eid;
+    }
+  }
+  return resolved;
+}
+
+const BaseElement = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+
+export class AiMusicLightsCard extends BaseElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
@@ -42,10 +131,12 @@ class AiMusicLightsCard extends HTMLElement {
     this._config = {};
     this._built = false;
     this._inViewport = true;
-    this._docVisible = !document.hidden;
+    this._docVisible = typeof document !== "undefined" ? !document.hidden : true;
     this._visible = this._inViewport && this._docVisible;
     this._telemetryTimer = null;
     this._rafId = null;
+    this._entities = {};
+    this._lastError = "";
 
     // Local Web Audio DSP state
     this._audioCtx = null;
@@ -53,11 +144,13 @@ class AiMusicLightsCard extends HTMLElement {
     this._mediaStream = null;
     this._audioSourceMode = "none";
     this._dspTimer = null;
-    this._prevEnergy = 0;
+    this._prevSpectrum = null;
     this._fluxHistory = [];
     this._beatTimestamps = [];
     this._lastBeatTime = 0;
     this._bpm = 124;
+    this._frameSeq = 0;
+    this._sessionId = `card_${Math.random().toString(36).slice(2, 10)}`;
     this._bands = { bass: 0, mid: 0, high: 0, energy: 0, beat: false };
 
     this._els = {};
@@ -68,6 +161,7 @@ class AiMusicLightsCard extends HTMLElement {
     if (!this._built) {
       this._buildDom();
     }
+    this._syncFromHass();
   }
 
   getCardSize() {
@@ -124,6 +218,18 @@ class AiMusicLightsCard extends HTMLElement {
     return node;
   }
 
+  _setError(msg) {
+    this._lastError = msg || "";
+    if (!this._built || !this._els.errorBanner) return;
+    if (this._lastError) {
+      this._els.errorBanner.textContent = this._lastError;
+      this._els.errorBanner.className = "banner err";
+    } else {
+      this._els.errorBanner.textContent = "";
+      this._els.errorBanner.className = "banner";
+    }
+  }
+
   _buildDom() {
     this._built = true;
     const root = this.shadowRoot;
@@ -134,7 +240,7 @@ class AiMusicLightsCard extends HTMLElement {
       :host {
         display: block;
         content-visibility: auto;
-        contain-intrinsic-size: auto 440px;
+        contain-intrinsic-size: auto 460px;
         font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
       }
       ha-card {
@@ -206,6 +312,13 @@ class AiMusicLightsCard extends HTMLElement {
         border: 1px solid #f59e0b;
         color: #fde68a;
       }
+      .banner.err {
+        display: block;
+        background: rgba(239, 68, 68, 0.16);
+        border: 1px solid #f87171;
+        color: #fecaca;
+        font-weight: 500;
+      }
       .metrics {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -220,7 +333,7 @@ class AiMusicLightsCard extends HTMLElement {
         text-align: center;
       }
       .metric-val {
-        font-size: 1.0rem;
+        font-size: 0.95rem;
         font-weight: 700;
       }
       .metric-lbl {
@@ -270,28 +383,30 @@ class AiMusicLightsCard extends HTMLElement {
     const hdrBtns = this._el("div", "row");
     hdrBtns.style.marginBottom = "0";
     this._els.btnMaster = this._el("button", "", "ON / OFF");
-    this._els.btnMaster.addEventListener("click", () => this._toggleSwitch("switch.ai_music_lights"));
+    this._els.btnMaster.addEventListener("click", () => this._toggleSwitch(this._entities.master_switch, "Master switch"));
     this._els.btnShow = this._el("button", "", "Live Show");
-    this._els.btnShow.addEventListener("click", () => this._toggleSwitch("switch.ai_music_lights_live_show_mode"));
+    this._els.btnShow.addEventListener("click", () => this._toggleSwitch(this._entities.live_show_switch, "Live Show switch"));
     this._els.btnCalibrate = this._el("button", "", "Calibrate 3s");
     this._els.btnCalibrate.addEventListener("click", () => {
-      this._callService("button", "press", { entity_id: "button.ai_music_lights_calibrate_matter" });
+      this._callEntityService("button", "press", this._entities.calibrate_button, "Calibrate button", {});
     });
     hdrBtns.append(this._els.btnMaster, this._els.btnShow, this._els.btnCalibrate);
     hdr.append(hdrLeft, hdrBtns);
     card.appendChild(hdr);
 
-    // Preemption & privacy banners
+    // Preemption, privacy, and contextual error banners
     this._els.nixBanner = this._el("div", "banner", "SECURITY ALERT ACTIVE — LUMENFORGE YIELDED");
     this._els.micBanner = this._el("div", "banner", "MICROPHONE ACTIVE — 100% LOCAL BROWSER RAM DSP (ZERO AUDIO UPLOAD)");
-    card.append(this._els.nixBanner, this._els.micBanner);
+    this._els.errorBanner = this._el("div", "banner", "");
+    this._els.errorBanner.setAttribute("role", "alert");
+    card.append(this._els.nixBanner, this._els.micBanner, this._els.errorBanner);
 
-    // Live Matter Telemetry Grid
+    // Honest Live Telemetry Grid
     const metrics = this._el("div", "metrics");
-    this._els.mRtt = this._makeMetric(metrics, "Matter RTT");
-    this._els.mHz = this._makeMetric(metrics, "Room Rate");
-    this._els.mDelta = this._makeMetric(metrics, "Delta Saved");
-    this._els.mBpm = this._makeMetric(metrics, "Tempo");
+    this._els.mRtt = this._makeMetric(metrics, "HA Call P50/P95");
+    this._els.mHz = this._makeMetric(metrics, "Actual TX/s");
+    this._els.mDelta = this._makeMetric(metrics, "Cluster Saved");
+    this._els.mBpm = this._makeMetric(metrics, "Audio BPM");
     card.appendChild(metrics);
 
     // Spectrum Canvas + Local Audio DSP Controls
@@ -318,8 +433,7 @@ class AiMusicLightsCard extends HTMLElement {
     for (const eff of EFFECTS) {
       const b = this._el("button", "", eff.label);
       b.addEventListener("click", () =>
-        this._callService("select", "select_option", {
-          entity_id: "select.ai_music_lights_effect",
+        this._callEntityService("select", "select_option", this._entities.effect_select, "Effect selector", {
           option: eff.id,
         })
       );
@@ -335,8 +449,7 @@ class AiMusicLightsCard extends HTMLElement {
     for (const pal of PALETTES) {
       const b = this._el("button", "", pal.replace("_", " "));
       b.addEventListener("click", () =>
-        this._callService("select", "select_option", {
-          entity_id: "select.ai_music_lights_palette",
+        this._callEntityService("select", "select_option", this._entities.palette_select, "Palette selector", {
           option: pal,
         })
       );
@@ -347,9 +460,9 @@ class AiMusicLightsCard extends HTMLElement {
 
     // Sliders
     const sliders = this._el("div", "sliders");
-    this._els.slIntensity = this._makeSlider(sliders, "Intensity", 10, 100, 5, "%", "number.ai_music_lights_intensity");
-    this._els.slSpeed = this._makeSlider(sliders, "Speed", 0.5, 2.5, 0.1, "x", "number.ai_music_lights_speed");
-    this._els.slBudget = this._makeSlider(sliders, "Matter Budget", 8, 40, 1, " cmd/s", "number.ai_music_lights_matter_budget");
+    this._els.slIntensity = this._makeSlider(sliders, "Intensity", 10, 100, 5, "%", () => this._entities.intensity_number, "Intensity slider");
+    this._els.slSpeed = this._makeSlider(sliders, "Speed", 0.5, 2.5, 0.1, "x", () => this._entities.speed_number, "Speed slider");
+    this._els.slBudget = this._makeSlider(sliders, "Matter Budget", 8, 40, 1, " cmd/s", () => this._entities.budget_number, "Matter budget slider");
     card.appendChild(sliders);
 
     root.appendChild(card);
@@ -364,7 +477,7 @@ class AiMusicLightsCard extends HTMLElement {
     return val;
   }
 
-  _makeSlider(parent, label, min, max, step, unit, entityId) {
+  _makeSlider(parent, label, min, max, step, unit, getEntityId, friendlyName) {
     const row = this._el("div", "slider-row");
     const lbl = this._el("span", "", label);
     const input = document.createElement("input");
@@ -374,7 +487,7 @@ class AiMusicLightsCard extends HTMLElement {
     input.step = String(step);
     const valLbl = this._el("span", "", "--");
     input.addEventListener("change", () => {
-      this._callService("number", "set_value", { entity_id: entityId, value: Number(input.value) });
+      this._callEntityService("number", "set_value", getEntityId(), friendlyName, { value: Number(input.value) });
     });
     input.addEventListener("input", () => {
       valLbl.textContent = `${input.value}${unit}`;
@@ -384,50 +497,78 @@ class AiMusicLightsCard extends HTMLElement {
     return { input, valLbl, unit };
   }
 
-  _callService(domain, service, data) {
-    if (!this._hass) return;
-    this._hass.callService(domain, service, data);
+  async _callEntityService(domain, service, entityId, friendlyName, extraData) {
+    if (!this._hass) {
+      this._setError("Home Assistant connection is not ready yet.");
+      return;
+    }
+    if (!entityId) {
+      this._setError(
+        `${friendlyName} entity was not discovered. Check Settings -> Devices & Services -> LumenForge.`
+      );
+      return;
+    }
+    try {
+      await this._hass.callService(domain, service, { entity_id: entityId, ...extraData });
+      this._setError("");
+    } catch (err) {
+      const detail = err?.message || String(err || "unknown error");
+      this._setError(`Action '${friendlyName}' failed (${detail}).`);
+    }
   }
 
-  _toggleSwitch(entityId) {
-    if (!this._hass) return;
+  _toggleSwitch(entityId, friendlyName) {
+    if (!this._hass || !entityId) {
+      this._callEntityService("switch", "toggle", entityId, friendlyName, {});
+      return;
+    }
     const st = this._hass.states[entityId];
     const svc = st && st.state === "on" ? "turn_off" : "turn_on";
-    this._hass.callService("switch", svc, { entity_id: entityId });
+    this._callEntityService("switch", svc, entityId, friendlyName, {});
   }
 
   _syncFromHass() {
     if (!this._hass || !this._built) return;
-    const s = this._hass.states;
+    const s = this._hass.states || {};
+    this._entities = discoverLumenForgeEntities(s, this._config.entities || {});
 
-    const masterOn = s["switch.ai_music_lights"]?.state === "on";
+    if (!this._entities.master_switch && !this._entities.status_sensor) {
+      this._setError(
+        "LumenForge integration entities not found in Home Assistant. Configure LumenForge under Devices & Services."
+      );
+      return;
+    }
+
+    const masterOn = Boolean(this._entities.master_switch && s[this._entities.master_switch]?.state === "on");
     this._els.btnMaster.classList.toggle("active", masterOn);
 
-    const showOn = s["switch.ai_music_lights_live_show_mode"]?.state === "on";
+    const showOn = Boolean(this._entities.live_show_switch && s[this._entities.live_show_switch]?.state === "on");
     this._els.btnShow.classList.toggle("active", showOn);
 
-    const eff = s["select.ai_music_lights_effect"]?.state;
+    const eff = this._entities.effect_select ? s[this._entities.effect_select]?.state : null;
     for (const [id, btn] of Object.entries(this._els.effectBtns)) {
       btn.classList.toggle("active", id === eff);
     }
 
-    const pal = s["select.ai_music_lights_palette"]?.state;
+    const pal = this._entities.palette_select ? s[this._entities.palette_select]?.state : null;
     for (const [id, btn] of Object.entries(this._els.paletteBtns)) {
       btn.classList.toggle("active", id === pal);
     }
 
-    this._syncSlider(this._els.slIntensity, s["number.ai_music_lights_intensity"]?.state);
-    this._syncSlider(this._els.slSpeed, s["number.ai_music_lights_speed"]?.state);
-    this._syncSlider(this._els.slBudget, s["number.ai_music_lights_matter_budget"]?.state);
+    if (this._entities.intensity_number) {
+      this._syncSlider(this._els.slIntensity, s[this._entities.intensity_number]?.state);
+    }
+    if (this._entities.speed_number) {
+      this._syncSlider(this._els.slSpeed, s[this._entities.speed_number]?.state);
+    }
+    if (this._entities.budget_number) {
+      this._syncSlider(this._els.slBudget, s[this._entities.budget_number]?.state);
+    }
 
-    const status = s["sensor.ai_music_lights_status"];
+    const status = this._entities.status_sensor ? s[this._entities.status_sensor] : null;
     if (status) {
       const a = status.attributes || {};
       this._els.subtitle.textContent = `${status.state} | ${a.mood || "auto"} | ${a.ai_backend || "local"}`;
-      this._els.mRtt.textContent = `${a.avg_rtt_ms ?? "--"} ms`;
-      this._els.mHz.textContent = `${a.effective_room_hz ?? 0} Hz`;
-      this._els.mDelta.textContent = `${a.delta_savings_pct ?? 0}%`;
-      this._els.mBpm.textContent = `${a.bpm ?? "--"} BPM`;
       this._els.nixBanner.className = a.security_preempted ? "banner nixsoc" : "banner";
     }
   }
@@ -447,14 +588,18 @@ class AiMusicLightsCard extends HTMLElement {
       try {
         const t = await this._hass.connection.sendMessagePromise({ type: "ai_music_lights/telemetry" });
         if (t && this._built) {
-          this._els.mRtt.textContent = `${t.avg_rtt_ms ?? "--"} ms`;
-          this._els.mHz.textContent = `${t.effective_room_hz ?? 0} Hz`;
+          const p50 = t.ha_call_latency_p50_ms ?? t.avg_rtt_ms;
+          const p95 = t.ha_call_latency_p95_ms ?? p50;
+          this._els.mRtt.textContent = p50 !== undefined ? `${p50}/${p95} ms` : "--";
+          this._els.mHz.textContent = `${t.actual_tx_rate_hz ?? 0} TX/s`;
           this._els.mDelta.textContent = `${t.delta_savings_pct ?? 0}%`;
-          this._els.mBpm.textContent = `${t.bpm ?? "--"} BPM`;
+          this._els.mBpm.textContent = t.bpm ? `${t.bpm} BPM` : "--";
           this._els.nixBanner.className = t.security_preempted ? "banner nixsoc" : "banner";
         }
-      } catch (_err) {
-        // Ignore transient WS reconnects.
+      } catch (err) {
+        if (err && err.code === "unauthorized") {
+          this._setError("Telemetry requires an authenticated administrator session.");
+        }
       }
     }, 1500);
   }
@@ -468,31 +613,47 @@ class AiMusicLightsCard extends HTMLElement {
 
   async _startTabCapture() {
     this._stopAudioCapture();
-    if (!navigator.mediaDevices?.getDisplayMedia) return;
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      this._setError(
+        "Tab/system audio capture (getDisplayMedia) is not supported by this browser. Use a desktop Chromium browser or linux_audio_bridge.py."
+      );
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
-      // Immediately close video track; capture audio playback only (zero screen recording).
       for (const vt of stream.getVideoTracks()) {
         vt.stop();
         stream.removeTrack(vt);
       }
-      if (stream.getAudioTracks().length === 0) return;
+      if (stream.getAudioTracks().length === 0) {
+        this._setError(
+          "No audio track was shared. Re-try and enable 'Also share tab/system audio' in the browser prompt."
+        );
+        return;
+      }
+      this._setError("");
       this._attachDspStream(stream, "tab");
-    } catch (_err) {
+    } catch (err) {
       this._stopAudioCapture();
+      this._setError(`Tab audio capture failed (${err?.message || "permission denied or cancelled"}).`);
     }
   }
 
   async _startMicCapture() {
     this._stopAudioCapture();
-    if (!navigator.mediaDevices?.getUserMedia) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this._setError("Microphone API (getUserMedia) is unavailable in this browser context (HTTPS required).");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
+      this._setError("");
       this._attachDspStream(stream, "mic");
-    } catch (_err) {
+    } catch (err) {
       this._stopAudioCapture();
+      this._setError(`Microphone capture failed (${err?.message || "permission denied"}).`);
     }
   }
 
@@ -516,7 +677,9 @@ class AiMusicLightsCard extends HTMLElement {
       track.addEventListener("ended", () => this._stopAudioCapture());
     }
 
-    const bins = new Uint8Array(this._analyser.frequencyBinCount);
+    const binCount = this._analyser.frequencyBinCount;
+    const bins = new Uint8Array(binCount);
+    this._prevSpectrum = new Float32Array(binCount);
     this._dspTimer = setInterval(() => this._processDspFrame(bins), 66); // ~15 Hz bounded
   }
 
@@ -534,6 +697,7 @@ class AiMusicLightsCard extends HTMLElement {
       this._audioCtx = null;
     }
     this._analyser = null;
+    this._prevSpectrum = null;
     this._audioSourceMode = "none";
     this._bands = { bass: 0, mid: 0, high: 0, energy: 0, beat: false };
     if (this._built) {
@@ -545,30 +709,22 @@ class AiMusicLightsCard extends HTMLElement {
   }
 
   _processDspFrame(bins) {
-    if (!this._analyser || !this._hass?.connection) return;
+    if (!this._analyser || !this._hass?.connection || !this._audioCtx) return;
     this._analyser.getByteFrequencyData(bins);
 
-    const avgRange = (lo, hi) => {
-      let sum = 0;
-      const end = Math.min(hi, bins.length);
-      for (let i = lo; i < end; i++) sum += bins[i];
-      return Math.min(1, sum / Math.max(1, (end - lo) * 255));
-    };
+    const { bass, mid, high, energy, flux } = computeSpectrumFeatures(
+      bins,
+      this._prevSpectrum,
+      this._audioCtx.sampleRate,
+      this._analyser.fftSize
+    );
 
-    // 48kHz / 2048 -> ~23.4 Hz per bin
-    const bass = avgRange(1, 7);    // ~23-164 Hz
-    const mid = avgRange(10, 85);   // ~234-2000 Hz
-    const high = avgRange(170, 460); // ~4-10.7 kHz
-    const energy = Math.min(1, bass * 0.55 + mid * 0.30 + high * 0.15);
-
-    const flux = Math.max(0, bass - this._prevEnergy);
-    this._prevEnergy = bass;
     this._fluxHistory.push(flux);
     if (this._fluxHistory.length > 24) this._fluxHistory.shift();
     const meanFlux = this._fluxHistory.reduce((a, b) => a + b, 0) / this._fluxHistory.length;
 
     const now = performance.now();
-    const beat = flux > Math.max(0.06, meanFlux * 1.85) && (now - this._lastBeatTime) > 220;
+    const beat = flux > Math.max(0.05, meanFlux * 1.85) && (now - this._lastBeatTime) > 220;
     if (beat) {
       this._lastBeatTime = now;
       this._beatTimestamps.push(now);
@@ -585,18 +741,31 @@ class AiMusicLightsCard extends HTMLElement {
     this._bands = { bass, mid, high, energy, beat };
     const beatIntervalMs = 60000 / Math.max(60, this._bpm);
     const nextBeatMs = Math.max(0, Math.min(2000, beatIntervalMs - (now - this._lastBeatTime)));
+    this._frameSeq += 1;
 
-    this._hass.connection.sendMessage({
-      type: "ai_music_lights/audio_frame",
-      bass: Number(bass.toFixed(3)),
-      mid: Number(mid.toFixed(3)),
-      high: Number(high.toFixed(3)),
-      energy: Number(energy.toFixed(3)),
-      beat,
-      bpm: this._bpm,
-      next_beat_ms: Math.round(nextBeatMs),
-      source: this._audioSourceMode,
-    });
+    this._hass.connection
+      .sendMessagePromise({
+        type: "ai_music_lights/audio_frame",
+        bass: Number(bass.toFixed(3)),
+        mid: Number(mid.toFixed(3)),
+        high: Number(high.toFixed(3)),
+        energy: Number(energy.toFixed(3)),
+        beat,
+        bpm: this._bpm,
+        next_beat_ms: Math.round(nextBeatMs),
+        source: this._audioSourceMode,
+        source_ts_ms: Math.round(now),
+        seq: this._frameSeq,
+        session_id: this._sessionId,
+      })
+      .catch((err) => {
+        if (err && err.code === "unauthorized") {
+          this._setError(
+            "Audio stream rejected (unauthorized). Grant admin or add this user to LumenForge 'audio_allowed_users'."
+          );
+          this._stopAudioCapture();
+        }
+      });
   }
 
   _startCanvasLoop() {
@@ -630,9 +799,9 @@ class AiMusicLightsCard extends HTMLElement {
 
     const { bass, mid, high, beat } = this._bands;
     const vals = [
-      { v: bass, c: "#ff2d78", lbl: "BASS" },
-      { v: mid, c: "#00e5ff", lbl: "MID" },
-      { v: high, c: "#a855f7", lbl: "HIGH" },
+      { v: bass, c: "#ff2d78" },
+      { v: mid, c: "#00e5ff" },
+      { v: high, c: "#a855f7" },
     ];
     const barW = (w - 80) / 3;
     vals.forEach((b, idx) => {
@@ -648,14 +817,16 @@ class AiMusicLightsCard extends HTMLElement {
   }
 }
 
-if (!customElements.get("ai-music-lights-card")) {
+if (typeof customElements !== "undefined" && !customElements.get("ai-music-lights-card")) {
   customElements.define("ai-music-lights-card", AiMusicLightsCard);
 }
-window.customCards = window.customCards || [];
-if (!window.customCards.some((c) => c.type === "ai-music-lights-card")) {
-  window.customCards.push({
-    type: "ai-music-lights-card",
-    name: "LumenForge — Matter Hyper-Engine",
-    description: "Zero-cloud local Web Audio DSP and Matter telemetry controller.",
-  });
+if (typeof window !== "undefined") {
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === "ai-music-lights-card")) {
+    window.customCards.push({
+      type: "ai-music-lights-card",
+      name: "LumenForge — Matter Hyper-Engine",
+      description: "Zero-cloud local Web Audio DSP and Matter telemetry controller.",
+    });
+  }
 }
