@@ -17,12 +17,15 @@
           "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated usernames/IDs)",
           "ollama_enabled": "Enable optional local Ollama AI palette director",
           "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
-          "ollama_model": "Preferred Local Ollama Model"
+          "ollama_model": "Preferred Local Ollama Model",
+          "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
+          "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
         }
       }
     },
     "error": {
-      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host (127.0.0.1, localhost, host.containers.internal)."
+      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host (127.0.0.1, localhost, host.containers.internal).",
+      "invalid_matter_ws_url": "Matter server WebSocket URL must use ws(s):// pointing to a local or private LAN host only."
     },
     "abort": {
       "already_configured": "LumenForge is already configured."
@@ -45,12 +48,15 @@
           "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated usernames/IDs)",
           "ollama_enabled": "Enable optional local Ollama AI palette director",
           "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
-          "ollama_model": "Preferred Local Ollama Model"
+          "ollama_model": "Preferred Local Ollama Model",
+          "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
+          "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
         }
       }
     },
     "error": {
-      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host."
+      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host.",
+      "invalid_matter_ws_url": "Matter server WebSocket URL must target a local or private LAN host only."
     }
   }
 }

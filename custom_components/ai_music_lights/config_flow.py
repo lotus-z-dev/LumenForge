@@ -16,6 +16,7 @@ from .const import (
     CONF_CINEMA_AUTO,
     CONF_LIGHTS,
     CONF_MATTER_BUDGET,
+    CONF_MATTER_WS_URL,
     CONF_MEDIA_ENTITIES,
     CONF_OLLAMA_ENABLED,
     CONF_OLLAMA_MODEL,
@@ -24,22 +25,27 @@ from .const import (
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
     CONF_SYNC_OFFSET_MS,
+    CONF_TRANSPORT_MODE,
     DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
+    DEFAULT_MATTER_WS_URL,
     DEFAULT_MEDIA_ENTITIES,
     DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
+    DEFAULT_TRANSPORT_MODE,
     DOMAIN,
     MAX_MATTER_BUDGET,
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
     MIN_SYNC_OFFSET_MS,
+    TRANSPORT_MODES,
 )
 from .director import is_safe_local_ollama_url
+from .matter_native import is_safe_matter_server_url
 
 
 def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
@@ -115,6 +121,18 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_OLLAMA_MODEL,
                 default=defaults.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL),
             ): selector.TextSelector(),
+            vol.Optional(
+                CONF_TRANSPORT_MODE,
+                default=defaults.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=list(TRANSPORT_MODES))
+            )
+            if hasattr(selector, "SelectSelector")
+            else vol.In(TRANSPORT_MODES),
+            vol.Optional(
+                CONF_MATTER_WS_URL,
+                default=defaults.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL),
+            ): selector.TextSelector(),
         }
     )
 
@@ -161,6 +179,12 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_OLLAMA_ENABLED: ollama_enabled,
             CONF_OLLAMA_URL: ollama_url,
             CONF_OLLAMA_MODEL: str(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+            CONF_TRANSPORT_MODE: str(raw.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)).strip() or DEFAULT_TRANSPORT_MODE,
+            CONF_MATTER_WS_URL: (
+                str(raw.get(CONF_MATTER_WS_URL, "")).strip()
+                if is_safe_matter_server_url(str(raw.get(CONF_MATTER_WS_URL, "")))
+                else ""
+            ),
         }
         return self.async_create_entry(title="LumenForge", data=data)
 
@@ -175,8 +199,11 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
             ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
+            matter_ws = str(user_input.get(CONF_MATTER_WS_URL, "")).strip()
             if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
+            elif matter_ws and not is_safe_matter_server_url(matter_ws):
+                errors[CONF_MATTER_WS_URL] = "invalid_matter_ws_url"
             else:
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
@@ -187,6 +214,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_OLLAMA_ENABLED: ollama_enabled,
                     CONF_OLLAMA_URL: safe_url,
                     CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                    CONF_MATTER_WS_URL: matter_ws,
                 }
                 return self.async_create_entry(title="LumenForge", data=cleaned)
 
@@ -209,8 +237,11 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
             ollama_url = str(user_input.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
+            matter_ws = str(user_input.get(CONF_MATTER_WS_URL, "")).strip()
             if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
+            elif matter_ws and not is_safe_matter_server_url(matter_ws):
+                errors[CONF_MATTER_WS_URL] = "invalid_matter_ws_url"
             else:
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 cleaned = {
@@ -221,6 +252,7 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
                     CONF_OLLAMA_ENABLED: ollama_enabled,
                     CONF_OLLAMA_URL: safe_url,
                     CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                    CONF_MATTER_WS_URL: matter_ws,
                 }
                 return self.async_create_entry(title="", data=cleaned)
 

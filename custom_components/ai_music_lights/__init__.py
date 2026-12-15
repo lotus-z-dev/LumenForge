@@ -27,6 +27,7 @@ from .const import (
     CONF_CINEMA_AUTO,
     CONF_LIGHTS,
     CONF_MATTER_BUDGET,
+    CONF_MATTER_WS_URL,
     CONF_MEDIA_ENTITIES,
     CONF_OLLAMA_ENABLED,
     CONF_OLLAMA_MODEL,
@@ -35,15 +36,18 @@ from .const import (
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
     CONF_SYNC_OFFSET_MS,
+    CONF_TRANSPORT_MODE,
     DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
+    DEFAULT_MATTER_WS_URL,
     DEFAULT_MEDIA_ENTITIES,
     DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
+    DEFAULT_TRANSPORT_MODE,
     DOMAIN,
     EFFECTS,
     FRONTEND_CARD_URL,
@@ -59,6 +63,11 @@ from .effects import ChoreographyPlan, compute_choreography_tick
 from .lumen_clock import LumenClock
 from .lumen_guard import PhotosensitiveGuard
 from .lumen_predict import PredictiveTransitionOptimizer
+from .matter_native import (
+    MatterNativeBridge,
+    build_color_command,
+    build_level_command,
+)
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
 from .scheduler import MatterHyperScheduler
@@ -132,9 +141,44 @@ class AiMusicLightsRuntime:
         self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
         self.guard = PhotosensitiveGuard()
         self.predictor = PredictiveTransitionOptimizer()
+        self.matter_bridge = MatterNativeBridge(
+            self.light_entities,
+            ws_url=str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL)),
+            mode=str(cfg.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)),
+        )
         self._state_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
+            eid = str(payload.get("entity_id", ""))
+            if (
+                service_name == "turn_on"
+                and eid
+                and self.matter_bridge.is_native_ready_for(eid)
+            ):
+                tgt = self.matter_bridge.get_target(eid)
+                if tgt is not None:
+                    trans_sec = float(payload.get("transition", 0.0) or 0.0)
+                    cmds: list[dict[str, Any]] = []
+                    if "brightness_pct" in payload:
+                        cmds.append(build_level_command(int(payload["brightness_pct"]), trans_sec))
+                    if "hs_color" in payload or "color_temp_kelvin" in payload:
+                        hs = tuple(payload.get("hs_color", (0.0, 0.0)))
+                        kelvin = payload.get("color_temp_kelvin")
+                        cc = build_color_command(
+                            (float(hs[0]), float(hs[1])),
+                            trans_sec,
+                            color_feature_map=tgt.color_feature_map,
+                            kelvin=int(kelvin) if kelvin is not None else None,
+                        )
+                        if cc is not None:
+                            cmds.append(cc)
+                    if cmds:
+                        try:
+                            await self.matter_bridge.async_send_commands(eid, cmds)
+                            return
+                        except Exception as exc:
+                            _LOGGER.debug("Matter Native fallback to HA Universal for %s: %s", eid, exc)
+                            self.matter_bridge.fallback_to_universal_count += 1
             await hass.services.async_call("light", service_name, payload, blocking=True)
 
         self.scheduler = MatterHyperScheduler(
@@ -213,6 +257,7 @@ class AiMusicLightsRuntime:
         async with self._state_lock:
             if preempted or self.preemption.is_preempted():
                 await self.scheduler.async_preempt_and_fence()
+                await self.matter_bridge.async_stop_all_transitions()
                 self.predictor.reset()
                 await self.preemption.async_end_session(skip_restore=True)
                 self._status_label = "preempted_by_security"
@@ -265,6 +310,7 @@ class AiMusicLightsRuntime:
         self.media_watcher.stop()
         self.preemption.stop()
         await self.scheduler.async_stop()
+        await self.matter_bridge.async_disconnect()
         await self.preemption.async_end_session()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -535,6 +581,7 @@ class AiMusicLightsRuntime:
             "sync_offset_ms": self.sync_offset_ms,
             "clock": self.clock.get_telemetry(),
             "render_optimizer": self.predictor.get_telemetry(),
+            "matter_native": self.matter_bridge.get_telemetry(),
             "mood": self._active_plan.mood,
             "bpm": round(audio.bpm, 1) if audio else None,
             "tempo_hint_bpm": round(self._active_plan.bpm, 1),

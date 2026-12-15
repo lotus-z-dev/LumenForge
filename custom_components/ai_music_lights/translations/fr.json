@@ -17,12 +17,15 @@
           "audio_allowed_users": "Utilisateurs audio non-admin autorisés (noms ou IDs séparés par virgule)",
           "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
           "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
-          "ollama_model": "Modèle Ollama local préféré"
+          "ollama_model": "Modèle Ollama local préféré",
+          "transport_mode": "Mode de transport Matter (auto / universal / matter_native / research)",
+          "matter_ws_url": "URL WebSocket optionnelle du serveur Matter local (ws://...)"
         }
       }
     },
     "error": {
-      "invalid_local_ollama_url": "L'URL Ollama doit pointer uniquement vers un hôte local (127.0.0.1, localhost, host.containers.internal)."
+      "invalid_local_ollama_url": "L'URL Ollama doit pointer uniquement vers un hôte local (127.0.0.1, localhost, host.containers.internal).",
+      "invalid_matter_ws_url": "L'URL WebSocket du serveur Matter doit utiliser ws(s):// vers un hôte local ou privé uniquement."
     },
     "abort": {
       "already_configured": "LumenForge est déjà configuré."
@@ -45,12 +48,15 @@
           "audio_allowed_users": "Utilisateurs audio non-admin autorisés (noms ou IDs séparés par virgule)",
           "ollama_enabled": "Activer le directeur IA Ollama local (optionnel)",
           "ollama_url": "URL Ollama local (boucle locale + port sûr uniquement)",
-          "ollama_model": "Modèle Ollama local préféré"
+          "ollama_model": "Modèle Ollama local préféré",
+          "transport_mode": "Mode de transport Matter (auto / universal / matter_native / research)",
+          "matter_ws_url": "URL WebSocket optionnelle du serveur Matter local (ws://...)"
         }
       }
     },
     "error": {
-      "invalid_local_ollama_url": "L'URL Ollama doit pointer uniquement vers un hôte local."
+      "invalid_local_ollama_url": "L'URL Ollama doit pointer uniquement vers un hôte local.",
+      "invalid_matter_ws_url": "L'URL WebSocket Matter doit pointer vers un hôte local ou privé uniquement."
     }
   }
 }

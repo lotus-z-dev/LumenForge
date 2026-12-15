@@ -1,14 +1,15 @@
 # LumenForge — Passation & Suivi de Projet (CONTEXTE.md)
 
 - **Dépôt local :** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`)
-- **Branche active :** `feat/nextgen-phases-2-4` (créée depuis `checkpoint/phase1-foundation` @ `b6b1633`; `main` @ `1c5ede1` intact)
+- **Branche active :** `feat/nextgen-phases-5-10` (créée depuis `feat/nextgen-phases-2-4` @ `3762580`; `main` @ `1c5ede1` intact)
 - **Tags & Archive de secours :**
   - `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
   - `checkpoint/phase1-foundation` (`b6b1633`)
   - `checkpoint/phase2-audio` (`a771f0c`)
   - `checkpoint/phase3-clock` (`c4b21d7`)
+  - `checkpoint/phase4-render` (`7e5335e`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `2.4.0-dev` (Phases 1 à 4 complétées hors-ligne; en attente d'entrée en Phase 5 / vérification `matterjs-server` sur `nixcenter`)
+- **Version courante :** `2.5.0-dev` (Phase 5 — Matter Native Mode complétée hors-ligne après inspection réelle en lecture seule sur `nixcenter`)
 
 ## Etat vérifié (15 décembre 2026)
 
@@ -44,7 +45,12 @@
    - `lumen_render.py` : colorimétrie perceptuelle OKLab/OKLCH exacte + `gamut_clip_oklch` sRGB strict + `oklch_to_xy` D65 + courbe de luminance perceptuelle, `VirtualCanvas` 2D agnostique, nouveaux effets musicaux (`ambient_flow`, `harmonic_flow`, `chill`, `jazz_lounge`, `classical`, `electronic`, `immersive_room`, `custom_choreography`) et repli doux sans flashs en silence ou confiance rythmique faible (`< 0.25`).
    - `lumen_predict.py` : `PredictiveTransitionOptimizer` (filtrage des variations imperceptibles `delta_E < 0.015` et quantification des transitions matérielles Matter au dixième de seconde `0.1 s`), tout en maintenant `PhotosensitiveGuard` 100% non contournable.
 
+7. **Audit réel lecture seule sur `nixcenter` & Phase 5 — Matter Native Mode (`v2.5.0-dev`, `PASS` inspection + hors-ligne / `UNKNOWN` envoi matériel live) :**
+   - Inspection empirique en lecture seule sur `nixcenter` : Home Assistant `2026.12.2` en conteneur Podman rootless et VM VLAN 41 `matterjs-server` déjà en `matter-server/1.6.1 (matter.js/0.18.1)`, WebSocket Schema `15` (Wi-Fi `Matterine`, Thread désactivé). Aucune mise à jour urgente de `matterjs-server` requise pour Schema 15 et `batched_device_commands`.
+   - Capacités observées sur les 8 ampoules Tapo `Smart Multicolor Bulb` fw `1.3.0` (7 en ligne, 1 hors ligne) : `LevelControl` FeatureMap `3` (transition matérielle supportée), `ColorControl` FeatureMap `25` (HS + XY + CT supportés, `EnhancedHue` absent), `Groups` (`0x0004`) = Oui, `GroupKeyManagement` (`0x003F`) = Oui, `ScenesManagement` (`0x0062`) = Non, `Groupcast` (`0x0065`) = Non.
+   - `matter_native.py` : intermédiaire à moindre privilège strictement borné aux entités autorisées et clusters `{0x0006, 0x0008, 0x0300}`, transport `batched_device_commands` pur stdlib, respect strict du `FeatureMap`, validation anti-SSRF locale/privée `ws(s)://`, arrêt `StopWithOnOff` sur préemption et repli transparent vers Universal Mode.
+
 ## Prochaines étapes prioritaires
 
-1. Phase 5 — Matter Native Mode (vérification de `matterjs-server` et Home Assistant sur `nixcenter` après bascule tailnet et accord explicite de Maître, évaluation de mise à jour pour support Groupcast).
-2. Phase 6 — Groupcast (après inspection de la version réelle de `matterjs-server`).
+1. Phase 6 — Groupcast & Matter Groups + proposition upstream `matterjs-server`.
+2. Phases 7 à 10 — `LumenBench`, `LumenHardware` + `LumenAdaptive`, `LumenStudio`, documentation vulgarisée bilingue complète, audit de sécurité final HA et release `v3.0.0`.
