@@ -1,7 +1,7 @@
 # LumenForge — Passation & Suivi de Projet (CONTEXTE.md)
 
 - **Dépôt local :** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`)
-- **Branche active :** `feat/nextgen-phases-5-10` (créée depuis `feat/nextgen-phases-2-4` @ `3762580`; `main` @ `1c5ede1` intact)
+- **Branche active :** `main` (fusion *fast-forward* de `feat/nextgen-phases-5-10` complétée)
 - **Tags & Archive de secours :**
   - `backup/v2.0.0-pre-nextgen` (`1c5ede1`)
   - `checkpoint/phase1-foundation` (`b6b1633`)
@@ -13,9 +13,9 @@
   - `checkpoint/phase7-lumenbench` (`a691e1d`)
   - `checkpoint/phase8-hardware-adaptive` (`6d48431`)
   - `checkpoint/phase9-lumenstudio` (`191874f`)
-  - `checkpoint/phase10-v3.0.0` (`v3.0.0`)
+  - `checkpoint/phase10-v3.0.0` (`51095d8`) et `v3.0.0` (sur `main`)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version courante :** `3.0.0` (Phases 1 à 10 complétées hors-ligne + Audit de Sécurité HA `PASS`)
+- **Version courante :** `3.0.0` (Phases 1 à 10 fusionnées dans `main` + Audit de Sécurité HA `PASS` ; script privé `deploy-to-nixcenter.sh` mis à jour pour `v3.0.0`, prêt pour déploiement sur `nixcenter`)
 
 ## Etat vérifié (15 décembre 2026)
 
