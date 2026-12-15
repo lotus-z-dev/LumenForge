@@ -1,4 +1,4 @@
-"""Switch platform for AI Music Lights v2."""
+"""Switch platform for LumenForge (AI Music Lights)."""
 
 from __future__ import annotations
 
@@ -34,11 +34,15 @@ class _BaseSwitch(SwitchEntity):
     def __init__(self, runtime: AiMusicLightsRuntime, entry_id: str) -> None:
         self._runtime = runtime
         self._attr_device_info = device_info_for_entry(entry_id)
+        self._last_written_value: bool | None = None
 
     async def async_added_to_hass(self) -> None:
         @callback
         def _refresh() -> None:
-            self.async_write_ha_state()
+            cur = self.is_on
+            if cur != self._last_written_value:
+                self._last_written_value = cur
+                self.async_write_ha_state()
 
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_STATE_UPDATE, _refresh))
 

@@ -1,4 +1,4 @@
-"""Home Assistant integration: LumenForge (AI Music Lights v2 — Matter Hyper-Engine)."""
+"""Home Assistant integration: LumenForge (AI Music Lights — Matter Hyper-Engine)."""
 
 from __future__ import annotations
 
@@ -23,18 +23,22 @@ from .audio_ws import AudioFrameStore, async_register_ws_commands
 from .const import (
     BRAND_NAME,
     CONF_ALLOW_HARD_BLACKOUT,
+    CONF_AUDIO_ALLOWED_USERS,
     CONF_CINEMA_AUTO,
     CONF_LIGHTS,
     CONF_MATTER_BUDGET,
     CONF_MEDIA_ENTITIES,
+    CONF_OLLAMA_ENABLED,
     CONF_OLLAMA_MODEL,
     CONF_OLLAMA_URL,
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
+    DEFAULT_AUDIO_ALLOWED_USERS,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
     DEFAULT_MEDIA_ENTITIES,
+    DEFAULT_OLLAMA_ENABLED,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PREEMPT_ENTITIES,
@@ -44,11 +48,11 @@ from .const import (
     MAX_MATTER_BUDGET,
     MIN_MATTER_BUDGET,
     SIGNAL_STATE_UPDATE,
-    STATUS_THROTTLE_SEC,
     VERSION,
 )
 from .director import AiLightingDirector
 from .effects import ChoreographyPlan, compute_choreography_tick
+from .lumen_guard import PhotosensitiveGuard
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
 from .scheduler import MatterHyperScheduler
@@ -69,19 +73,27 @@ CONFIG_SCHEMA = vol.Schema(
 )
 
 
+def _parse_allowed_users(raw: Any) -> set[str]:
+    if isinstance(raw, (list, tuple, set)):
+        return {str(u).strip() for u in raw if str(u).strip()}
+    if isinstance(raw, str):
+        return {part.strip() for part in raw.split(",") if part.strip()}
+    return set()
+
+
 def device_info_for_entry(entry_id: str) -> DeviceInfo:
     """Return shared Home Assistant DeviceInfo for all LumenForge entities."""
     return DeviceInfo(
         identifiers={(DOMAIN, entry_id)},
         name="AI Music Lights",
         manufacturer=BRAND_NAME,
-        model="LumenForge Matter Hyper-Engine v2",
+        model="LumenForge Matter Hyper-Engine",
         sw_version=VERSION,
     )
 
 
 class AiMusicLightsRuntime:
-    """Central runtime coordinating watchers, AI director, audio DSP, and Matter Hyper-Scheduler."""
+    """Central runtime coordinating watchers, AI director, audio DSP, guardrails, and scheduler."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
@@ -93,6 +105,9 @@ class AiMusicLightsRuntime:
         self.preempt_entities: list[str] = list(cfg.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES)
         self.allow_hard_blackout = bool(cfg.get(CONF_ALLOW_HARD_BLACKOUT, False))
         self.cinema_auto = bool(cfg.get(CONF_CINEMA_AUTO, True))
+        self.audio_allowed_users: set[str] = _parse_allowed_users(
+            cfg.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
+        )
 
         self.enabled = True
         self.force_show = False
@@ -105,6 +120,7 @@ class AiMusicLightsRuntime:
         )
 
         self.audio_store = AudioFrameStore()
+        self.guard = PhotosensitiveGuard()
         self._state_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
@@ -115,6 +131,7 @@ class AiMusicLightsRuntime:
             _call_light,
             hass.states.get,
             budget_cmd_per_sec=self.matter_budget,
+            guard=self.guard,
         )
 
         try:
@@ -128,6 +145,7 @@ class AiMusicLightsRuntime:
             str(cfg.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)),
             self.light_entities,
             cinema_auto=self.cinema_auto,
+            ollama_enabled=bool(cfg.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED)),
         )
 
         self.media_watcher = MediaWatcher(hass, self.media_entities, self._on_media_change)
@@ -146,15 +164,33 @@ class AiMusicLightsRuntime:
         self._main_task: asyncio.Task[None] | None = None
         self._wakeup = asyncio.Event()
         self._running = False
-        self._last_dispatch_ts = 0.0
+        self._last_coarse_sig: tuple[Any, ...] | None = None
         self._idle_since: float | None = None
         self._status_label = "idle"
         self._start_ts = time.monotonic()
 
+    def _coarse_signature(self) -> tuple[Any, ...]:
+        audio = self.audio_store.get_active_frame()
+        return (
+            self._status_label,
+            self.enabled,
+            self.force_show,
+            self.effect_mode,
+            self.palette_name,
+            self.intensity_pct,
+            self.speed_mult,
+            self.matter_budget,
+            self._active_plan.mood,
+            self.director.backend_status,
+            audio.source if audio else "none",
+            self.preemption.is_preempted(),
+            self.preemption.preemption_reason,
+        )
+
     def _notify_ui(self, *, force: bool = False) -> None:
-        now = time.monotonic()
-        if force or (now - self._last_dispatch_ts) >= STATUS_THROTTLE_SEC:
-            self._last_dispatch_ts = now
+        sig = self._coarse_signature()
+        if force or sig != self._last_coarse_sig:
+            self._last_coarse_sig = sig
             async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE)
 
     def _on_media_change(self, snap: MediaSnapshot) -> None:
@@ -164,10 +200,13 @@ class AiMusicLightsRuntime:
     async def _on_preempt_change(self, preempted: bool) -> None:
         async with self._state_lock:
             if preempted or self.preemption.is_preempted():
-                await self.scheduler.async_pause_and_drain()
+                await self.scheduler.async_preempt_and_fence()
                 await self.preemption.async_end_session(skip_restore=True)
                 self._status_label = "preempted_by_security"
-                _LOGGER.info("LumenForge yielded immediately to active security alert")
+                _LOGGER.info(
+                    "LumenForge yielded immediately (%s)",
+                    self.preemption.preemption_reason,
+                )
             else:
                 if self.enabled:
                     self.scheduler.resume()
@@ -192,7 +231,8 @@ class AiMusicLightsRuntime:
         self.preemption.start()
         self._media_snapshot = self.media_watcher.get_active_snapshot()
 
-        self._spawn_background(self._async_probe_and_notify(), "lumenforge_ollama_probe")
+        if self.director.ollama_enabled:
+            self._spawn_background(self._async_probe_and_notify(), "lumenforge_ollama_probe")
         self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
         self._notify_ui(force=True)
 
@@ -230,6 +270,7 @@ class AiMusicLightsRuntime:
                 return
             await self.scheduler.async_pause_and_drain()
             self.scheduler.reset_session_cache()
+            self.guard.reset()
             await self.preemption.async_end_session()
             self._status_label = "disabled"
         self._notify_ui(force=True)
@@ -293,7 +334,7 @@ class AiMusicLightsRuntime:
             return
         self._last_track_key = track_key
         self._active_plan = self.director.get_initial_plan(title, artist, media_type)
-        if self.director.ollama_available and self._active_plan.source != "ollama":
+        if self.director.ollama_enabled and self.director.ollama_available and self._active_plan.source != "ollama":
             if self._bg_ai_task is not None and not self._bg_ai_task.done():
                 self._bg_ai_task.cancel()
             base = self._active_plan
@@ -311,11 +352,14 @@ class AiMusicLightsRuntime:
 
     async def _choreography_loop(self) -> None:
         step_idx = 0
+        next_deadline = time.monotonic()
         while self._running:
             try:
                 if not getattr(self.hass, "is_running", True):
                     await asyncio.sleep(0.5)
+                    next_deadline = time.monotonic()
                     continue
+
                 if not self.enabled:
                     self._status_label = "disabled"
                     self.scheduler.update_room_hz(0.0)
@@ -325,10 +369,11 @@ class AiMusicLightsRuntime:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=2.0)
                     except asyncio.TimeoutError:
                         pass
+                    next_deadline = time.monotonic()
                     continue
 
                 if self.preemption.is_preempted():
-                    await self.scheduler.async_pause_and_drain()
+                    await self.scheduler.async_preempt_and_fence()
                     await self.preemption.async_end_session(skip_restore=True)
                     self._status_label = "preempted_by_security"
                     self.scheduler.update_room_hz(0.0)
@@ -338,10 +383,11 @@ class AiMusicLightsRuntime:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=1.5)
                     except asyncio.TimeoutError:
                         pass
+                    next_deadline = time.monotonic()
                     continue
 
                 snap = self.media_watcher.get_active_snapshot()
-                audio = self.audio_store.get_active_frame()
+                audio = self.audio_store.get_active_frame(consume_beat=True)
                 active = snap.is_playing or self.force_show or (audio is not None)
 
                 if not active or not self.light_entities:
@@ -350,6 +396,7 @@ class AiMusicLightsRuntime:
                         self._idle_since = time.monotonic()
                     elif (time.monotonic() - self._idle_since) >= 4.0:
                         self.scheduler.reset_session_cache()
+                        self.guard.reset()
                         await self.preemption.async_end_session()
                     self._status_label = "idle"
                     self._notify_ui()
@@ -358,11 +405,13 @@ class AiMusicLightsRuntime:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=1.5)
                     except asyncio.TimeoutError:
                         pass
+                    next_deadline = time.monotonic()
                     continue
 
                 self._idle_since = None
                 session_ok = await self.preemption.async_begin_session(self.light_entities)
                 if not session_ok or self.preemption.is_preempted() or not self.enabled:
+                    next_deadline = time.monotonic()
                     continue
                 self.scheduler.resume()
 
@@ -384,6 +433,7 @@ class AiMusicLightsRuntime:
                     eid: self.scheduler.get_lead_time_sec(eid)
                     for eid in self.light_entities
                 }
+                now = time.monotonic()
                 targets, sleep_sec, room_hz = compute_choreography_tick(
                     self.light_entities,
                     effective_mode,
@@ -391,7 +441,7 @@ class AiMusicLightsRuntime:
                     self._active_plan,
                     audio,
                     step_idx=step_idx,
-                    elapsed_sec=time.monotonic() - self._start_ts,
+                    elapsed_sec=now - self._start_ts,
                     intensity_pct=self.intensity_pct,
                     speed_mult=self.speed_mult,
                     min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
@@ -400,6 +450,7 @@ class AiMusicLightsRuntime:
                 self.scheduler.update_room_hz(room_hz)
 
                 for tgt in targets:
+                    ttl = max(0.25, sleep_sec * 2.5) if tgt.is_fast_effect else max(1.0, tgt.transition_sec)
                     self.scheduler.enqueue_frame(
                         tgt.entity_id,
                         tgt.hs_color,
@@ -407,16 +458,26 @@ class AiMusicLightsRuntime:
                         tgt.transition_sec,
                         allow_hard_blackout=self.allow_hard_blackout,
                         is_fast_effect=tgt.is_fast_effect,
+                        max_age_sec=ttl,
+                        now=now,
                     )
 
                 step_idx += 1
                 self._notify_ui()
-                await asyncio.sleep(sleep_sec)
+
+                # Monotonic deadline scheduling avoids cumulative asyncio.sleep drift.
+                next_deadline += sleep_sec
+                after = time.monotonic()
+                if next_deadline < after - sleep_sec:
+                    next_deadline = after + sleep_sec
+                wait_sec = max(0.005, next_deadline - after)
+                await asyncio.sleep(wait_sec)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 _LOGGER.warning("LumenForge choreography loop error: %s", exc)
                 await asyncio.sleep(1.0)
+                next_deadline = time.monotonic()
 
     def get_telemetry_snapshot(self) -> dict[str, Any]:
         sched = self.scheduler.get_telemetry()
@@ -430,12 +491,14 @@ class AiMusicLightsRuntime:
             "intensity_pct": self.intensity_pct,
             "speed_mult": self.speed_mult,
             "mood": self._active_plan.mood,
-            "bpm": round(audio.bpm if audio else self._active_plan.bpm, 1),
+            "bpm": round(audio.bpm, 1) if audio else None,
+            "tempo_hint_bpm": round(self._active_plan.bpm, 1),
             "ai_backend": self.director.backend_status,
             "track_title": self._media_snapshot.title,
             "track_artist": self._media_snapshot.artist,
             "audio_source": audio.source if audio else "none",
             "security_preempted": self.preemption.is_preempted(),
+            "preemption_reason": self.preemption.preemption_reason,
             **sched,
         }
 

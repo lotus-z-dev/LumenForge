@@ -14,7 +14,11 @@ PHI = 1.618033988749895
 
 @dataclass(frozen=True)
 class ChoreographyPlan:
-    """Active lighting choreography produced by AI Director or deterministic classifier."""
+    """Active lighting choreography produced by AI Director or deterministic classifier.
+
+    Note: ``bpm`` is strictly an artistic tempo hint fallback when no live DSP audio
+    stream is active; it is never reported as measured audio BPM.
+    """
 
     colors_hs: tuple[tuple[float, float], ...]
     recommended_effect: str
@@ -27,7 +31,7 @@ class ChoreographyPlan:
 
 @dataclass(frozen=True)
 class AudioFrame:
-    """Latest real-time 3-band FFT & beat telemetry from local browser/Linux DSP."""
+    """Latest real-time DSP telemetry from local browser or Linux monitor client."""
 
     bass: float = 0.0
     mid: float = 0.0
@@ -38,6 +42,10 @@ class AudioFrame:
     next_beat_ms: float = 0.0
     source: str = "none"
     timestamp: float = 0.0
+    source_ts_ms: float | None = None
+    seq: int = 0
+    session_id: str = ""
+    confidence: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -51,13 +59,18 @@ class LightTarget:
     is_fast_effect: bool
 
 
-def room_group_of(entity_id: str) -> str:
-    """Derive logical room bucket from entity_id for spatial wave choreography."""
-    eid = entity_id.lower()
-    for room in ("salon", "cuisine", "entree", "salle_de_bains"):
-        if room in eid:
-            return room
-    return "other"
+def room_group_of(
+    entity_id: str,
+    zone_map: dict[str, str] | None = None,
+) -> str:
+    """Derive generic logical zone bucket from explicit zone_map or entity prefix."""
+    if zone_map and entity_id in zone_map:
+        return str(zone_map[entity_id])
+    name = entity_id.lower().split(".", 1)[-1]
+    parts = [p for p in name.split("_") if p]
+    if len(parts) >= 2:
+        return parts[0]
+    return "default"
 
 
 def assign_light_roles(entity_ids: list[str], override: dict[str, str] | None = None) -> dict[str, str]:
@@ -218,7 +231,11 @@ def compute_choreography_tick(
     live_audio = audio is not None and audio.source != "none"
 
     targets: list[LightTarget] = []
-    room_order = {"salon": 0, "cuisine": 1, "entree": 2, "salle_de_bains": 3, "other": 4}
+    seen_zones: dict[str, int] = {}
+    for eid in entity_ids:
+        z = room_group_of(eid)
+        if z not in seen_zones:
+            seen_zones[z] = len(seen_zones)
 
     if effect == "spatial_strobe":
         # WLED-class phase-staggered ring: only 1 or 2 staggered bulbs fire per fast sub-step.
@@ -287,7 +304,7 @@ def compute_choreography_tick(
         # Room-to-room physical wave with native Matter MCU hardware interpolation.
         trans = max(0.55, min(1.8, 1.0 / speed))
         for i, eid in enumerate(entity_ids):
-            r_idx = room_order.get(room_group_of(eid), i)
+            r_idx = seen_zones.get(room_group_of(eid), i)
             hs = colors[(step_idx + r_idx) % len(colors)]
             # Keep brightness steady during color_chase -> Delta Splitter sends ColorControl ONLY!
             b = int(round(92 * scale))
@@ -341,9 +358,8 @@ def compute_choreography_tick(
     if effect == "cinema_ambient":
         # Zero-flicker warm/indigo cinema bias lighting.
         for i, eid in enumerate(entity_ids):
-            is_salon = room_group_of(eid) == "salon"
             hs = (228.0, 82.0) if (i % 2 == 0) else (28.0, 75.0)
-            b = 12 if is_salon else 18
+            b = 12 if (i % 2 == 0) else 18
             targets.append(LightTarget(eid, hs, b, 3.0, False))
         return (targets, 4.0, 0.25)
 

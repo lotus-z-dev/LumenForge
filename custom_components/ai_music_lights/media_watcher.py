@@ -58,7 +58,7 @@ def inspect_media_entity(entity_id: str, state_obj: Any) -> MediaSnapshot:
     is_cinema = is_playing and (
         media_type in ("movie", "tvshow", "video", "episode")
         or (
-            any(tok in entity_id.lower() for tok in ("projecteur", "google_tv", "chromecast", "tv"))
+            any(tok in entity_id.lower() for tok in ("projector", "google_tv", "chromecast", "tv"))
             and media_type != "music"
             and bool(title)
         )

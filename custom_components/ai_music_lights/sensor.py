@@ -1,4 +1,4 @@
-"""Sensor platform for AI Music Lights v2 (Throttled Live Status & Matter Telemetry)."""
+"""Sensor platform for LumenForge (Low-Churn Status Sensor — Zero Volatile Recorder Writes)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ async def async_setup_entry(
 
 
 class AiMusicLightsStatusSensor(SensorEntity):
-    """Throttled status and Matter telemetry sensor (zero SQLite bloat)."""
+    """Low-churn coarse status sensor (high-frequency telemetry stays in WebSocket RAM only)."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -36,11 +36,15 @@ class AiMusicLightsStatusSensor(SensorEntity):
     def __init__(self, runtime: AiMusicLightsRuntime, entry_id: str) -> None:
         self._runtime = runtime
         self._attr_device_info = device_info_for_entry(entry_id)
+        self._last_published: tuple[str, tuple[tuple[str, Any], ...]] | None = None
 
     async def async_added_to_hass(self) -> None:
         @callback
         def _refresh() -> None:
-            self.async_write_ha_state()
+            sig = (self.native_value, tuple(sorted(self.extra_state_attributes.items())))
+            if sig != self._last_published:
+                self._last_published = sig
+                self.async_write_ha_state()
 
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_STATE_UPDATE, _refresh))
 
@@ -55,12 +59,9 @@ class AiMusicLightsStatusSensor(SensorEntity):
             "effect": snap["effect"],
             "palette": snap["palette"],
             "mood": snap["mood"],
-            "bpm": snap["bpm"],
             "ai_backend": snap["ai_backend"],
             "audio_source": snap["audio_source"],
-            "avg_rtt_ms": snap["avg_rtt_ms"],
-            "effective_room_hz": snap["effective_room_hz"],
-            "delta_savings_pct": snap["delta_savings_pct"],
             "online_lights": snap["online_lights"],
             "security_preempted": snap["security_preempted"],
+            "preemption_reason": snap["preemption_reason"],
         }

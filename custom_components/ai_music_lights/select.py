@@ -1,4 +1,4 @@
-"""Select platform for AI Music Lights v2 (Effect Mode & Palette)."""
+"""Select platform for LumenForge (Effect Mode & Palette)."""
 
 from __future__ import annotations
 
@@ -32,11 +32,15 @@ class _BaseSelect(SelectEntity):
     def __init__(self, runtime: AiMusicLightsRuntime, entry_id: str) -> None:
         self._runtime = runtime
         self._attr_device_info = device_info_for_entry(entry_id)
+        self._last_written_value: str | None = None
 
     async def async_added_to_hass(self) -> None:
         @callback
         def _refresh() -> None:
-            self.async_write_ha_state()
+            cur = self.current_option
+            if cur != self._last_written_value:
+                self._last_written_value = cur
+                self.async_write_ha_state()
 
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_STATE_UPDATE, _refresh))
 
