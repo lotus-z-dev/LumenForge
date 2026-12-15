@@ -547,10 +547,12 @@ class MatterHyperScheduler:
                     st.record_error(err_now)
                     st.consecutive_errors += 1
                     if st.consecutive_errors >= self._max_errors:
-                        st.circuit_open_until = err_now + self._circuit_breaker_sec
+                        retries = min(4, st.consecutive_errors - self._max_errors)
+                        cooldown = self._circuit_breaker_sec * (2 ** retries)
+                        st.circuit_open_until = err_now + cooldown
                         _LOGGER.warning(
                             "Circuit breaker open %.0fs for %s after %d errors (%s)",
-                            self._circuit_breaker_sec,
+                            cooldown,
                             entity_id,
                             st.consecutive_errors,
                             exc,

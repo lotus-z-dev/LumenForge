@@ -473,6 +473,7 @@ class MatterNativeBridge:
         self._timeout_sec = max(0.3, min(10.0, float(timeout_sec)))
 
         self._targets: dict[str, MatterNodeTarget] = {}
+        self._native_retry_after: dict[str, float] = {}
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._connected = False
@@ -548,7 +549,11 @@ class MatterNativeBridge:
     def is_native_ready_for(self, entity_id: str) -> bool:
         if self._mode_requested == "universal":
             return False
-        return self._connected and self.get_target(entity_id) is not None
+        return (
+            self._connected
+            and self.get_target(entity_id) is not None
+            and time.monotonic() >= self._native_retry_after.get(entity_id, 0.0)
+        )
 
     def can_attempt_reconnect(self, now: float | None = None) -> bool:
         """Return True when Matter Native should attempt a backoff-gated reconnect."""
@@ -849,6 +854,9 @@ class MatterNativeBridge:
                 raise asyncio.TimeoutError
             msg = await self._async_rpc(payload, timeout_sec=remaining)
             if "error_code" in msg:
+                # Let subsequent cues use Home Assistant. This invoke may
+                # have reached the lamp, so never replay it on another path.
+                self._native_retry_after[entity_id] = time.monotonic() + 300.0
                 raise RuntimeError("Matter server rejected the lighting command")
             if payload["command"] == "batched_device_commands":
                 self.batched_invokes_sent += 1

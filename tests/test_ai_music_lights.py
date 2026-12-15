@@ -703,7 +703,11 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             runtime._wakeup.set()
             await asyncio.sleep(0.2)
             self.assertFalse(any(p.get("entity_id") == lamp for _, _, p in hass.service_calls[start:]))
-            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True})
+            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "tab"})
+            runtime._wakeup.set()
+            await asyncio.sleep(0.1)
+            self.assertTrue(runtime._show_active)
+            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "linux"})
             runtime._wakeup.set()
             async with asyncio.timeout(1):
                 while runtime._show_active:
@@ -1795,6 +1799,24 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
         if masked:
             data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
         return opcode, data
+
+    async def test_native_rejection_backs_off_only_the_affected_light(self) -> None:
+        first, second = "light.first", "light.second"
+        bridge = MatterNativeBridge([first, second])
+        bridge.register_targets([
+            MatterNodeTarget(entity_id=first, node_id=1),
+            MatterNodeTarget(entity_id=second, node_id=2),
+        ])
+        bridge._connected = True
+        bridge._writer = mock.Mock()
+        bridge._reader = mock.Mock()
+        with mock.patch.object(bridge, "_async_rpc", new_callable=mock.AsyncMock) as rpc:
+            rpc.return_value = {"error_code": 1}
+            with self.assertRaisesRegex(RuntimeError, "rejected"):
+                await bridge.async_send_commands(first, [build_level_command(60, 0.1)])
+            self.assertFalse(bridge.is_native_ready_for(first))
+            self.assertTrue(bridge.is_native_ready_for(second))
+            rpc.assert_awaited_once()
 
     async def test_matter_native_pong_multiplex_and_instant_disconnect_on_dead_socket(self) -> None:
         pong_received = asyncio.Event()

@@ -17,6 +17,13 @@
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
 - **Version de travail** `3.4.1` sur `main`.
 
+## Panne Cast et rejet Matter (15 décembre 2026)
+
+- **FAIL sur nixcenter.** Home Assistant actif. Les journaux d’une fenêtre de cinq heures contenaient 1 229 ouvertures de circuit du moteur d’éclairage. Dans l’échantillon récent, les erreurs se répétaient après des commandes rejetées par Matter. Le compte d’audit n’a pas accès au manifeste installé. Version exacte et état des ampoules toujours UNKNOWN.
+- **PASS local.** Un onglet silencieux ne masque plus un lecteur Cast qui signale une lecture. Le silence d’une capture de la pièce conserve l’arrêt prévu. Après un rejet Matter natif, la prochaine commande distincte de cette lampe passe par Home Assistant pendant cinq minutes. La commande rejetée n’est pas rejouée. Un échec persistant espace les tentatives. Les gardes de préemption, l’extinction manuelle et les contrôles d’accès restent en place.
+- **INFO.** « Lighting engine » est le libellé introduit dans le commit `9a0e10c` pour la réparation du nom vide. L’identifiant unique du commutateur est resté `ai_music_lights_master_switch`.
+- **En attente.** Déploiement par Maître sur nixcenter, lecture Cast depuis le téléphone, succès d’une commande sur les lampes, vérification des erreurs après redémarrage. Les avertissements Recorder relevés dans ce même audit sont suivis dans `~/IA-DATA/nix-soc/CONTEXTE.md`.
+
 ## Regroupement par pièces v3.4.1
 
 - **PASS local.** LumenForge résout la pièce de chaque lumière sélectionnée dans les registres Home Assistant. La pièce de l’entité prime sur celle de l’appareil. Une lumière sans pièce reste indépendante. Le canevas prend en compte les changements d’affectation sans recharger l’intégration, et LumenStudio expose les comptes de pièces et de lumières sans pièce.

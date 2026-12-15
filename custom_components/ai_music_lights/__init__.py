@@ -787,12 +787,14 @@ class AiMusicLightsRuntime:
                 snap = self.media_watcher.get_active_snapshot()
                 self._media_snapshot = snap
                 audio = self.audio_store.get_active_frame(consume_beat=True)
-                # When a capture is running it supplies the actual sound; Cast can
-                # keep reporting "playing" while it buffers or waits between tracks.
-                audible = not audio.is_silent if audio is not None else snap.is_playing
-                active = self.force_show or audible
+                # A quiet browser tab may be unrelated to the selected Cast player.
+                # A room capture can still stop effects during a genuine pause.
+                active = self.force_show or snap.is_playing
+                if audio is not None and audio.source != "tab":
+                    active = self.force_show or not audio.is_silent
                 if audio is not None and audio.is_silent:
                     audio = None
+                active = active or audio is not None
 
                 if not active or not self.light_entities:
                     await self._async_idle_show()
