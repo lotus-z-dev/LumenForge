@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.3.0"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.3.0"
+VERSION = "3.4.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.4.0"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -15,8 +15,16 @@ DEFAULT_LIGHTS: tuple[str, ...] = ()
 DEFAULT_MEDIA_ENTITIES: tuple[str, ...] = ()
 DEFAULT_PREEMPT_ENTITIES: tuple[str, ...] = ()
 
-EFFECTS: tuple[str, ...] = (
+SHOW_EFFECTS: tuple[str, ...] = (
     "ai_director",
+    "color_tide",
+    "room_relay",
+    "drum_section",
+    "chromatic_counterpoint",
+    "cinema_ambient",
+)
+
+EFFECTS: tuple[str, ...] = SHOW_EFFECTS + (
     "spatial_strobe",
     "hyper_strobe",
     "bass_reactor",
@@ -24,7 +32,6 @@ EFFECTS: tuple[str, ...] = (
     "cyberpunk_overdrive",
     "aurora_borealis",
     "inferno_ember",
-    "cinema_ambient",
     "concert_drop",
     "ambient_flow",
     "harmonic_flow",
@@ -41,6 +48,24 @@ EFFECTS: tuple[str, ...] = (
     "cymatic_chladni",
     "hypnagogic_ganzfeld",
 )
+
+_LEGACY_EFFECT_GROUPS = {
+    "color_tide": ("aurora_borealis", "ambient_flow", "chill", "jazz_lounge", "classical",
+                   "hypnagogic_ganzfeld", "purkinje_hypnosis"),
+    "room_relay": ("color_chase", "spatial_strobe", "immersive_room", "prism_vortex", "cymatic_chladni"),
+    "drum_section": ("bass_reactor", "hyper_strobe", "concert_drop", "electronic", "inferno_ember"),
+    "chromatic_counterpoint": ("cyberpunk_overdrive", "harmonic_flow", "custom_choreography",
+                               "chromatic_mirage", "chromostereopsis"),
+}
+_LEGACY_EFFECTS = {
+    legacy: show for show, names in _LEGACY_EFFECT_GROUPS.items() for legacy in names
+}
+
+
+def canonical_effect(effect: str) -> str:
+    """Resolve old service presets to the current show catalogue."""
+    return _LEGACY_EFFECTS.get(effect, effect)
+
 
 LIGHT_ROLES: tuple[str, ...] = (
     "lead_strobe",

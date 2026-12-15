@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
@@ -51,10 +52,18 @@ class _BaseSwitch(SwitchEntity):
 class AiMusicLightsMasterSwitch(_BaseSwitch):
     """Master ON/OFF switch for LumenForge (AI Music Lights)."""
 
-    # _attr_name = None uses the Device name ("AI Music Lights"), producing entity_id switch.ai_music_lights.
-    _attr_name = None
+    _attr_name = "Lighting engine"
     _attr_unique_id = "ai_music_lights_master_switch"
     _attr_icon = "mdi:music-note-plus"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        entry = self.registry_entry
+        if entry is not None and entry.area_id is not None and entry.name == "":
+            from homeassistant.helpers import entity_registry as er
+
+            # Old HA versions could store an explicit empty name with an entity area.
+            er.async_get(self.hass).async_update_entity(entry.entity_id, name=self._attr_name)
 
     @property
     def is_on(self) -> bool:
@@ -62,13 +71,13 @@ class AiMusicLightsMasterSwitch(_BaseSwitch):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        self._runtime.set_enabled(False)
+        task = self._runtime.set_enabled(False)
+        if task is not None:
+            await asyncio.shield(task)
 
 
 class AiMusicLightsForceShowSwitch(_BaseSwitch):
@@ -84,11 +93,9 @@ class AiMusicLightsForceShowSwitch(_BaseSwitch):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_force_show(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await async_require_control_admin(self.hass, self._context)
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_force_show(False)
 

@@ -531,7 +531,7 @@ class TestMatterHyperScheduler(unittest.IsolatedAsyncioTestCase):
             for step in range(4):
                 sched.enqueue_frame("light.hung", (180.0, 100.0), 20 + step * 10, 0.0, is_fast_effect=True)
                 sched.enqueue_frame("light.fast", (180.0, 100.0), 20 + step * 10, 0.0, is_fast_effect=True)
-                await asyncio.sleep(0.07)
+                await asyncio.sleep(0.12)
         finally:
             await sched.async_stop()
 
@@ -579,6 +579,90 @@ class TestEffectsAndSpatialStrobe(unittest.TestCase):
 
 
 class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
+    async def test_master_switch_repairs_only_empty_area_name(self) -> None:
+        hass = FakeHass()
+        runtime = AiMusicLightsRuntime(hass, types.SimpleNamespace(entry_id="name", data={}, options={}))
+        switch = AiMusicLightsMasterSwitch(runtime, "name")
+        switch.hass = hass
+        switch.async_on_remove = mock.Mock()
+        registry = types.SimpleNamespace(async_update_entity=mock.Mock())
+        er = types.ModuleType("homeassistant.helpers.entity_registry")
+        er.async_get = lambda hass: registry
+        with mock.patch.dict(sys.modules, {"homeassistant.helpers.entity_registry": er}):
+            switch.registry_entry = types.SimpleNamespace(
+                name="", area_id="living_room", entity_id="switch.ai_music_lights"
+            )
+            await switch.async_added_to_hass()
+            registry.async_update_entity.assert_called_once_with(
+                "switch.ai_music_lights", name="Lighting engine"
+            )
+            registry.async_update_entity.reset_mock()
+            switch.registry_entry.name = "Custom engine"
+            await switch.async_added_to_hass()
+            registry.async_update_entity.assert_not_called()
+
+    async def test_master_stop_dequeues_animations_and_discards_restore(self) -> None:
+        hass = FakeHass()
+        eid = TEST_LIGHTS[0]
+        hass.states_map[eid] = FakeState("on", {"supported_color_modes": ["hs"]})
+        entry = types.SimpleNamespace(
+            entry_id="master_stop", data={"light_entities": [eid], "transport_mode": "universal"}, options={}
+        )
+        runtime = AiMusicLightsRuntime(hass, entry)
+        await runtime.async_start()
+        runtime.set_force_show(True)
+        try:
+            async with asyncio.timeout(1):
+                while not any(domain == "light" for domain, _, _ in hass.service_calls):
+                    await asyncio.sleep(0.005)
+            task = runtime.set_enabled(False)
+            await asyncio.wait_for(task, timeout=1)
+            light_count = sum(domain == "light" for domain, _, _ in hass.service_calls)
+            await asyncio.sleep(0.12)
+            self.assertEqual(light_count, sum(domain == "light" for domain, _, _ in hass.service_calls))
+            self.assertFalse(runtime.force_show)
+            self.assertFalse(any(domain == "scene" and svc == "turn_on" for domain, svc, _ in hass.service_calls))
+            self.assertTrue(any(domain == "scene" and svc == "delete" for domain, svc, _ in hass.service_calls))
+        finally:
+            await runtime.async_stop()
+
+    async def test_silent_capture_and_manual_off_arrest_choreography(self) -> None:
+        hass = FakeHass()
+        lamp, other = TEST_LIGHTS[:2]
+        for eid in (lamp, other):
+            hass.states_map[eid] = FakeState("on", {"supported_color_modes": ["hs"]})
+        media = "media_player.cast"
+        hass.states_map[media] = FakeState("playing")
+        entry = types.SimpleNamespace(
+            entry_id="manual_off", data={"light_entities": [lamp, other], "media_entities": [media],
+                                         "transport_mode": "universal"}, options={}
+        )
+        runtime = AiMusicLightsRuntime(hass, entry)
+        await runtime.async_start()
+        try:
+            async with asyncio.timeout(1):
+                while not runtime._show_active:
+                    await asyncio.sleep(0.005)
+            old = hass.states_map[lamp]
+            new = FakeState("off", old.attributes)
+            hass.states_map[lamp] = new
+            runtime._on_light_state_change(types.SimpleNamespace(
+                data={"entity_id": lamp, "old_state": old, "new_state": new}
+            ))
+            self.assertIn(lamp, runtime._manual_off)
+            start = len(hass.service_calls)
+            runtime._wakeup.set()
+            await asyncio.sleep(0.2)
+            self.assertFalse(any(p.get("entity_id") == lamp for _, _, p in hass.service_calls[start:]))
+            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True})
+            runtime._wakeup.set()
+            async with asyncio.timeout(1):
+                while runtime._show_active:
+                    await asyncio.sleep(0.005)
+            self.assertTrue(runtime.scheduler._paused)
+        finally:
+            await runtime.async_stop()
+
     async def test_preemption_fail_closed_on_missing_unknown_unavailable_and_no_stale_restore(self) -> None:
         hass = FakeHass()
         for eid in TEST_LIGHTS:
@@ -851,7 +935,8 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(dispatches), 1)
 
     def test_linux_audio_bridge_monitor_only_and_fft(self) -> None:
-        self.assertEqual(AiMusicLightsMasterSwitch._attr_name, None)
+        self.assertEqual(AiMusicLightsMasterSwitch._attr_name, "Lighting engine")
+        self.assertEqual(AiMusicLightsMasterSwitch._attr_unique_id, "ai_music_lights_master_switch")
         self.assertEqual(build_ws_url("https://ha.example.ts.net:8443"), "wss://ha.example.ts.net:8443/api/websocket")
         self.assertEqual(build_ws_url("http://127.0.0.1:8123"), "ws://127.0.0.1:8123/api/websocket")
         with self.assertRaises(ValueError):
@@ -896,6 +981,13 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMediaWatcherParsing(unittest.TestCase):
+    def test_unavailable_or_paused_media_ignores_stale_playback_attributes(self) -> None:
+        for state in ("unavailable", "unknown", "paused", "idle"):
+            with self.subTest(state=state):
+                self.assertFalse(inspect_media_entity(
+                    "sensor.phone_media_session", FakeState(state, {"playback_state_example": "Playing"})
+                ).is_playing)
+
     def test_companion_dynamic_attrs_and_projector_cinema(self) -> None:
         st = FakeState("Playing", {"media_title_com.example.player": "Hyper Space", "media_artist_com.example.player": "Artist X"})
         snap = inspect_media_entity("sensor.phone_media_session", st)
@@ -1172,6 +1264,36 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
         # Noticeable shift or beat accent passes through
         t3 = opt.optimize_target("light.a", (40.0, 95.0), 80, 0.5, now=10.2)
         self.assertFalse(t3.suppressed)
+
+    def test_public_shows_use_distinct_channels_and_sparse_hardware_keyframes(self) -> None:
+        lights = [f"light.lamp_{index}" for index in range(4)]
+        plan = AiLightingDirector(None, "", "", lights).get_initial_plan("", "", "music")
+
+        def render(effect, elapsed):
+            return compute_choreography_tick(
+                lights, effect, "aurora", plan, None, step_idx=0, elapsed_sec=elapsed
+            )[0]
+
+        tide = render("color_tide", 0.2)
+        next_sample = render("color_tide", 0.5)
+        later_keyframe = render("color_tide", 2.5)
+        endpoint = lambda targets: [(lamp.brightness_pct, lamp.hs_color) for lamp in targets]
+        self.assertEqual(endpoint(tide), endpoint(next_sample))
+        self.assertNotEqual(endpoint(tide), endpoint(later_keyframe))
+        self.assertGreater(tide[0].transition_sec, 1.0)
+
+        relay = render("room_relay", 0.0)
+        relay_next = render("room_relay", 60.0 / plan.bpm + 0.01)
+        self.assertEqual(sum(a.brightness_pct != b.brightness_pct for a, b in zip(relay, relay_next)), 2)
+        self.assertEqual([lamp.hs_color for lamp in relay], [lamp.hs_color for lamp in relay_next])
+
+        bass = render("drum_section", 0.0)
+        treble = render("drum_section", 30.0 / plan.bpm)
+        self.assertGreater(bass[0].brightness_pct, bass[1].brightness_pct)
+        self.assertGreater(treble[1].brightness_pct, treble[0].brightness_pct)
+        counterpoint = render("chromatic_counterpoint", 0.0)
+        self.assertEqual(len({lamp.brightness_pct for lamp in counterpoint}), 1)
+        self.assertEqual(len({lamp.hs_color for lamp in counterpoint}), 2)
 
     def test_photosensitive_guard_cannot_be_bypassed_by_new_effects(self) -> None:
         guard = PhotosensitiveGuard(max_flash_hz=2.5)

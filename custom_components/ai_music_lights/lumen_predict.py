@@ -52,6 +52,7 @@ class PredictiveTransitionOptimizer:
         is_fast_effect: bool = False,
         is_beat_accent: bool = False,
         force: bool = False,
+        max_suppression_sec: float = float("inf"),
         now: float | None = None,
     ) -> OptimizedTarget:
         """Evaluate perceptual visibility of change and quantize transition duration to 0.1 s."""
@@ -71,9 +72,10 @@ class PredictiveTransitionOptimizer:
 
         prev = self._last_state.get(entity_id)
         if prev is not None and not force and not is_beat_accent:
-            prev_lab, prev_b, _ = prev
+            prev_lab, prev_b, prev_ts = prev
             de = oklab_delta_e(oklab, prev_lab)
-            if de < self._delta_e_threshold and abs(b_clamped - prev_b) < self._min_b_delta:
+            if (t - prev_ts < max_suppression_sec and de < self._delta_e_threshold
+                    and abs(b_clamped - prev_b) < self._min_b_delta):
                 self.suppressed_imperceptible += 1
                 return OptimizedTarget(
                     entity_id=entity_id,

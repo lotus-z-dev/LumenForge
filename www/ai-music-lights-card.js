@@ -9,33 +9,15 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.3.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.0";
 
 const EFFECTS = [
-  { id: "ai_director", label: "Auto Mood", label_fr: "Ambiance Auto" },
-  { id: "cymatic_chladni", label: "Cymatic Chladni", label_fr: "Chladni Cymatique" },
-  { id: "hypnagogic_ganzfeld", label: "Hypnagogic Trance", label_fr: "Transe Hypnagogique" },
-  { id: "chromatic_mirage", label: "Chromatic Mirage", label_fr: "Mirage Chromatique" },
-  { id: "chromostereopsis", label: "3D Chromostereopsis", label_fr: "Abysse 3D Optique" },
-  { id: "prism_vortex", label: "Prism Vortex", label_fr: "Vortex Prismatique" },
-  { id: "purkinje_hypnosis", label: "Purkinje Hypnosis", label_fr: "Hypnose Purkinje" },
-  { id: "bass_reactor", label: "Bass Punch", label_fr: "Impact Basses" },
-  { id: "spatial_strobe", label: "Spatial Strobe", label_fr: "Pulse Spatial" },
-  { id: "hyper_strobe", label: "Hyper Pulse", label_fr: "Hyper Pulse" },
-  { id: "concert_drop", label: "Concert Drop", label_fr: "Concert Drop" },
-  { id: "electronic", label: "Electronic", label_fr: "Électronique" },
-  { id: "cyberpunk_overdrive", label: "Cyberpunk", label_fr: "Cyberpunk" },
-  { id: "harmonic_flow", label: "Harmonic Flow", label_fr: "Flux Harmonique" },
-  { id: "color_chase", label: "Color Waves", label_fr: "Vagues Couleur" },
-  { id: "aurora_borealis", label: "Aurora", label_fr: "Aurore" },
-  { id: "inferno_ember", label: "Ember", label_fr: "Braise" },
-  { id: "ambient_flow", label: "Ambient Flow", label_fr: "Flux Ambiant" },
-  { id: "chill", label: "Chill", label_fr: "Détente" },
-  { id: "jazz_lounge", label: "Jazz Lounge", label_fr: "Salon Jazz" },
-  { id: "classical", label: "Classical", label_fr: "Classique" },
+  { id: "ai_director", label: "Auto", label_fr: "Auto" },
+  { id: "color_tide", label: "Colour Tide", label_fr: "Marée de couleurs" },
+  { id: "room_relay", label: "Room Relay", label_fr: "Relais entre les pièces" },
+  { id: "drum_section", label: "Drum Section", label_fr: "Percussions" },
+  { id: "chromatic_counterpoint", label: "Colour Counterpoint", label_fr: "Contrepoint chromatique" },
   { id: "cinema_ambient", label: "Cinema", label_fr: "Cinéma" },
-  { id: "immersive_room", label: "Immersive Room", label_fr: "Pièce Immersive" },
-  { id: "custom_choreography", label: "Custom", label_fr: "Personnalisé" },
 ];
 
 const PALETTES = [
@@ -62,7 +44,8 @@ const I18N = {
     tab_advanced: "Advanced",
     tab_lab: "Laboratory",
     tab_wizard: "Setup Wizard",
-    btn_start: "Start / Stop",
+    btn_start: "Enable LumenForge",
+    btn_stop_show: "Stop LumenForge",
     btn_show: "Live Show",
     btn_calibrate: "Calibrate",
     btn_guard: "Photosensitive Guard",
@@ -92,7 +75,8 @@ const I18N = {
     tab_advanced: "Avancé",
     tab_lab: "Laboratoire",
     tab_wizard: "Assistant",
-    btn_start: "Marche / Arrêt",
+    btn_start: "Activer LumenForge",
+    btn_stop_show: "Arrêter LumenForge",
     btn_show: "Spectacle Live",
     btn_calibrate: "Calibrer",
     btn_guard: "Limiteur photosensible",
@@ -301,6 +285,7 @@ export class AiMusicLightsCard extends BaseElement {
     this._fluxHistory = [];
     this._beatTimestamps = [];
     this._lastBeatTime = 0;
+    this._quietSince = null;
     this._beatInBar = 0;
     this._bpm = 124;
     this._frameSeq = 0;
@@ -416,7 +401,7 @@ export class AiMusicLightsCard extends BaseElement {
   _refreshLanguage() {
     const tr = getLocalizedStrings(this._lang);
     this._els.title.textContent = tr.title;
-    this._els.btnMaster.textContent = tr.btn_start;
+    this._syncMasterControl();
     this._els.btnShow.textContent = tr.btn_show;
     this._els.btnCalibrate.textContent = tr.btn_calibrate;
     this._els.btnGuard.textContent = tr.btn_guard;
@@ -518,7 +503,7 @@ export class AiMusicLightsCard extends BaseElement {
     const hdrBtns = this._el("div", "row");
     hdrBtns.style.marginBottom = "0";
     this._els.btnMaster = this._el("button", "", tr.btn_start);
-    this._els.btnMaster.addEventListener("click", () => this._toggleSwitch(this._entities.master_switch, "Master switch"));
+    this._els.btnMaster.addEventListener("click", () => this._setMasterEnabled(this._masterState() === "off"));
     this._els.btnShow = this._el("button", "", tr.btn_show);
     this._els.btnShow.addEventListener("click", () => this._toggleSwitch(this._entities.live_show_switch, "Live Show switch"));
     this._els.btnLang = this._el("button", "", this._lang.toUpperCase());
@@ -805,18 +790,40 @@ export class AiMusicLightsCard extends BaseElement {
     this._callEntityService("switch", svc, entityId, friendlyName, {});
   }
 
+  _masterState() {
+    return this._hass?.states?.[this._entities.master_switch]?.state;
+  }
+
+  _syncMasterControl() {
+    const tr = getLocalizedStrings(this._lang);
+    const state = this._masterState();
+    this._els.btnMaster.textContent = state === "off" ? tr.btn_start : tr.btn_stop_show;
+    this._els.btnMaster.classList.toggle("active", state === "on");
+  }
+
+  async _setMasterEnabled(enabled) {
+    if (!this._hass) return;
+    try {
+      await this._hass.callService("ai_music_lights", enabled ? "enable" : "disable");
+      if (!enabled) this._stopAudioCapture();
+      this._setError("");
+    } catch (err) {
+      const detail = err?.message || String(err);
+      this._setError(`${getLocalizedStrings(this._lang)[enabled ? "btn_start" : "btn_stop_show"]}: ${detail}`);
+    }
+  }
+
   _syncFromHass() {
     if (!this._hass || !this._built) return;
     const s = this._hass.states || {};
     this._entities = discoverLumenForgeEntities(s, this._config.entities || {});
+    this._syncMasterControl();
 
     if (!this._entities.master_switch && !this._entities.status_sensor) {
       this._setError("Problem: LumenForge entities not found. Cause: integration not added. Fix: Settings -> Devices & Services -> Add Integration -> LumenForge.");
       return;
     }
 
-    const masterOn = Boolean(this._entities.master_switch && s[this._entities.master_switch]?.state === "on");
-    this._els.btnMaster.classList.toggle("active", masterOn);
     const showOn = Boolean(this._entities.live_show_switch && s[this._entities.live_show_switch]?.state === "on");
     this._els.btnShow.classList.toggle("active", showOn);
     const guard = s[this._entities.guard_switch];
@@ -1036,6 +1043,7 @@ export class AiMusicLightsCard extends BaseElement {
     this._analyser = null;
     this._prevSpectrum = null;
     this._audioSourceMode = "none";
+    this._quietSince = null;
     this._bands = { bass: 0, mid: 0, high: 0, energy: 0, beat: false };
     if (this._built) {
       this._els.btnStopAudio.style.display = "none";
@@ -1125,6 +1133,7 @@ export class AiMusicLightsCard extends BaseElement {
       }
     }
 
+    this._quietSince = energy < 0.02 ? this._quietSince ?? now : null;
     const beatIntervalMs = 60000 / Math.max(60, this._bpm);
     const elapsedSinceBeat = Math.max(0, now - this._lastBeatTime);
     const beatPhase = (elapsedSinceBeat % beatIntervalMs) / beatIntervalMs;
@@ -1140,7 +1149,7 @@ export class AiMusicLightsCard extends BaseElement {
       beat_phase: Number(beatPhase.toFixed(4)),
       onset_strength: Number(onsetStrength.toFixed(3)),
       loudness: energy,
-      is_silent: energy < 0.02,
+      is_silent: this._quietSince !== null && now - this._quietSince >= 850,
       bpm: this._bpm,
       next_beat_ms: nextBeatMs,
       bpm_confidence: this._beatTimestamps.length >= 3 ? 0.65 : 0.0,

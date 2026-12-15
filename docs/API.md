@@ -2,10 +2,10 @@
 
 ## 1. Home Assistant Services (Admin Required)
 - `ai_music_lights.enable` — Enables choreography engine.
-- `ai_music_lights.disable` — Drains queues, halts transitions, restores prior scene (unless preempted).
+- `ai_music_lights.disable` — Drains queues, stops native level transitions where supported, and discards the snapshot.
 - `ai_music_lights.calibrate_lights` — Runs a bounded RTT probe across configured bulbs and updates local `HardwareProfileRegistry` P50/P95/jitter.
 - `ai_music_lights.refresh_matter_nodes` — Re-runs read-only Matter node, `FeatureMap`, and Groupcast capability auto-discovery.
-- `ai_music_lights.set_effect` — Switches effect mode (`effect` validated strictly against `EFFECTS`).
+- `ai_music_lights.set_effect` — Switches to a current effect, with legacy effect IDs mapped to the closest current mode. Existing Home Assistant automations that call `select.select_option` with a retired option can use this action or a current option.
 
 ## 2. Home Assistant WebSocket Commands
 - `ai_music_lights/audio_frame` (Admin or user ID in `audio_allowed_users`):

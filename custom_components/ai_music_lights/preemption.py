@@ -77,7 +77,8 @@ class PreemptionManager:
 
         return (False, "none")
 
-    def _latch_alert(self) -> None:
+    def invalidate_snapshot(self) -> None:
+        """Discard a snapshot or cancel its restore after a conflicting state change."""
         if self._snapshot_active:
             self._preempted_since_snapshot = True
         if self._restore_task is not None and not self._restore_task.done():
@@ -91,7 +92,7 @@ class PreemptionManager:
         self._yielded = preempted
         self._preemption_reason = reason
         if preempted:
-            self._latch_alert()
+            self.invalidate_snapshot()
         return preempted
 
     def start(self) -> None:
@@ -107,7 +108,7 @@ class PreemptionManager:
             reported_clear = str(getattr(new_state, "state", "")).strip().lower() in _SAFE_CLEAR_STATES
             if not reported_clear and not preempted:
                 self._alert_generation += 1
-                self._latch_alert()
+                self.invalidate_snapshot()
             res = self._on_preempt_change(preempted or not reported_clear)
             if asyncio.iscoroutine(res):
                 self._hass.async_create_task(res)

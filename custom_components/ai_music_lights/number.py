@@ -73,9 +73,6 @@ class AiMusicLightsIntensityNumber(_BaseNumber):
 
     async def async_set_native_value(self, value: float) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_intensity(value)
 
 
@@ -95,9 +92,6 @@ class AiMusicLightsSpeedNumber(_BaseNumber):
         return self._runtime.speed_mult
 
     async def async_set_native_value(self, value: float) -> None:
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_speed(value)
 
@@ -119,9 +113,6 @@ class AiMusicLightsBudgetNumber(_BaseNumber):
 
     async def async_set_native_value(self, value: float) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_matter_budget(value)
 
 
@@ -141,8 +132,5 @@ class AiMusicLightsSyncOffsetNumber(_BaseNumber):
         return getattr(self._runtime, "sync_offset_ms", float(DEFAULT_SYNC_OFFSET_MS))
 
     async def async_set_native_value(self, value: float) -> None:
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_sync_offset_ms(value)

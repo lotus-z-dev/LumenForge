@@ -8,6 +8,8 @@
 
 ---
 
+LumenStudio offers **Auto**, **Colour Tide**, **Room Relay**, **Drum Section**, **Colour Counterpoint**, and **Cinema**. The show engine sends sparse targets and lets fixtures interpolate. Master Stop drains the queue without replaying the saved scene. An externally switched-off fixture yields for the rest of the current show.
+
 ## How LumenForge Works (Explained Simply)
 
 Most music-lighting tools treat smart bulbs like dumb Christmas lights: they shout dozens of raw "change color right now!" messages every second. On **Matter** (which encrypts every command on your Wi-Fi or Thread network for security), shouting blindly clogs your bulbs, causes jerky colors, and stalls your smart home.

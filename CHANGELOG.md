@@ -1,5 +1,12 @@
 # Changelog
 
+## `v3.4.0`
+
+- Master Stop cancels queued work, fences calibration, and drops the saved scene so lighting cannot restart through restoration. A light turned off externally yields for the current show. An active audio capture can stop choreography on detected silence even when a Cast entity still says it is playing.
+- Give the master switch an explicit name while retaining its unique ID and area, repairing conflicting empty name overrides on upgrade.
+- Keep six modes in the user-facing selector. Colour Tide sends long fades, Room Relay moves a pool of light between areas, Drum Section splits bass and treble cues, and Colour Counterpoint sequences color across zones at steady brightness. Auto and Cinema cover hands-off use. The integration action accepts previous preset IDs.
+- Reuse spatial layouts and color conversion, refund transport budget for commands that never dispatch, and leave an ambiguous Matter failure to per-light backoff. Each native send belongs to the connection that created it.
+
 ## `v3.3.0`
 
 - NIX-SOC fences queued and in-flight light work during calibration or scene restoration. Starting a show stays blocked until the alert clears and local cleanup finishes.

@@ -9,7 +9,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for_entry
-from .const import DOMAIN, EFFECTS, PALETTE_OPTIONS, PERF_PROFILES, SIGNAL_STATE_UPDATE
+from .const import DOMAIN, PALETTE_OPTIONS, PERF_PROFILES, SHOW_EFFECTS, SIGNAL_STATE_UPDATE
 
 
 async def async_setup_entry(
@@ -52,15 +52,13 @@ class AiMusicLightsEffectSelect(_BaseSelect):
     _attr_name = "Effect"
     _attr_unique_id = "ai_music_lights_effect_select"
     _attr_icon = "mdi:creation"
-    _attr_options = list(EFFECTS)
+    _attr_options = list(SHOW_EFFECTS)
 
     @property
     def current_option(self) -> str:
         return self._runtime.effect_mode
 
     async def async_select_option(self, option: str) -> None:
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_effect_mode(option)
 
@@ -79,8 +77,6 @@ class AiMusicLightsPaletteSelect(_BaseSelect):
 
     async def async_select_option(self, option: str) -> None:
         await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         self._runtime.set_palette_name(option)
 
 
@@ -97,7 +93,5 @@ class AiMusicLightsPerfProfileSelect(_BaseSelect):
         return self._runtime.perf_profile
 
     async def async_select_option(self, option: str) -> None:
-        await async_require_control_admin(self.hass, self._context)
-        await async_require_control_admin(self.hass, self._context)
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_perf_profile(option)

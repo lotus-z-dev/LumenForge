@@ -52,6 +52,10 @@ class GlobalTokenBucket:
         self._capacity = max(6.0, self._rate * 0.5)
         self._tokens = min(self._tokens, self._capacity)
 
+    def refund(self, tokens: float = 1.0) -> None:
+        """Return a reservation that never resulted in a dispatch."""
+        self._tokens = min(self._capacity, self._tokens + tokens)
+
     async def acquire(self, tokens: float = 1.0) -> None:
         while True:
             wait_sec = 0.0
@@ -180,7 +184,7 @@ class BulbStats:
     def record_error(self, now: float) -> None:
         """Multiplicative backoff on RPC failure or timeout without delaying circuit breaker."""
         self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.65)
-        self.next_allowed_ts = now
+        self.next_allowed_ts = now + self.min_interval_sec()
 
     def percentiles_ms(self) -> tuple[float, float, float, float]:
         if not self.latency_samples_ms:
@@ -232,6 +236,7 @@ class MatterHyperScheduler:
             eid: BulbStats(entity_id=eid) for eid in self._entity_ids
         }
         self._inflight: dict[str, asyncio.Task[None]] = {}
+        self._turning_off: set[str] = set()
         self._workers: list[asyncio.Task[None]] = []
         self._worker_map: dict[str, asyncio.Task[None]] = {}
         self._paused = False
@@ -279,9 +284,7 @@ class MatterHyperScheduler:
 
     def get_bulb_latency_ms(self, entity_id: str) -> float:
         st = self._stats.get(entity_id)
-        if st is None:
-            return 55.0
-        return st.percentiles_ms()[0]
+        return st.ema_latency_sec * 1000.0 if st is not None else 55.0
 
     def get_bulb_min_interval(self, entity_id: str) -> float:
         """Return per-bulb adaptive interval without contamination from slower bulbs."""
@@ -337,6 +340,20 @@ class MatterHyperScheduler:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
         self._worker_map.clear()
+
+    def cancel_light(self, entity_id: str) -> None:
+        mailbox = self._mailboxes.get(entity_id)
+        if mailbox is not None:
+            mailbox.clear()
+        task = self._inflight.get(entity_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def may_have_turned_off(self, entity_id: str) -> bool:
+        stats = self._stats.get(entity_id)
+        return entity_id in self._turning_off or (
+            stats is not None and stats.last_sent is not None and not stats.last_sent.is_on
+        )
 
     async def async_pause_and_drain(self) -> None:
         """Immediately increment generation, drain mailboxes, and fence in-flight RPCs."""
@@ -448,26 +465,34 @@ class MatterHyperScheduler:
                 # Respect per-bulb AIMD pacing BEFORE acquiring global token bucket.
                 pace_wait = st.next_allowed_ts - now
                 if pace_wait > 0.001:
-                    await asyncio.sleep(min(0.25, pace_wait))
+                    await asyncio.sleep(pace_wait)
+                if not self.get_capability(entity_id).available:
+                    mb.clear()
+                    continue
 
                 await self._bucket.acquire(1.0)
 
                 # Latest-wins: pop the freshest command AFTER token acquisition!
                 cmd = mb.pop_latest()
                 if cmd is None:
+                    self._bucket.refund()
                     continue
 
                 now = time.monotonic()
                 if self._paused or self._calibrating:
                     st.dropped_stale_generation += 1
+                    self._bucket.refund()
                     continue
                 if st.is_circuit_open(now):
+                    self._bucket.refund()
                     continue
                 if cmd.generation != self._generation or cmd.session_id != self._session_id:
                     st.dropped_stale_generation += 1
+                    self._bucket.refund()
                     continue
                 if cmd.deadline > 0.0 and now > cmd.deadline:
                     st.dropped_expired += 1
+                    self._bucket.refund()
                     continue
 
                 prev_b = st.last_sent.brightness_pct if (st.last_sent and st.last_sent.is_on) else None
@@ -493,10 +518,13 @@ class MatterHyperScheduler:
                 )
                 if built is None:
                     st.skipped_redundant += 1
+                    self._bucket.refund()
                     continue
 
                 svc_name, payload, new_state, split_saved = built
                 t0 = time.monotonic()
+                if svc_name == "turn_off":
+                    self._turning_off.add(entity_id)
                 rpc_task = asyncio.create_task(
                     asyncio.wait_for(
                         self._call_light(svc_name, payload),
@@ -531,6 +559,7 @@ class MatterHyperScheduler:
                         _LOGGER.debug("Light worker error for %s: %s", entity_id, exc)
                     continue
                 finally:
+                    self._turning_off.discard(entity_id)
                     if self._inflight.get(entity_id) is rpc_task:
                         self._inflight.pop(entity_id, None)
 

@@ -688,7 +688,9 @@ class MatterNativeBridge:
             await asyncio.gather(task, return_exceptions=True)
         await self._cleanup_connection(reason="Matter WS closed")
 
-    async def _send_raw_frame(self, opcode: int, payload: bytes) -> None:
+    async def _send_raw_frame(
+        self, opcode: int, payload: bytes, *, writer: asyncio.StreamWriter
+    ) -> None:
         mask = os.urandom(4)
         n = len(payload)
         hdr = bytearray([0x80 | (opcode & 0x0F)])
@@ -703,17 +705,14 @@ class MatterNativeBridge:
         hdr.extend(mask)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         async with self._write_lock:
-            if self._writer is None:
+            if writer is not self._writer or writer.is_closing():
                 raise ConnectionError("Matter WS writer is closed")
-            self._writer.write(bytes(hdr) + masked)
-            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout_sec)
-
-    async def _send_frame(self, text: str) -> None:
-        await self._send_raw_frame(0x01, text.encode("utf-8"))
+            writer.write(bytes(hdr) + masked)
+            await asyncio.wait_for(writer.drain(), timeout=self._timeout_sec)
 
     async def _recv_frame(self) -> str:
-        reader = self._reader
-        if reader is None:
+        reader, writer = self._reader, self._writer
+        if reader is None or writer is None:
             raise ConnectionError("Matter WS reader is closed")
         message = bytearray()
         fragmented = False
@@ -735,7 +734,7 @@ class MatterNativeBridge:
             if opcode == 8:
                 raise EOFError("Matter WS closed")
             if opcode == 9:
-                await self._send_raw_frame(0x0A, data)
+                await self._send_raw_frame(0x0A, data, writer=writer)
                 self.pongs_sent += 1
                 continue
             if opcode == 10:
@@ -783,23 +782,25 @@ class MatterNativeBridge:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[mid] = fut
+        deadline = time.monotonic() + timeout_sec
         try:
             try:
                 await asyncio.wait_for(
-                    self._send_frame(json.dumps(payload)),
+                    self._send_raw_frame(0x01, json.dumps(payload).encode("utf-8"), writer=writer),
                     timeout=min(0.8, timeout_sec),
                 )
             except Exception as exc:
-                self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
-                self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
-                await self.async_disconnect(expected_writer=writer)
-                raise ConnectionError(f"Matter WS send failed: {exc}") from exc
+                if writer is self._writer and self._connected:
+                    self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
+                    self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
+                    await self.async_disconnect(expected_writer=writer)
+                raise ConnectionError("Matter WS send failed") from exc
 
             try:
-                msg = await asyncio.wait_for(fut, timeout=timeout_sec)
+                msg = await asyncio.wait_for(fut, timeout=max(0.0, deadline - time.monotonic()))
             except asyncio.TimeoutError:
                 self._consecutive_timeouts += 1
-                if self._consecutive_timeouts >= 3:
+                if self._consecutive_timeouts >= 3 and writer is self._writer:
                     self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
                     self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
                     await self.async_disconnect(expected_writer=writer)

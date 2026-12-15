@@ -8,7 +8,7 @@ disable:
 
 calibrate_lights:
   name: Calibrate Matter Lights
-  description: Run a safe 3-second RTT calibration probe across all configured Matter lights.
+  description: Run a bounded RTT calibration probe across all configured Matter lights.
 
 refresh_matter_nodes:
   name: Refresh Matter Native Nodes
@@ -25,26 +25,8 @@ set_effect:
         select:
           options:
             - ai_director
-            - spatial_strobe
-            - hyper_strobe
-            - bass_reactor
-            - color_chase
-            - cyberpunk_overdrive
-            - aurora_borealis
-            - inferno_ember
+            - color_tide
+            - room_relay
+            - drum_section
+            - chromatic_counterpoint
             - cinema_ambient
-            - concert_drop
-            - ambient_flow
-            - harmonic_flow
-            - chill
-            - jazz_lounge
-            - classical
-            - electronic
-            - immersive_room
-            - custom_choreography
-            - chromatic_mirage
-            - chromostereopsis
-            - prism_vortex
-            - purkinje_hypnosis
-            - cymatic_chladni
-            - hypnagogic_ganzfeld

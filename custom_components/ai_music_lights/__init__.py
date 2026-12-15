@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 import logging
 import math
 import time
@@ -13,11 +14,12 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.typing import ConfigType
 
 from .audio_ws import AudioFrameStore, async_register_ws_commands
@@ -63,6 +65,7 @@ from .const import (
     PERF_PROFILES,
     SIGNAL_STATE_UPDATE,
     VERSION,
+    canonical_effect,
 )
 from .director import AiLightingDirector
 from .effects import ChoreographyPlan, compute_choreography_tick
@@ -170,9 +173,9 @@ class AiMusicLightsRuntime:
         self._stop_lock = asyncio.Lock()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
-            if self._stopping or self._security_blocked():
-                return
             eid = str(payload.get("entity_id", ""))
+            if self._stopping or not self.enabled or eid in self._manual_off or self._security_blocked():
+                return
             if (
                 service_name == "turn_on"
                 and eid
@@ -200,13 +203,12 @@ class AiMusicLightsRuntime:
                         else:
                             cmds.append(color)
                     if cmds:
-                        try:
-                            await self.matter_bridge.async_send_commands(eid, cmds)
-                            return
-                        except Exception as exc:
-                            _LOGGER.debug("Matter Native fallback to HA Universal for %s: %s", eid, exc)
-                            self.matter_bridge.fallback_to_universal_count += 1
-            if not self._stopping and not self._security_blocked():
+                        # A failed or timed-out invoke can already have reached the bulb.
+                        # Leave retries to the bulb scheduler and never duplicate the cue via HA.
+                        await self.matter_bridge.async_send_commands(eid, cmds)
+                        return
+            if (not self._stopping and self.enabled and eid not in self._manual_off
+                    and not self._security_blocked()):
                 await hass.services.async_call("light", service_name, payload, blocking=True)
 
         self.scheduler = MatterHyperScheduler(
@@ -255,8 +257,13 @@ class AiMusicLightsRuntime:
         self._startup_tasks: set[asyncio.Task[Any]] = set()
         self._last_coarse_sig: tuple[Any, ...] | None = None
         self._idle_since: float | None = None
+        self._show_active = False
+        self._manual_off: set[str] = set()
+        self._light_unsub: Callable[[], None] | None = None
         self._status_label = "idle"
-        self._start_ts = time.monotonic()
+        self._show_started_ts = time.monotonic()
+        self._next_harmony_sample = 0.0
+        self._harmony_chroma = 0
 
     def notify_audio_event(self, *, is_beat: bool = False, onset_strength: float = 0.0) -> None:
         """Wake the choreography loop immediately on beats, strong onsets, or wake from idle."""
@@ -293,6 +300,37 @@ class AiMusicLightsRuntime:
         self._media_snapshot = snap
         self._wakeup.set()
 
+    @callback
+    def _on_light_state_change(self, event: Event) -> None:
+        if not self.enabled or (not self._show_active and self._idle_since is None):
+            return
+        entity_id = event.data["entity_id"]
+        old_state = event.data.get("old_state")
+        new_state = event.data.get("new_state")
+        if (getattr(old_state, "state", None) == "on"
+                and getattr(new_state, "state", None) == "off"
+                and not self.scheduler.may_have_turned_off(entity_id)):
+            self._manual_off.add(entity_id)
+            self.preemption.invalidate_snapshot()
+            self.scheduler.cancel_light(entity_id)
+
+    async def _async_idle_show(self) -> None:
+        self.scheduler.update_room_hz(0.0)
+        if not self._show_active and self._idle_since is None:
+            self._manual_off.clear()
+        if self._show_active:
+            self._show_active = False
+            self._idle_since = time.monotonic()
+            await self.scheduler.async_pause_and_drain()
+        if self._idle_since is not None and time.monotonic() - self._idle_since >= 4.0:
+            await self.preemption.async_end_session(skip_restore=bool(self._manual_off))
+            self._idle_since = None
+            self._manual_off.clear()
+            self.scheduler.reset_session_cache()
+            self.clock.reset()
+            self.guard.reset()
+            self.predictor.reset()
+
     def _security_blocked(self) -> bool:
         return self.preemption.is_preempted() or (
             self._security_stop_task is not None and not self._security_stop_task.done()
@@ -316,6 +354,8 @@ class AiMusicLightsRuntime:
             await self.matter_bridge.async_stop_all_transitions()
         finally:
             await self.preemption.async_end_session(skip_restore=True)
+            self._show_active = False
+            self._idle_since = None
             self._security_stop_task = None
             self._wakeup.set()
             self._notify_ui(force=True)
@@ -335,6 +375,10 @@ class AiMusicLightsRuntime:
         self._stopping = False
         self.scheduler.async_start()
         self.media_watcher.start()
+        if self.light_entities:
+            self._light_unsub = async_track_state_change_event(
+                self.hass, self.light_entities, self._on_light_state_change
+            )
         self.preemption.start()
         if self.preemption.is_preempted():
             self._on_preempt_event(True)
@@ -469,19 +513,25 @@ class AiMusicLightsRuntime:
             if self._security_stop_task is not None:
                 await asyncio.gather(self._security_stop_task, return_exceptions=True)
             self.media_watcher.stop()
+            if self._light_unsub is not None:
+                self._light_unsub()
+                self._light_unsub = None
             try:
-                await self.preemption.async_end_session()
+                await self.preemption.async_end_session(skip_restore=bool(self._manual_off))
             finally:
                 self.preemption.stop()
                 await self.matter_bridge.async_disconnect()
 
-    def set_enabled(self, enabled: bool) -> None:
+    def set_enabled(self, enabled: bool) -> asyncio.Task[None] | None:
+        if not enabled and self._disable_task is not None and not self._disable_task.done() and not self.enabled:
+            return self._disable_task
         self._toggle_seq += 1
         seq = self._toggle_seq
         self.enabled = bool(enabled)
         if not self.enabled:
-            if self._disable_task is not None and not self._disable_task.done():
-                self._disable_task.cancel()
+            self.force_show = False
+            self.audio_store.clear_playback()
+            self.preemption.invalidate_snapshot()
             self._disable_task = self.hass.async_create_task(self._handle_disable_async(seq))
         else:
             if self._disable_task is not None and not self._disable_task.done():
@@ -494,34 +544,34 @@ class AiMusicLightsRuntime:
                 self.scheduler.resume()
             if self._running and (self._main_task is None or self._main_task.done()):
                 self._main_task = self._spawn_background(self._choreography_loop(), "lumenforge_choreography")
-            self._wakeup.set()
+        self._wakeup.set()
         self._notify_ui(force=True)
+        return None if self.enabled else self._disable_task
 
     async def _handle_disable_async(self, seq: int) -> None:
         try:
-            async with self._state_lock:
-                if seq != self._toggle_seq or self.enabled:
-                    return
-                await self.scheduler.async_pause_and_drain()
-                self.scheduler.reset_session_cache()
-                self.clock.reset()
-                self.guard.reset()
-                self.predictor.reset()
-                if seq != self._toggle_seq or self.enabled:
-                    if not self._security_blocked():
-                        self.scheduler.resume()
-                    return
-                await self.preemption.async_end_session()
-                if seq != self._toggle_seq or self.enabled:
-                    if not self._security_blocked():
-                        self.scheduler.resume()
-                    return
+            # Fence both the current cue and an in-progress calibration without the state lock.
+            await self.scheduler.async_pause_and_drain()
+            if seq != self._toggle_seq or self.enabled:
+                return
+            self._show_active = False
+            self._idle_since = None
+            self.scheduler.reset_session_cache()
+            self.clock.reset()
+            self.guard.reset()
+            self.predictor.reset()
+            try:
+                if not self._security_blocked():
+                    await self.matter_bridge.async_stop_all_transitions()
+            finally:
+                await self.preemption.async_end_session(skip_restore=True)
+            if not self.enabled:
+                self._manual_off.clear()
                 self._status_label = "disabled"
+                self._notify_ui(force=True)
         except asyncio.CancelledError:
             if self.enabled and not self._security_blocked():
                 self.scheduler.resume()
-            return
-        self._notify_ui(force=True)
 
     def set_force_show(self, force_show: bool) -> None:
         self.force_show = bool(force_show)
@@ -535,7 +585,7 @@ class AiMusicLightsRuntime:
 
     def set_effect_mode(self, effect_mode: str) -> None:
         if effect_mode in EFFECTS:
-            self.effect_mode = effect_mode
+            self.effect_mode = canonical_effect(effect_mode)
             self.predictor.reset()
             self.scheduler.reset_session_cache()
             self._wakeup.set()
@@ -597,7 +647,7 @@ class AiMusicLightsRuntime:
             self._status_label = "calibrating"
             self._notify_ui(force=True)
             try:
-                res = await self.scheduler.async_calibrate(should_abort_fn=self._security_blocked)
+                res = await self.scheduler.async_calibrate(should_abort_fn=lambda: not self.enabled or self._stopping or self._security_blocked())
                 # Sync empirically measured latencies into local HardwareProfileRegistry
                 bulb_stats = {
                     b["entity_id"]: b
@@ -615,9 +665,9 @@ class AiMusicLightsRuntime:
                             jitter_ms=float(bs.get("jitter_ms", 0.0)),
                         )
             finally:
-                if self._security_blocked():
+                if not self.enabled or self._stopping or self._security_blocked():
                     await self.preemption.async_end_session(skip_restore=True)
-                    self._status_label = "preempted_by_security"
+                    self._status_label = "disabled" if not self.enabled else "preempted_by_security"
                 else:
                     snap = self.media_watcher.get_active_snapshot()
                     if not (snap.is_playing or self.force_show):
@@ -684,19 +734,17 @@ class AiMusicLightsRuntime:
                     continue
 
                 snap = self.media_watcher.get_active_snapshot()
+                self._media_snapshot = snap
                 audio = self.audio_store.get_active_frame(consume_beat=True)
-                active = snap.is_playing or self.force_show or (audio is not None)
+                # When a capture is running it supplies the actual sound; Cast can
+                # keep reporting "playing" while it buffers or waits between tracks.
+                audible = not audio.is_silent if audio is not None else snap.is_playing
+                active = self.force_show or audible
+                if audio is not None and audio.is_silent:
+                    audio = None
 
                 if not active or not self.light_entities:
-                    self.scheduler.update_room_hz(0.0)
-                    if self._idle_since is None:
-                        self._idle_since = time.monotonic()
-                    elif (time.monotonic() - self._idle_since) >= 4.0:
-                        self.scheduler.reset_session_cache()
-                        self.clock.reset()
-                        self.guard.reset()
-                        self.predictor.reset()
-                        await self.preemption.async_end_session()
+                    await self._async_idle_show()
                     self._status_label = "idle"
                     self._notify_ui()
                     self._wakeup.clear()
@@ -712,6 +760,10 @@ class AiMusicLightsRuntime:
                 if not session_ok or self._security_blocked() or not self.enabled:
                     next_deadline = time.monotonic()
                     continue
+                if not self._show_active:
+                    self._show_started_ts = time.monotonic()
+                    self._next_harmony_sample = 0.0
+                self._show_active = True
                 self.scheduler.resume()
 
                 if snap.is_playing:
@@ -740,6 +792,13 @@ class AiMusicLightsRuntime:
                 if audio is not None:
                     self.clock.ingest_audio(audio, now_monotonic=now)
                 clock_snap = self.clock.get_snapshot(now)
+                render_mode = (canonical_effect(self._active_plan.recommended_effect)
+                               if effective_mode == "ai_director" else effective_mode)
+                if audio is not None and render_mode == "chromatic_counterpoint":
+                    if now >= self._next_harmony_sample:
+                        self._harmony_chroma = audio.dominant_chroma
+                        self._next_harmony_sample = now + max(1.2, 480.0 / audio.bpm / self.speed_mult)
+                    audio = replace(audio, dominant_chroma=self._harmony_chroma)
                 lead_times = {
                     eid: self.clock.get_bulb_lead_time_sec(self.scheduler.get_bulb_latency_ms(eid))
                     for eid in self.light_entities
@@ -751,7 +810,7 @@ class AiMusicLightsRuntime:
                     self._active_plan,
                     audio,
                     step_idx=step_idx,
-                    elapsed_sec=now - self._start_ts,
+                    elapsed_sec=now - self._show_started_ts,
                     intensity_pct=self.intensity_pct,
                     speed_mult=self.speed_mult,
                     min_bulb_interval=self.scheduler.recommended_min_bulb_interval(),
@@ -764,13 +823,16 @@ class AiMusicLightsRuntime:
                     audio and (audio.beat or audio.downbeat or audio.onset_strength >= 0.45)
                 )
                 for tgt in targets:
+                    if tgt.entity_id in self._manual_off:
+                        continue
                     opt = self.predictor.optimize_target(
                         tgt.entity_id,
                         tgt.hs_color,
                         tgt.brightness_pct,
                         tgt.transition_sec,
                         is_fast_effect=tgt.is_fast_effect,
-                        is_beat_accent=is_beat_accent,
+                        is_beat_accent=is_beat_accent and tgt.is_fast_effect,
+                        max_suppression_sec=0.75,
                         now=now,
                     )
                     if opt.suppressed:
@@ -922,7 +984,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
         async def _svc_disable(call: ServiceCall) -> None:
             rt = await _require_admin_or_system(hass, call)
-            rt.set_enabled(False)
+            task = rt.set_enabled(False)
+            if task is not None:
+                await asyncio.shield(task)
 
         async def _svc_calibrate(call: ServiceCall) -> None:
             rt = await _require_admin_or_system(hass, call)

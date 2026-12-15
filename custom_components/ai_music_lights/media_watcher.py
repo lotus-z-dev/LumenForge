@@ -28,6 +28,8 @@ def inspect_media_entity(entity_id: str, state_obj: Any) -> MediaSnapshot:
         return MediaSnapshot(False, "", "", "music", entity_id, False)
 
     state_str = str(getattr(state_obj, "state", "")).strip().lower()
+    if state_str in ("unavailable", "unknown", "off", "idle", "paused", "stopped", "standby", "none", ""):
+        return MediaSnapshot(False, "", "", "music", entity_id, False)
     attrs = getattr(state_obj, "attributes", None) or {}
     is_playing = state_str in ("playing", "active")
 

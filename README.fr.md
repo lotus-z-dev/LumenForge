@@ -6,6 +6,8 @@
 
 ---
 
+LumenStudio propose **Auto**, **Marée de couleurs**, **Relais entre les pièces**, **Percussions**, **Contrepoint chromatique** et **Cinéma**. Les ampoules jouent les transitions entre les cibles transmises. Le bouton d’arrêt vide la file de commandes et écarte la scène sauvegardée. Une ampoule éteinte de l’extérieur reste à l’écart du spectacle en cours.
+
 ## Comment ça fonctionne (explication simple et sans jargon)
 
 La plupart des logiciels de « lumières musicales » crient des dizaines d'ordres bruts par seconde à vos ampoules (« mets-toi rouge tout de suite ! », « mets-toi bleu ! »). Avec le protocole **Matter**, chaque ordre est chiffré pour votre sécurité : si un logiciel crie trop vite, les ampoules s'engorgent, saccadent ou décrochent du Wi-Fi.

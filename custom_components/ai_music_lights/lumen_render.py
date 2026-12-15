@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from typing import TYPE_CHECKING
 
-from .const import EFFECTS, PALETTE_PRESETS
+from .const import EFFECTS, PALETTE_PRESETS, SHOW_EFFECTS, canonical_effect
 from .effects import AudioFrame, ChoreographyPlan, LightTarget, room_group_of
 
 if TYPE_CHECKING:
@@ -272,6 +273,105 @@ class VirtualCanvas:
             )
 
 
+@lru_cache(maxsize=128)
+def _canvas_nodes(
+    entities: tuple[str, ...], roles: tuple[tuple[str, str], ...]
+) -> tuple[SpatialLightNode, ...]:
+    return tuple(VirtualCanvas(list(entities), roles=dict(roles)).nodes)
+
+
+@lru_cache(maxsize=128)
+def _perceptual_palette(
+    colors: tuple[tuple[float, float], ...]
+) -> tuple[tuple[float, float, float], ...]:
+    return tuple(hs_to_oklch(h, s, v=0.88) for h, s in colors)
+
+
+def _render_show(
+    effect: str,
+    nodes: tuple[SpatialLightNode, ...],
+    colors: tuple[tuple[float, float], ...],
+    audio: AudioFrame | None,
+    clock_snap: ClockSnapshot | None,
+    elapsed: float,
+    bpm: float,
+    speed: float,
+    intensity: float,
+    interval_floor: float,
+) -> tuple[list[LightTarget], float, float]:
+    """Render sparse keyframes whose in-between motion runs on the lamps."""
+    beat_sec = 60.0 / max(40.0, min(230.0, bpm))
+    phase = clock_snap.beat_phase if clock_snap and clock_snap.is_synced else elapsed / beat_sec % 1.0
+    beat_in_bar = (
+        clock_snap.beat_in_bar if clock_snap and clock_snap.is_synced else int(elapsed / beat_sec) % 4
+    )
+    zones = tuple(dict.fromkeys(node.zone for node in nodes))
+    lane_by_node = {node.entity_id: zones.index(node.zone) for node in nodes} if len(zones) > 1 else {
+        node.entity_id: index for index, node in enumerate(nodes)
+    }
+    lane_count = max(lane_by_node.values()) + 1
+
+    if effect == "color_tide":
+        # Follow a moving crest made of continuous hardware fades between sparse endpoints.
+        span = max(1.0, 2.4 / speed)
+        cue = int(elapsed / span)
+        palette = _perceptual_palette(colors)
+        move = max(0.3, span - (elapsed % span))
+        cadence = max(interval_floor, min(0.65, span / 3.0))
+        targets = []
+        for node in nodes:
+            position = (cue + 1) * 0.17 - 0.38 * node.x - 0.26 * node.y
+            cursor = position % 1.0 * len(palette)
+            first = int(cursor)
+            second = (first + 1) % len(palette)
+            hs = oklch_to_hs(*interpolate_oklch(palette[first], palette[second], cursor - first))
+            level = 28 + 58 * (0.5 + 0.5 * math.cos(position * math.tau))
+            targets.append(LightTarget(node.entity_id, hs, max(3, int(level * intensity)), move, False))
+        return targets, cadence, round(1.0 / cadence, 1)
+
+    if effect == "chromatic_counterpoint":
+        # An even/odd split answers a change in harmony at stable room luminance.
+        harmony = audio.dominant_chroma if audio and audio.confidence >= 0.35 else 0
+        phrase = int(elapsed / max(1.2, beat_sec * 8.0 / speed))
+        palette = _perceptual_palette(colors)
+        left = palette[(phrase + harmony // 3) % len(palette)]
+        right = (left[0], left[1], (left[2] + 155.0) % 360.0)
+        voices = (oklch_to_hs(*left), oklch_to_hs(*right))
+        cadence = max(interval_floor, min(0.65, beat_sec))
+        return [
+            LightTarget(node.entity_id, voices[(lane_by_node[node.entity_id] + phrase) % 2],
+                        max(4, int(58 * intensity)), 1.0, False)
+            for node in nodes
+        ], cadence, round(1.0 / cadence, 1)
+
+    cadence = max(interval_floor, min(0.26, beat_sec / 3.0))
+    if effect == "room_relay":
+        # One pool hands the lead to the next. Only the entering and departing lanes change level.
+        cue_period = max(0.34, beat_sec / speed)
+        cue = int(elapsed / cue_period)
+        active = cue % lane_count
+        targets = [
+            LightTarget(node.entity_id, colors[lane_by_node[node.entity_id] % len(colors)],
+                        max(3, int((84 if lane_by_node[node.entity_id] == active else 16) * intensity)),
+                        min(0.5, cue_period * 0.62), False)
+            for node in nodes
+        ]
+        return targets, cadence, round(1.0 / cadence, 1)
+
+    # Separate percussion voices. Low-frequency hits and offbeat detail use different lights.
+    bass_hit = bool(audio and audio.bass >= 0.38 and (audio.beat or audio.onset_strength >= 0.45))
+    bass_hit = bass_hit or (phase < 0.22 and (audio is None or audio.bass >= 0.38))
+    high_hit = 0.46 <= phase < 0.77 and (audio is None or audio.high >= 0.18)
+    targets = []
+    for index, node in enumerate(nodes):
+        low_voice = index % 2 == 0
+        accent = bass_hit if low_voice else high_hit
+        level = (87 if beat_in_bar == 0 else 72) if accent and low_voice else (62 if accent else 21)
+        targets.append(LightTarget(node.entity_id, colors[index % len(colors)],
+                                  max(3, int(level * intensity)), 0.22 if accent else 0.4, False))
+    return targets, cadence, round(1.0 / cadence, 1)
+
+
 def _max_chroma_hs(L: float, h_deg: float, chroma: float = 0.37) -> tuple[float, float]:
     """Map OKLCH hue onto the exact sRGB gamut boundary for maximum Helmholtz-Kohlrausch chroma."""
     return oklch_to_hs(L, chroma, h_deg % 360.0)
@@ -331,7 +431,9 @@ def render_musical_scene(
 
     effect = effect_mode if effect_mode in EFFECTS else "ai_director"
     if effect == "ai_director":
-        effect = plan.recommended_effect if plan.recommended_effect in EFFECTS else "spatial_strobe"
+        effect = canonical_effect(plan.recommended_effect) if plan.recommended_effect in EFFECTS else "room_relay"
+        if effect == "ai_director":
+            effect = "room_relay"
 
     if palette_name != "ai_auto" and palette_name in PALETTE_PRESETS:
         colors = PALETTE_PRESETS[palette_name]
@@ -342,8 +444,9 @@ def render_musical_scene(
     speed = max(0.5, min(2.5, float(speed_mult)))
     live_audio = audio is not None and audio.source != "none"
 
-    canvas = VirtualCanvas(entity_ids, roles=plan.roles)
-    oklch_palette = [hs_to_oklch(h, s, v=0.88) for h, s in colors]
+    nodes = _canvas_nodes(tuple(entity_ids), tuple(sorted(plan.roles.items())))
+    colors = tuple(colors) or PALETTE_PRESETS["ai_auto"]
+    oklch_palette = _perceptual_palette(colors)
 
     # Resolve musical clock state
     bpm = (
@@ -351,6 +454,9 @@ def render_musical_scene(
         if live_audio
         else (clock_snap.bpm if clock_snap and clock_snap.is_synced else plan.bpm)
     )
+    if effect in SHOW_EFFECTS and effect != "cinema_ambient" and not (audio and audio.is_silent):
+        return _render_show(effect, nodes, colors, audio, clock_snap, elapsed_sec,
+                            bpm, speed, scale, min_bulb_interval)
     beat_phase = (
         clock_snap.beat_phase
         if clock_snap and clock_snap.is_synced
@@ -378,7 +484,7 @@ def render_musical_scene(
     # Safe silence handling: never flash during genuine audio silence.
     if live_audio and audio is not None and audio.is_silent:
         sil_targets: list[LightTarget] = []
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             wave = 0.5 + 0.5 * math.sin((elapsed_sec * 0.6) + i * PHI)
             c1 = oklch_palette[i % len(oklch_palette)]
             c2 = oklch_palette[(i + 1) % len(oklch_palette)]
@@ -408,7 +514,7 @@ def render_musical_scene(
         base_rot = (dom_chroma * 15.0 + bar_phase * 45.0) % 360.0
         flip_parity = (beat_in_bar + (1 if beat_hit else 0)) % 2
         trans = 0.0 if beat_hit else 0.25
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             pal_idx = (beat_in_bar // 2 + i) % len(oklch_palette) if palette_name != "ai_auto" else 0
             h_a = (oklch_palette[pal_idx][2] + base_rot) % 360.0
             h_b = (h_a + 180.0) % 360.0
@@ -422,7 +528,7 @@ def render_musical_scene(
     if effect == "chromostereopsis":
         # Brewster/Einthoven Optical 3D Depth: true OKLCH crimson (~29 deg, L=0.63 -> HSV ~0 deg)
         # vs deep spectral cobalt (~265 deg, L=0.46 -> HSV ~239 deg).
-        plane_vals = [node.x + node.y for node in canvas.nodes]
+        plane_vals = [node.x + node.y for node in nodes]
         has_2d_span = (max(plane_vals) - min(plane_vals)) >= 0.15
         invert_planes = (beat_in_bar % 2 == 1) or sec_chg > 0.35
         is_swap = beat_hit or downbeat_hit or sec_chg > 0.35
@@ -430,7 +536,7 @@ def render_musical_scene(
         use_spectral = palette_name in ("ai_auto", "optical_opponent", "cyberpunk", "club_neon")
         red_h = (27.0 + bass * 4.0) % 360.0 if use_spectral else oklch_palette[0][2]
         blue_h = (266.0 - high * 4.0) % 360.0 if use_spectral else ((red_h + 180.0) % 360.0)
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             in_front = (node.x + node.y >= 1.0) if has_2d_span else (i % 2 == 0)
             if invert_planes:
                 in_front = not in_front
@@ -446,13 +552,13 @@ def render_musical_scene(
 
     if effect == "prism_vortex":
         # Polar Phi-Phenomenon Rotational Vortex with bar-reversal and counter-rotating luminance crest.
-        xs_u = {round(node.x, 2) for node in canvas.nodes}
-        ys_u = {round(node.y, 2) for node in canvas.nodes}
+        xs_u = {round(node.x, 2) for node in nodes}
+        ys_u = {round(node.y, 2) for node in nodes}
         collinear = len(xs_u) <= 1 or len(ys_u) <= 1
         bar_dir = 1.0 if ((step_idx // 8) + (1 if downbeat_hit else 0)) % 2 == 0 else -1.0
         beat_jump = beat_in_bar * 60.0 + (45.0 if beat_hit else 0.0)
         crest_angle = (-bar_dir * bar_phase * math.tau + elapsed_sec * 1.5 * speed) % math.tau
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             theta = (
                 (i / float(max(1, n))) * math.tau
                 if collinear
@@ -472,7 +578,7 @@ def render_musical_scene(
     if effect == "purkinje_hypnosis":
         # Mesopic Rod-Cone Purkinje Shift: dim cyan-emerald rods erupt into photopic crimson/magenta cones on kicks.
         kick_drive = min(1.0, max(bass * 1.15, onset * 1.1, 1.0 if beat_hit else 0.0))
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             breath = 0.5 + 0.5 * math.sin(bar_phase * math.tau + i * math.pi)
             local_drive = min(1.0, max(0.0, kick_drive * 0.78 + breath * 0.32 - (0.35 if (not beat_hit and i % 2 == 1) else 0.0)))
             if local_drive >= 0.52:
@@ -496,8 +602,8 @@ def render_musical_scene(
         eigenmodes = ((1, 2), (2, 3), (1, 3), (2, 4), (3, 4), (1, 4), (2, 5), (3, 5))
         mode_idx = (dom_chroma + (beat_in_bar // 2) + int(centroid * 4.0)) % len(eigenmodes)
         m_mode, n_mode = eigenmodes[mode_idx]
-        xs_span = max(nd.x for nd in canvas.nodes) - min(nd.x for nd in canvas.nodes)
-        ys_span = max(nd.y for nd in canvas.nodes) - min(nd.y for nd in canvas.nodes)
+        xs_span = max(nd.x for nd in nodes) - min(nd.x for nd in nodes)
+        ys_span = max(nd.y for nd in nodes) - min(nd.y for nd in nodes)
         is_1d = xs_span < 0.05 or ys_span < 0.05
         polarity = 1.0 if math.cos(beat_phase * math.pi) >= 0.0 else -1.0
         if beat_hit:
@@ -505,7 +611,7 @@ def render_musical_scene(
         pos_hue = (oklch_palette[0][2] + dom_chroma * 12.0) % 360.0
         neg_hue = (pos_hue + 180.0) % 360.0
         trans = 0.1 if (beat_hit or harm_chg > 0.28) else 0.3
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             if is_1d:
                 u = 0.12 + 0.76 * ((i * PHI) % 1.0)
                 v = 0.12 + 0.76 * (((i + 0.5) / float(max(1, n))) % 1.0)
@@ -539,7 +645,7 @@ def render_musical_scene(
         )
         trans = round(max(0.25, min(0.55, 0.36 / max(0.7, speed * 0.85))), 1)
         beat_surge = 90.0 if beat_hit else (45.0 if downbeat_hit else 0.0)
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             dx = node.x - 0.5
             dy = node.y - 0.5
             if abs(dx) + abs(dy) <= 1e-4:
@@ -627,7 +733,7 @@ def render_musical_scene(
     if effect in ("color_chase", "color_waves", "spatial_chase"):
         # True Beta-motion traveling luminance crest + full OKLCH rainbow sweep.
         trans = max(0.25, min(1.1, (40.0 / max(60.0, bpm)) / speed))
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             pos = (node.x * 0.7 + node.y * 0.3 + bar_phase + (0.15 if beat_hit else 0.0)) % 1.0
             idx_a = int(math.floor(pos * len(oklch_palette))) % len(oklch_palette)
             idx_b = (idx_a + 1) % len(oklch_palette)
@@ -646,7 +752,7 @@ def render_musical_scene(
             else oklch_palette
         )
         trans = max(0.6, min(2.4, (1.2 if effect == "aurora_borealis" else 1.8) / speed))
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             wave = 0.5 + 0.5 * math.sin((bar_phase * math.tau) + node.x * 2.4 + i * PHI)
             c1 = aurora_cols[i % len(aurora_cols)]
             c2 = aurora_cols[(i + 1) % len(aurora_cols)]
@@ -662,7 +768,7 @@ def render_musical_scene(
         # Scriabin/Newton synesthetic pitch-class wheel with dramatic chord-change luminance surges.
         chroma_hue = ((dom_chroma * 30.0) if live_audio and audio is not None else (bar_phase * 360.0)) % 360.0
         trans = 0.15 if harm_chg > 0.32 or beat_hit else max(0.35, min(1.3, 0.85 / speed))
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             target_h = (chroma_hue + node.x * 55.0 + node.y * 35.0 + (180.0 if harm_chg > 0.40 and i % 2 == 1 else 0.0)) % 360.0
             hs = _max_chroma_hs(0.70, target_h, 0.37)
             swell = 0.5 + 0.5 * math.sin(beat_phase * math.tau + i * 0.9)
@@ -675,7 +781,7 @@ def render_musical_scene(
         trans = 1.4 if effect == "jazz_lounge" else 1.9
         loud = audio.loudness if live_audio and audio is not None else 0.55
         base_cols = [(0.66, 0.22, 34.0), (0.62, 0.24, 248.0), (0.68, 0.22, 22.0), (0.60, 0.24, 290.0)]
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             c1 = base_cols[i % len(base_cols)]
             c2 = base_cols[(i + 1) % len(base_cols)]
             u = 0.5 + 0.5 * math.sin(bar_phase * math.tau + node.x * 1.7 + centroid * 2.4)
@@ -689,7 +795,7 @@ def render_musical_scene(
         # Concentric beat shockwaves expanding radially outward from room center (0.5, 0.5).
         shock = beat_phase
         trans = 0.15 if beat_hit else 0.35
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             radial = math.hypot(node.x - 0.5, node.y - 0.5) * 1.414
             ring_wave = 0.5 + 0.5 * math.cos((radial - shock) * math.tau)
             hue = (oklch_palette[beat_in_bar % len(oklch_palette)][2] + radial * 150.0 + bar_phase * 90.0) % 360.0
@@ -703,7 +809,7 @@ def render_musical_scene(
         # Hard-edged architectural zone split (Neon Magenta / Laser Cyan / UV) with crisp beat swaps.
         cyber = PALETTE_PRESETS["cyberpunk"] if palette_name == "ai_auto" else colors
         swap = (beat_in_bar + (1 if beat_hit else 0)) % 2
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             zone_bit = ((i + swap) % 3)
             base_h = cyber[zone_bit % len(cyber)][0]
             hs = _max_chroma_hs(0.68, base_h, 0.37)
@@ -747,7 +853,7 @@ def render_musical_scene(
 
     if effect == "custom_choreography":
         trans = max(0.25, min(1.2, 0.65 / speed))
-        for i, node in enumerate(canvas.nodes):
+        for i, node in enumerate(nodes):
             u = ((i / float(max(1, n))) + bar_phase) % 1.0
             idx = int(u * len(oklch_palette)) % len(oklch_palette)
             nxt = (idx + 1) % len(oklch_palette)

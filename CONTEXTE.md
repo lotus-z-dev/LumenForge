@@ -15,7 +15,16 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.3.0` sur `main`.
+- **Version de travail** `3.4.0` sur `main`.
+
+## Incident Matter et reprise v3.4.0 (15 décembre 2026)
+
+- **FAIL observé — éclairage.** Nixcenter, journal système en lecture seule. 1 130 avertissements d’envoi socket jusqu’à 00:29:00 EST, puis 4 ouvertures du circuit du plafonnier de l’entrée, 4 du plafonnier salon et 6 de la lampe du salon. Maître a rétabli la connexion par le courant mural. Symptôme distinct. Les effets continuaient et la lampe du salon se rallumait lorsqu’elle était éteinte. La version active n’a pas été confirmée.
+- **PASS local — contrôle et réparation HA.** Arrêt explicite prioritaire, abandon de la scène à l’arrêt, silence de la capture prioritaire sur un lecteur qui se dit encore actif, respect de l’extinction externe durant la session. Nom propre du commutateur et remplacement ciblé d’un ancien nom explicitement vide avec zone propre. L’identifiant de registre et la zone restent ceux de l’utilisateur.
+- **PASS local — six choix distincts.** Auto, Marée de couleurs, Relais entre les pièces, Percussions, Contrepoint chromatique, Cinéma. Cibles clairsemées, interpolation dans la lampe, mise en cache de la géométrie et des palettes, réservation rendue si aucun envoi. Les anciennes valeurs restent acceptées par l’action d’intégration `ai_music_lights.set_effect`.
+- **Simulation 30 s, 8 ampoules.** Nombre d’opérations de cluster avant/après pour les quatre remplacements testés. Marée 551 → 206, Relais 1 989 → 272, Percussions 2 324 → 1 004, Contrepoint 1 543 → 80. Modèle à cibles et fractionnement des canaux. Débit, charge radio et latence matérielle non mesurés par cette simulation.
+- **UNKNOWN — cause matérielle.** Le journal confirme des pertes de communication, mais il ne distingue pas la saturation, la perte réseau et un problème du micrologiciel. Le partage Matter multiadministrateur avec Google Home est supporté. Rien dans les mesures n’attribue la panne à un contrôleur en particulier.
+- **Déploiement.** Aucun redémarrage. Sur la cible, vérifier la réparation Home Assistant, l’extinction individuelle, l’arrêt pendant un Cast et la cadence avec suivi des deux plafonniers.
 
 ## Reprise v3.3.0 (15 décembre 2026)
 

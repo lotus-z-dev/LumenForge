@@ -194,6 +194,12 @@ class AudioFrameStore:
         self.accepted_frames += 1
         return True
 
+    def clear_playback(self) -> None:
+        """Discard audio from the previous show while retaining replay protection."""
+        self._latest = None
+        self._pending_beat_until = 0.0
+        self._pending_downbeat_until = 0.0
+
     def get_active_frame(
         self, now: float | None = None, *, consume_beat: bool = False
     ) -> AudioFrame | None:
