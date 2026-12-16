@@ -333,8 +333,9 @@ def _render_show(
     if effect in ("room_relay", "chromatic_counterpoint"):
         rooms = dict.fromkeys(node.room_group for node in nodes)
         lanes = {room: index for index, room in enumerate(rooms)}
+        use_room_lanes = len(rooms) > 1
         lane_by_entity = {
-            node.entity_id: lanes[node.room_group] if use_rooms or len(rooms) > 1 else index
+            node.entity_id: lanes[node.room_group] if use_room_lanes else index
             for index, node in enumerate(nodes)
         }
 
@@ -346,18 +347,18 @@ def _render_show(
         left = palette[(phrase + harmony // 3) % len(palette)]
         right = (left[0], left[1], (left[2] + 155.0) % 360.0)
         voices = (oklch_to_hs(*left), oklch_to_hs(*right))
-        cadence = max(interval_floor, min(0.65, beat_sec))
+        cadence = max(interval_floor, min(0.55, beat_sec))
         swell = 0.5 + 0.5 * math.cos(elapsed * speed / (4.0 * beat_sec) * math.tau)
         return [
             LightTarget(node.entity_id, voices[(lane_by_entity[node.entity_id] + phrase) % 2],
-                        max(4, int((31 + 46 * (
+                        max(4, int((16 + 76 * (
                             swell if (lane_by_entity[node.entity_id] + phrase) % 2 == 0 else 1.0 - swell
-                        )) * intensity)), 1.0, False)
+                        )) * intensity)), 0.8, False)
             for node in nodes
         ], cadence, round(1.0 / cadence, 1)
 
-    cadence = max(interval_floor, min(0.26, beat_sec / 3.0))
     if effect == "room_relay":
+        cadence = max(interval_floor, min(0.24, beat_sec / 3.0))
         cue_period = max(0.34, beat_sec / speed)
         cue = int(elapsed / cue_period)
         lane_count = max(lane_by_entity.values()) + 1
@@ -367,33 +368,33 @@ def _render_show(
         for node in nodes:
             lane = lane_by_entity[node.entity_id]
             if lane_count == 1:
-                level = (82, 55, 29, 55)[cue % 4]
+                level = (92, 54, 16, 54)[cue % 4]
             else:
-                level = 82 if lane == active else 23
+                level = 94 if lane == active else 14
             hs = colors[(lane + palette_shift) % len(colors)]
             targets.append(LightTarget(
                 node.entity_id, hs, max(3, int(level * intensity)),
-                max(0.3, min(0.65, cue_period * 0.8)), False,
+                max(0.15, min(0.40, cue_period * 0.55)), False,
             ))
         return targets, cadence, round(1.0 / cadence, 1)
 
-    # Use the whole half-beat so sparse hardware sampling can see each voice.
-    # A quiet frequency band softens its accents without freezing the effect.
+    # drum_section: crisp half-beat bass/treble hits with strong contrast (guard clamps centrally if enabled).
+    cadence = max(interval_floor, min(0.20, beat_sec / 3.0))
     first_half = phase < 0.5
     phrase = int(elapsed / max(1.0, 4.0 * beat_sec / speed))
-    bass_strength = 0.65 if audio is None else min(1.0, max(0.0, audio.bass))
-    high_strength = 0.55 if audio is None else min(1.0, max(0.0, audio.high))
+    bass_strength = 0.78 if audio is None else min(1.0, max(0.0, audio.bass))
+    high_strength = 0.70 if audio is None else min(1.0, max(0.0, audio.high))
     targets = []
     for index, node in enumerate(nodes):
         low_voice = index % 2 == 0
         accent = first_half == low_voice
         strength = bass_strength if low_voice else high_strength
-        level = 52 + 37 * strength if accent else 19 + 13 * strength
+        level = 64 + 34 * strength if accent else 10 + 10 * strength
         if accent and low_voice and beat_in_bar == 0:
-            level += 7
+            level = min(100, level + 4)
         hs = colors[(index + phrase + (1 if accent else 0)) % len(colors)]
-        targets.append(LightTarget(node.entity_id, hs, max(3, int(level * intensity)),
-                                  max(0.3, min(0.55, beat_sec * 0.7)), False))
+        targets.append(LightTarget(node.entity_id, hs, max(3, min(100, int(level * intensity))),
+                                  0.1, True))
     return targets, cadence, round(1.0 / cadence, 1)
 
 
@@ -673,7 +674,7 @@ def render_musical_scene(
             if palette_name == "ai_auto"
             else oklch_palette
         )
-        cadence = max(min_bulb_interval, 0.65)
+        cadence = max(min_bulb_interval, 0.55)
         drift = (int(elapsed_sec / cadence) + 1) * cadence * speed
         for i, node in enumerate(nodes):
             dx = node.x - 0.5
@@ -692,7 +693,7 @@ def render_musical_scene(
             idx_b = (idx_a + 1) % len(hyp_cols)
             c_mix = interpolate_oklch(hyp_cols[idx_a], hyp_cols[idx_b], pal_pos % 1.0)
             hs = oklch_to_hs(*c_mix)
-            level = 13 + 46 * focus + 33 * breath + 8 * energy
+            level = 10 + 52 * focus + 30 * breath + 8 * energy
             targets.append(LightTarget(node.entity_id, hs, max(2, round(level * scale)), cadence, False))
         return targets, cadence, round(1.0 / cadence, 1)
 

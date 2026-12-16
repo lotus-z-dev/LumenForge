@@ -212,6 +212,7 @@ from ai_music_lights.matter_native import (  # noqa: E402
     COLOR_FEAT_ENHANCED_HUE,
     COLOR_FEAT_HS,
     COLOR_FEAT_XY,
+    MatterBatchStatusError,
     MatterNativeBridge,
     MatterNodeTarget,
     async_verify_matter_host_resolution,
@@ -1374,9 +1375,10 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
         self.assertGreater(living_room_levels[1], living_room_levels[0])
         unassigned_levels = levels(rooms, 120.0 / plan.bpm + 0.01)
         self.assertGreater(unassigned_levels[3], unassigned_levels[1])
-        self.assertEqual(len(set(levels(dict.fromkeys(lights, "entry")))), 1)
+        single_room_levels = levels(dict.fromkeys(lights, "entry"))
+        self.assertEqual(len(set(single_room_levels)), 2)
         self.assertNotEqual(
-            levels(dict.fromkeys(lights, "entry")), levels(dict.fromkeys(lights, "entry"), 1.2)
+            single_room_levels, levels(dict.fromkeys(lights, "entry"), 60.0 / plan.bpm + 0.01)
         )
         self.assertEqual(len(set(levels({})[:2])), 2)
 
@@ -2213,6 +2215,163 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
                     flashes += 1
                 prev_b = g.brightness_pct
             self.assertLessEqual(flashes / 5.0, 2.5, f"Photosensitive limit exceeded on effect {eff}")
+
+
+class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
+    async def test_healthy_universal_250ms_rtt_does_not_collapse_aimd(self) -> None:
+        from ai_music_lights.scheduler import BulbStats
+
+        st = BulbStats(entity_id="light.universal_ok", aimd_rate_hz=12.0)
+        now = 100.0
+        for _ in range(12):
+            started = now
+            now += 0.25
+            st.record_ack(0.25, now, started_at=started)
+        self.assertGreater(st.aimd_rate_hz, 12.0)
+
+        # True congestion (> 550 ms) triggers multiplicative backoff
+        prev_rate = st.aimd_rate_hz
+        st.record_ack(0.75, now + 0.75, started_at=now)
+        self.assertLess(st.aimd_rate_hz, prev_rate * 0.8)
+
+        # Scheduler dispatch with 250ms RTT sustains >= 2.5 cmd/s and recommended_min_bulb_interval <= 0.24s
+        states = {"light.universal_ok": FakeState("on", {"supported_color_modes": ["hs"]})}
+        dispatched: list[int] = []
+
+        async def _healthy_universal(svc: str, payload: dict) -> None:
+            await asyncio.sleep(0.25)
+            dispatched.append(payload.get("brightness_pct", -1))
+
+        sched = MatterHyperScheduler(
+            ["light.universal_ok"],
+            _healthy_universal,
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=40.0,
+            default_fast_ttl_sec=0.60,
+        )
+        sched.async_start()
+        try:
+            for step in range(8):
+                sched.enqueue_frame(
+                    "light.universal_ok",
+                    (180.0, 100.0),
+                    20 + (step % 2) * 60,
+                    0.1,
+                    is_fast_effect=True,
+                )
+                await asyncio.sleep(0.20)
+            await asyncio.sleep(0.35)
+        finally:
+            await sched.async_stop()
+
+        self.assertGreaterEqual(len(dispatched), 4)
+        self.assertLessEqual(sched.recommended_min_bulb_interval(), 0.24)
+
+    async def test_set_effect_mode_flushes_mailbox_and_fences_inflight_cache(self) -> None:
+        hass = FakeHass()
+        lamp = "light.fence_lamp"
+        hass.states_map[lamp] = FakeState("on", {"supported_color_modes": ["hs"]})
+        entry = types.SimpleNamespace(entry_id="fence", options={}, data={
+            "light_entities": [lamp],
+            "transport_mode": "universal",
+        })
+        runtime = AiMusicLightsRuntime(hass, entry)
+
+        call_started = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        async def _slow_call(svc: str, payload: dict) -> None:
+            call_started.set()
+            await allow_finish.wait()
+
+        runtime.scheduler._call_light = _slow_call
+        runtime.scheduler.async_start()
+        try:
+            gen_before = runtime.scheduler.generation
+            runtime.scheduler.enqueue_frame(lamp, (120.0, 90.0), 80, 0.2, is_fast_effect=True)
+            await asyncio.wait_for(call_started.wait(), timeout=1.0)
+
+            # Switch effect while old command is still in flight; mailbox must be cleared and generation bumped
+            runtime.scheduler.enqueue_frame(lamp, (200.0, 90.0), 50, 0.2, is_fast_effect=True)
+            runtime.set_effect_mode("drum_section")
+            self.assertGreater(runtime.scheduler.generation, gen_before)
+            self.assertIsNone(runtime.scheduler._mailboxes[lamp].peek())
+
+            allow_finish.set()
+            await asyncio.sleep(0.05)
+            # In-flight completion from old generation must NOT repopulate last_sent
+            self.assertIsNone(runtime.scheduler._stats[lamp].last_sent)
+        finally:
+            allow_finish.set()
+            await runtime.scheduler.async_stop()
+
+    async def test_native_batch_nonzero_status_raises_and_backs_off_light(self) -> None:
+        first, second = "light.batch_fail", "light.batch_ok"
+        bridge = MatterNativeBridge([first, second])
+        bridge.register_targets([
+            MatterNodeTarget(entity_id=first, node_id=1),
+            MatterNodeTarget(entity_id=second, node_id=2),
+        ])
+        bridge._connected = True
+        bridge._server_schema_version = 15
+        bridge._writer = mock.Mock()
+        bridge._reader = mock.Mock()
+
+        with mock.patch.object(bridge, "_async_rpc", new_callable=mock.AsyncMock) as rpc:
+            rpc.return_value = {"result": [{"status": 0}, {"status": 1}]}
+            with self.assertRaises(MatterBatchStatusError) as ctx:
+                await bridge.async_send_commands(
+                    first, [build_level_command(75, 0.1), build_color_command((180.0, 90.0), 0.1, color_feature_map=1)]
+                )
+            self.assertEqual(ctx.exception.statuses, [0, 1])
+            self.assertFalse(bridge.is_native_ready_for(first))
+            self.assertTrue(bridge.is_native_ready_for(second))
+
+            rpc.return_value = {"result": [{"status": 0}, {"status": 0}]}
+            res = await bridge.async_send_commands(
+                second, [build_level_command(75, 0.1), build_color_command((180.0, 90.0), 0.1, color_feature_map=1)]
+            )
+            self.assertEqual(res["result"], [{"status": 0}, {"status": 0}])
+
+    def test_drum_section_snappy_unclamped_and_guarded_when_enabled(self) -> None:
+        lights = ["light.d1", "light.d2"]
+        plan = classify_track_deterministic("Rock Beat", "Band", "music", lights)
+
+        bass_targets, _, _ = compute_choreography_tick(
+            lights, "drum_section", "ai_auto", plan, None, step_idx=0, elapsed_sec=0.0, intensity_pct=100.0
+        )
+        treble_targets, _, _ = compute_choreography_tick(
+            lights, "drum_section", "ai_auto", plan, None, step_idx=1, elapsed_sec=30.0 / plan.bpm, intensity_pct=100.0
+        )
+        self.assertTrue(all(t.is_fast_effect and t.transition_sec == 0.1 for t in bass_targets))
+        self.assertGreater(bass_targets[0].brightness_pct - bass_targets[1].brightness_pct, 50)
+
+        guard_off = PhotosensitiveGuard(enabled=False)
+        prev_b = bass_targets[0].brightness_pct
+        unclamped = guard_off.enforce(
+            lights[0], treble_targets[0].brightness_pct, treble_targets[0].transition_sec,
+            hs_color=treble_targets[0].hs_color, prev_brightness_pct=prev_b, now=0.2,
+        )
+        self.assertFalse(unclamped.clamped)
+        self.assertEqual(unclamped.transition_sec, 0.1)
+
+        guard_on = PhotosensitiveGuard(enabled=True, max_flash_hz=2.5)
+        flashes = 0
+        prev = 100
+        for step in range(40):
+            t_sec = step * 0.1
+            ticks, _, _ = compute_choreography_tick(
+                lights, "drum_section", "ai_auto", plan, None, step_idx=step, elapsed_sec=t_sec, intensity_pct=100.0
+            )
+            g = guard_on.enforce(
+                lights[0], ticks[0].brightness_pct, ticks[0].transition_sec,
+                hs_color=ticks[0].hs_color, prev_brightness_pct=prev, now=t_sec,
+            )
+            if abs(g.brightness_pct - prev) >= 25 and g.transition_sec < 0.25:
+                flashes += 1
+            prev = g.brightness_pct
+        self.assertLessEqual(flashes / 4.0, 2.5)
+        self.assertGreater(guard_on.clamped_frames, 0)
 
 
 if __name__ == "__main__":

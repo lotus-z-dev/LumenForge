@@ -15,7 +15,20 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.4.3` sur `main`.
+- **Version de travail** `3.4.4` sur `main`.
+
+## Correctif AIMD Universal Mode, contraste des effets et statuts batch v3.4.4, 2026-12-16
+
+- **Cause racine prouvée par la trace `nixcenter` (`ai_music_lights.trace_effect` sur `drum_section`) :**
+  - Les appels Universal Mode réussissaient sans erreur (`universal=7`, `call_returned=7`, `failed=0`) en `220..281 ms`.
+  - Dans `scheduler.py`, le seuil de congestion AIMD codé à `0.12 s` (120 ms) interprétait chaque appel sain de ~250 ms comme une congestion, effondrant `aimd_rate_hz` à `1.0 Hz` et ajoutant `1.0 s` de pause après chaque ACK (`~0.87 cmd/s`, `6` trames écrasées sur `15` en file), pendant que `recommended_min_bulb_interval()` (`q25 * 2.0`) ralentissait le rendu à `0.364 s`.
+  - Dans `lumen_render.py`, `use_rooms=True` regroupait aussi toutes les ampoules d'une même pièce en un seul `lane 0`, et `drum_section` utilisait des transitions `>= 0.30 s` plus lentes qu'un demi-temps.
+- **Correctifs implémentés (v3.4.4) :**
+  - `scheduler.py` : seuil de congestion AIMD relevé à `0.55 s` (`550 ms`), cadence calculée depuis le début de l'appel (`started_at`), plafond de `recommended_min_bulb_interval()` à `0.24 s`, ajout de `flush_for_reconfigure()`, et trace `bulb_unavailable`.
+  - `lumen_render.py` : séparation par ampoule dans `room_relay` et `chromatic_counterpoint` lorsque toutes les lumières partagent une seule pièce (`len(rooms) > 1`), contraste renforcé sur `drum_section` (`0.1 s`, `is_fast_effect=True`, toujours borné par `PhotosensitiveGuard` si activé), `room_relay`, `chromatic_counterpoint` et `hypnagogic_ganzfeld`.
+  - `matter_native.py` & `__init__.py` : détection des statuts non nuls dans les lots `batched_device_commands` (`MatterBatchStatusError` -> repli Universal `300 s`), `flush_for_reconfigure()` sur `set_effect_mode()`/`set_palette_name()`, ajout de `dispatch_blocked` dans la trace, et conservation de `ai_music_lights.trace_effect` (admin uniquement, sans écriture disque/Recorder) pour vérification post-déploiement.
+- **Vérification locale (`PASS`) :** `62/62` tests Python (`unittest`) PASS, `6/6` tests JS (`node --test`) PASS, `node --check` PASS sur les 3 fichiers JS, `git diff --check` propre.
+- **En attente sur `crostini-brya` / `nixcenter` :** basculer sur le tailnet de `nixcenter`, pousser `main` vers GitHub, déployer via `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` et vérifier visuellement `Percussions`, `Relais entre les pièces`, `Marée de couleurs` et `Spirale hypnotique` (plus `trace_effect` si besoin).
 
 ## Effect selection and dispatch audit, 2026-12-16
 

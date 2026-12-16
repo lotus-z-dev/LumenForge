@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.4.3"
+VERSION = "3.4.4"
 FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.4.2"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"

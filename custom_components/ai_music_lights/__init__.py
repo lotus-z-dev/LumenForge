@@ -76,6 +76,7 @@ from .lumen_hardware import HardwareProfileRegistry
 from .lumen_predict import PredictiveTransitionOptimizer
 from .matter_groupcast import MatterGroupManager
 from .matter_native import (
+    MatterBatchStatusError,
     MatterNativeBridge,
     MatterNodeTarget,
     build_color_command,
@@ -179,6 +180,8 @@ class AiMusicLightsRuntime:
             if trace is not None and trace.entity_id != eid:
                 trace = None
             if self._stopping or not self.enabled or eid in self._manual_off or self._security_blocked():
+                if trace is not None:
+                    trace.record("dispatch_blocked")
                 return
             if (
                 service_name == "turn_on"
@@ -211,7 +214,12 @@ class AiMusicLightsRuntime:
                             trace.record("matter_native", commands=len(cmds))
                         # A failed or timed-out invoke can already have reached the bulb.
                         # Leave retries to the bulb scheduler and never duplicate the cue via HA.
-                        reply = await self.matter_bridge.async_send_commands(eid, cmds)
+                        try:
+                            reply = await self.matter_bridge.async_send_commands(eid, cmds)
+                        except MatterBatchStatusError as exc:
+                            if trace is not None:
+                                trace.record("matter_status", statuses=exc.statuses[:2])
+                            raise
                         if trace is not None and isinstance(result := reply.get("result"), list):
                             statuses = [
                                 item["status"] for item in result
@@ -653,7 +661,7 @@ class AiMusicLightsRuntime:
         if effect_mode in EFFECTS:
             self.effect_mode = canonical_effect(effect_mode)
             self.predictor.reset()
-            self.scheduler.reset_session_cache()
+            self.scheduler.flush_for_reconfigure()
             self._wakeup.set()
             self._notify_ui(force=True)
 
@@ -661,7 +669,7 @@ class AiMusicLightsRuntime:
         if palette_name in PALETTE_OPTIONS:
             self.palette_name = palette_name
             self.predictor.reset()
-            self.scheduler.reset_session_cache()
+            self.scheduler.flush_for_reconfigure()
             self._wakeup.set()
             self._notify_ui(force=True)
 

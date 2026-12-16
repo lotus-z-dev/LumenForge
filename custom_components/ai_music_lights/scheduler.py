@@ -179,7 +179,7 @@ class BulbStats:
     def min_interval_sec(self) -> float:
         return 1.0 / max(self.min_rate_hz, self.aimd_rate_hz)
 
-    def record_ack(self, dt_sec: float, now: float) -> None:
+    def record_ack(self, dt_sec: float, now: float, *, started_at: float | None = None) -> None:
         """Update per-bulb latency stats and true AIMD transmission rate."""
         dt_ms = max(0.5, dt_sec * 1000.0)
         if self.last_sample_ms is not None:
@@ -191,13 +191,14 @@ class BulbStats:
         alpha = 0.30
         self.ema_latency_sec = (1.0 - alpha) * self.ema_latency_sec + alpha * dt_sec
 
-        # True AIMD: multiplicative decrease on congestion (>120 ms), additive increase otherwise.
-        congestion_threshold = 0.12
+        # True AIMD: multiplicative decrease only on genuine congestion (>550 ms), additive increase otherwise.
+        congestion_threshold = 0.55
         if dt_sec > congestion_threshold:
-            self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.65)
+            self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.70)
         else:
             self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.5)
-        self.next_allowed_ts = now + self.min_interval_sec()
+        anchor = started_at if started_at is not None else max(0.0, now - dt_sec)
+        self.next_allowed_ts = max(now + 0.02, anchor + self.min_interval_sec())
 
     def record_error(self, now: float) -> None:
         """Multiplicative backoff on RPC failure or timeout without delaying circuit breaker."""
@@ -321,9 +322,9 @@ class MatterHyperScheduler:
         )
         if not active_latencies:
             return 0.25
-        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs.
+        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs, without aliasing half-beats.
         q25 = _percentile(active_latencies, 25.0)
-        return max(0.10, min(0.45, q25 * 2.0))
+        return max(0.10, min(0.24, q25))
 
     def async_start(self) -> None:
         if self._running:
@@ -409,6 +410,13 @@ class MatterHyperScheduler:
     def reset_session_cache(self) -> None:
         for st in self._stats.values():
             st.last_sent = None
+
+    def flush_for_reconfigure(self) -> None:
+        """Bump generation, clear pending mailboxes, and reset delta cache on effect/palette change."""
+        self._generation += 1
+        for mb in self._mailboxes.values():
+            mb.clear()
+        self.reset_session_cache()
 
     def enqueue_frame(
         self,
@@ -503,6 +511,8 @@ class MatterHyperScheduler:
                 if pace_wait > 0.001:
                     await asyncio.sleep(pace_wait)
                 if not self.get_capability(entity_id).available:
+                    if peeked.trace is not None:
+                        peeked.trace.record("bulb_unavailable", frame=peeked.trace_frame)
                     mb.clear()
                     continue
 
@@ -625,7 +635,7 @@ class MatterHyperScheduler:
                 dt = max(0.002, done_now - t0)
                 if cmd.trace is not None:
                     cmd.trace.record("call_returned", frame=cmd.trace_frame, elapsed_ms=round(dt * 1000, 1))
-                st.record_ack(dt, done_now)
+                st.record_ack(dt, done_now, started_at=t0)
                 if cmd.generation == self._generation and cmd.session_id == self._session_id:
                     st.last_sent = new_state
 

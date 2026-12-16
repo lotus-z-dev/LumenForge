@@ -1,5 +1,13 @@
 # Changelog
 
+## `v3.4.4`
+
+- Fix AIMD rate collapse on healthy Home Assistant Universal Mode RTT (200-350 ms): raise congestion threshold from 120 ms to 550 ms, pace from call start instead of post-ACK, and cap `recommended_min_bulb_interval()` at 0.24 s so half-beats are not aliased.
+- Sharpen lighting choreography contrast and responsiveness: snappy 0.1 s transitions and higher dynamic range in `drum_section` (still centrally bounded by `PhotosensitiveGuard` when enabled), distinct per-bulb alternation in `room_relay` and `chromatic_counterpoint` even when all lights share a single Home Assistant room, and deeper breathing in `hypnagogic_ganzfeld`.
+- Flush pending mailboxes and increment scheduler generation on `set_effect_mode()` / `set_palette_name()` so an in-flight call from the previous effect cannot repopulate `last_sent`.
+- Detect non-zero per-command `status` codes inside `batched_device_commands` replies in Matter Native mode and trigger 300 s fallback backoff for the affected light.
+- Keep `ai_music_lights.trace_effect` for post-deploy verification, adding `dispatch_blocked` and `bulb_unavailable` trace stages.
+
 ## `v3.4.2`
 
 - Restore Hypnotic Spiral as a selectable effect. Its moving point of focus combines a rotating color palette with gradual changes in brightness.

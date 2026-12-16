@@ -456,6 +456,14 @@ def build_ws_invoke_payload(
     }
 
 
+class MatterBatchStatusError(RuntimeError):
+    """Raised when a Matter batched_device_commands RPC envelope reports per-command failure status."""
+
+    def __init__(self, statuses: list[int]) -> None:
+        self.statuses = list(statuses)
+        super().__init__(f"Matter batch reported non-zero command status: {self.statuses}")
+
+
 class MatterNativeBridge:
     """Least-privilege Matter Native intermediary with automatic Universal Mode fallback."""
 
@@ -862,6 +870,16 @@ class MatterNativeBridge:
                 # have reached the lamp, so never replay it on another path.
                 self._native_retry_after[entity_id] = time.monotonic() + 300.0
                 raise RuntimeError("Matter server rejected the lighting command")
+            result = msg.get("result")
+            if isinstance(result, list):
+                statuses = [
+                    item["status"]
+                    for item in result
+                    if isinstance(item, dict) and type(item.get("status")) is int
+                ]
+                if any(st != 0 for st in statuses):
+                    self._native_retry_after[entity_id] = time.monotonic() + 300.0
+                    raise MatterBatchStatusError(statuses)
             if payload["command"] == "batched_device_commands":
                 self.batched_invokes_sent += 1
                 self.batch_packets_saved += len(commands) - 1
