@@ -68,6 +68,21 @@ flowchart LR
 
 ---
 
+## Trace a lighting effect
+
+If the selected effect changes but a light keeps showing the same pattern, an
+administrator can run `ai_music_lights.trace_effect` from Home Assistant's
+Developer Tools → Actions for one light configured in LumenForge. The action
+returns an eight-second sample of the current show. It does not change the
+effect or device settings.
+
+Start playback, select the effect, and run the action. Select a second effect
+and repeat for the same light. Compare `rendered`, `queued`,
+`dispatch_attempt`, and `failed` or `call_returned` in the response. A
+returned call confirms completion of the transport call. Confirm physical
+application by observing the light. A native batch can also report individual
+Matter results in `matter_status`.
+
 ## Documentation Index
 
 ### Getting Started & Users

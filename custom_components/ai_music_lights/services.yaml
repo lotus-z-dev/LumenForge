@@ -29,4 +29,17 @@ set_effect:
             - room_relay
             - drum_section
             - chromatic_counterpoint
+            - hypnagogic_ganzfeld
             - cinema_ambient
+
+trace_effect:
+  name: Trace a lighting effect
+  description: Sample one configured light for eight seconds and return the diagnostic data.
+  fields:
+    entity_id:
+      name: Light
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: light

@@ -15,7 +15,15 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.4.2` sur `main`.
+- **Version de travail** `3.4.3` sur `main`.
+
+## Effect selection and dispatch audit, 2026-12-16
+
+- Production observations on nixcenter. The light responded to manual Home Assistant commands and to engine startup, while switching choreography left the visible pattern unchanged. The operator reproduced it via the selector and direct action, in auto and universal modes, including at 12 commands per second. At 19:33 EST on December 15 there were two scheduler circuit openings with TimeoutError, with another at 19:32. No restart or explicit native refusal was seen in that window. Raising the budget earlier may have contributed. The physical cause remains UNKNOWN.
+- Audit scope. Reviewed the card and entity action, admin checks, runtime selection and audio activity, manual and automatic rendering, safety guard and alert preemption, perceptual filtering, mailbox, deadline, rate control, payload encoding, native Matter result handling, and Home Assistant dispatch. A simulated Cast with one light produced different outgoing universal commands when switching among Drum Section, Hypnotic Spiral, and Color Tide.
+- Findings. The budget bounds dispatch rate and permits concurrent calls and short bursts. Native batches can return per-command failures in a successful RPC envelope. The current scheduler still treats that envelope as a return. Resetting the delta cache on selection does not invalidate an already in-flight command, which may repopulate it. The latter can influence the first change but does not establish the cause of a persistent repeated pattern. These transport and scheduling behaviors were left unchanged for the diagnostic release.
+- Version 3.4.3 adds an administrator-only, eight-second, single-light trace via the Home Assistant action `ai_music_lights.trace_effect`. It reports stage counts and first/last samples from rendering to dispatch, including native batch statuses where available. It requires a configured light and does not change the show or write trace data to the journal, Recorder, or disk. It returns data only to the caller. Universal call completion does not prove physical application.
+- Pending production verification. Maître deploys manually from `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` on crostini-brya. Capture the same bulb with Drum Section and Hypnotic Spiral during the same Cast. Compare computed effect and values, queue results, transport and call outcomes before making a scheduler or transport change.
 
 ## Effets et panneau LumenStudio v3.4.2
 

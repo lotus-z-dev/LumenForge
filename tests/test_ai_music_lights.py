@@ -82,6 +82,7 @@ def _install_ha_stubs() -> None:
         ha_core.HomeAssistant = object
         ha_core.Event = object
         ha_core.ServiceCall = object
+        ha_core.SupportsResponse = types.SimpleNamespace(ONLY="only")
         ha_core.callback = lambda f: f
         ha_const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
         ha_const.Platform = types.SimpleNamespace(
@@ -1837,6 +1838,75 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
         if masked:
             data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
         return opcode, data
+
+    async def test_effect_trace_reports_runtime_dispatch_without_device_identifiers(self) -> None:
+        from ai_music_lights import async_setup
+        from ai_music_lights.media_watcher import MediaSnapshot
+
+        hass = FakeHass()
+        lamp = "light.trace_target"
+        alert = "input_boolean.trace_alert"
+        hass.states_map[lamp] = FakeState("on", {"supported_color_modes": ["hs"]})
+        hass.states_map[alert] = FakeState("off")
+        entry = types.SimpleNamespace(entry_id="trace", options={}, data={
+            "light_entities": [lamp],
+            "preempt_entities": [alert],
+            "transport_mode": "universal",
+        })
+        runtime = AiMusicLightsRuntime(hass, entry)
+        hass.data = {"ai_music_lights": {"runtime": runtime}}
+        handlers = {}
+        hass.services.async_register = lambda domain, name, handler, **kwargs: handlers.update({name: handler})
+        hass.auth = types.SimpleNamespace(async_get_user=mock.AsyncMock(
+            side_effect=lambda user_id: types.SimpleNamespace(is_admin=user_id == "admin", is_active=True)
+        ))
+        await async_setup(hass, {})
+        action = handlers["trace_effect"]
+        admin = types.SimpleNamespace(context=types.SimpleNamespace(user_id="admin"), data={"entity_id": lamp})
+        guest = types.SimpleNamespace(context=types.SimpleNamespace(user_id="guest"), data={"entity_id": lamp})
+        with self.assertRaises(Exception):
+            await action(guest)
+        self.assertIsNone(runtime.scheduler.effect_trace)
+        with self.assertRaisesRegex(Exception, "configured"):
+            await runtime.async_trace_effect("light.unconfigured")
+
+        runtime.media_watcher.get_active_snapshot = lambda: MediaSnapshot(
+            True, "Sample song", "Sample artist", "music", "media_player.cast_test", False
+        )
+        runtime.scheduler.async_start()
+        runtime._running = True
+        worker = asyncio.create_task(runtime._choreography_loop())
+        capture = asyncio.create_task(action(admin))
+        try:
+            await asyncio.sleep(0.1)
+            with self.assertRaisesRegex(Exception, "already running"):
+                await action(admin)
+            runtime.set_effect_mode("drum_section")
+            await asyncio.sleep(1.4)
+            runtime.set_effect_mode("hypnagogic_ganzfeld")
+            result = await capture
+            self.assertEqual(result["final_effect"], "hypnagogic_ganzfeld")
+            self.assertEqual(result["engine_status"], "playing")
+            stages = result["stages"]
+            self.assertEqual(stages["rendered"]["last"]["computed_effect"], "hypnagogic_ganzfeld")
+            self.assertGreater(stages["universal"]["count"], 0)
+            self.assertGreater(stages["call_returned"]["count"], 0)
+            self.assertIn("brightness_pct", stages["dispatch_attempt"]["first"])
+            self.assertNotIn(lamp, json.dumps(result))
+            self.assertNotIn("Sample song", json.dumps(result))
+            self.assertIsNone(runtime.scheduler.effect_trace)
+
+            cancelled = asyncio.create_task(action(admin))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+            self.assertIsNone(runtime.scheduler.effect_trace)
+        finally:
+            runtime._running = False
+            for task in (capture, worker):
+                task.cancel()
+            await asyncio.gather(capture, worker, return_exceptions=True)
+            await runtime.scheduler.async_stop()
 
     async def test_native_rejection_backs_off_only_the_affected_light(self) -> None:
         first, second = "light.first", "light.second"

@@ -73,6 +73,22 @@ class GlobalTokenBucket:
 
 
 @dataclass
+class EffectTrace:
+    """Bounded, in-memory observations for one administrator-selected light."""
+
+    entity_id: str
+    active: bool = True
+    stages: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def record(self, stage: str, **sample: Any) -> None:
+        if not self.active:
+            return
+        data = self.stages.setdefault(stage, {"count": 0, "first": sample})
+        data["count"] += 1
+        data["last"] = sample
+
+
+@dataclass
 class BulbCommand:
     """Queued frame intent for a single Matter bulb with generation and deadline."""
 
@@ -86,6 +102,8 @@ class BulbCommand:
     deadline: float = 0.0
     generation: int = 0
     session_id: str = ""
+    trace: EffectTrace | None = None
+    trace_frame: int | None = None
 
 
 class _LatestMailbox:
@@ -239,6 +257,7 @@ class MatterHyperScheduler:
         self._turning_off: set[str] = set()
         self._workers: list[asyncio.Task[None]] = []
         self._worker_map: dict[str, asyncio.Task[None]] = {}
+        self.effect_trace: EffectTrace | None = None
         self._paused = False
         self._running = False
         self._calibrating = False
@@ -403,12 +422,20 @@ class MatterHyperScheduler:
         force_full: bool = False,
         max_age_sec: float | None = None,
         now: float | None = None,
+        trace_frame: int | None = None,
     ) -> bool:
         """Store latest frame intent for one bulb with generation tag and expiration deadline."""
+        trace = self.effect_trace if trace_frame is not None else None
+        if trace is not None and trace.entity_id != entity_id:
+            trace = None
         if self._paused or self._calibrating or entity_id not in self._mailboxes:
+            if trace is not None:
+                trace.record("queue_unavailable", frame=trace_frame)
             return False
         st = self._stats[entity_id]
         if st.is_circuit_open(now):
+            if trace is not None:
+                trace.record("circuit_open", frame=trace_frame)
             return False
 
         t = time.monotonic() if now is None else float(now)
@@ -428,8 +455,15 @@ class MatterHyperScheduler:
             deadline=t + ttl,
             generation=self._generation,
             session_id=self._session_id,
+            trace=trace,
+            trace_frame=trace_frame,
         )
+        previous = self._mailboxes[entity_id].peek()
         superseded = self._mailboxes[entity_id].put_latest(cmd)
+        if trace is not None:
+            trace.record("queued", frame=trace_frame, brightness_pct=brightness_pct, hs_color=hs_color)
+            if previous is not None and previous.trace is trace:
+                trace.record("superseded", frame=previous.trace_frame)
         if superseded:
             st.dropped_superseded += 1
         return True
@@ -460,6 +494,8 @@ class MatterHyperScheduler:
                 if peeked.deadline > 0.0 and now > peeked.deadline:
                     mb.pop_latest()
                     st.dropped_expired += 1
+                    if peeked.trace is not None:
+                        peeked.trace.record("expired", frame=peeked.trace_frame)
                     continue
 
                 # Respect per-bulb AIMD pacing BEFORE acquiring global token bucket.
@@ -492,6 +528,8 @@ class MatterHyperScheduler:
                     continue
                 if cmd.deadline > 0.0 and now > cmd.deadline:
                     st.dropped_expired += 1
+                    if cmd.trace is not None:
+                        cmd.trace.record("expired", frame=cmd.trace_frame)
                     self._bucket.refund()
                     continue
 
@@ -516,12 +554,26 @@ class MatterHyperScheduler:
                     is_fast_effect=cmd.is_fast_effect,
                     force_full=cmd.force_full,
                 )
+                if cmd.trace is not None and guarded.clamped:
+                    cmd.trace.record("guard_adjusted", frame=cmd.trace_frame,
+                                     hs_color=guarded.clamped_hs_color,
+                                     brightness_pct=guarded.brightness_pct, transition=guarded.transition_sec)
                 if built is None:
+                    if cmd.trace is not None:
+                        cmd.trace.record("payload_skipped", frame=cmd.trace_frame)
                     st.skipped_redundant += 1
                     self._bucket.refund()
                     continue
 
                 svc_name, payload, new_state, split_saved = built
+                if cmd.trace is not None:
+                    cmd.trace.record(
+                        "dispatch_attempt", frame=cmd.trace_frame, service=svc_name,
+                        **{key: payload[key] for key in (
+                            "hs_color", "rgb_color", "xy_color", "color_temp_kelvin",
+                            "brightness_pct", "transition",
+                        ) if key in payload},
+                    )
                 t0 = time.monotonic()
                 if svc_name == "turn_off":
                     self._turning_off.add(entity_id)
@@ -540,10 +592,14 @@ class MatterHyperScheduler:
                         await asyncio.gather(rpc_task, return_exceptions=True)
                     if not self._running:
                         return
+                    if cmd.trace is not None:
+                        cmd.trace.record("cancelled", frame=cmd.trace_frame)
                     # Cancelled mid-flight due to pause/preemption: do not mutate state or error count.
                     continue
                 except Exception as exc:
                     err_now = time.monotonic()
+                    if cmd.trace is not None:
+                        cmd.trace.record("failed", frame=cmd.trace_frame, error=type(exc).__name__)
                     st.record_error(err_now)
                     st.consecutive_errors += 1
                     if st.consecutive_errors >= self._max_errors:
@@ -567,6 +623,8 @@ class MatterHyperScheduler:
 
                 done_now = time.monotonic()
                 dt = max(0.002, done_now - t0)
+                if cmd.trace is not None:
+                    cmd.trace.record("call_returned", frame=cmd.trace_frame, elapsed_ms=round(dt * 1000, 1))
                 st.record_ack(dt, done_now)
                 if cmd.generation == self._generation and cmd.session_id == self._session_id:
                     st.last_sent = new_state

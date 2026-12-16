@@ -14,7 +14,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
+from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -86,7 +86,7 @@ from .matter_native import (
 )
 from .media_watcher import MediaSnapshot, MediaWatcher
 from .preemption import PreemptionManager
-from .scheduler import MatterHyperScheduler
+from .scheduler import EffectTrace, MatterHyperScheduler
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -175,6 +175,9 @@ class AiMusicLightsRuntime:
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
             eid = str(payload.get("entity_id", ""))
+            trace = self.scheduler.effect_trace
+            if trace is not None and trace.entity_id != eid:
+                trace = None
             if self._stopping or not self.enabled or eid in self._manual_off or self._security_blocked():
                 return
             if (
@@ -204,12 +207,23 @@ class AiMusicLightsRuntime:
                         else:
                             cmds.append(color)
                     if cmds:
+                        if trace is not None:
+                            trace.record("matter_native", commands=len(cmds))
                         # A failed or timed-out invoke can already have reached the bulb.
                         # Leave retries to the bulb scheduler and never duplicate the cue via HA.
-                        await self.matter_bridge.async_send_commands(eid, cmds)
+                        reply = await self.matter_bridge.async_send_commands(eid, cmds)
+                        if trace is not None and isinstance(result := reply.get("result"), list):
+                            statuses = [
+                                item["status"] for item in result
+                                if isinstance(item, dict) and type(item.get("status")) is int
+                            ]
+                            if statuses:
+                                trace.record("matter_status", statuses=statuses[:2])
                         return
             if (not self._stopping and self.enabled and eid not in self._manual_off
                     and not self._security_blocked()):
+                if trace is not None:
+                    trace.record("universal")
                 await hass.services.async_call("light", service_name, payload, blocking=True)
 
         self.scheduler = MatterHyperScheduler(
@@ -888,8 +902,16 @@ class AiMusicLightsRuntime:
                 is_beat_accent = bool(
                     audio and (audio.beat or audio.downbeat or audio.onset_strength >= 0.45)
                 )
+                active_trace = self.scheduler.effect_trace
                 for tgt in targets:
+                    trace = active_trace if active_trace is not None and active_trace.entity_id == tgt.entity_id else None
+                    if trace is not None:
+                        trace.record("rendered", frame=step_idx, requested_effect=self.effect_mode,
+                                     computed_effect=render_mode, brightness_pct=tgt.brightness_pct,
+                                     hs_color=tgt.hs_color, transition=tgt.transition_sec)
                     if tgt.entity_id in self._manual_off:
+                        if trace is not None:
+                            trace.record("manual_off", frame=step_idx)
                         continue
                     opt = self.predictor.optimize_target(
                         tgt.entity_id,
@@ -902,6 +924,8 @@ class AiMusicLightsRuntime:
                         now=now,
                     )
                     if opt.suppressed:
+                        if trace is not None:
+                            trace.record("optimizer_suppressed", frame=step_idx)
                         continue
                     ttl = (
                         max(0.25, sleep_sec * 2.5)
@@ -917,6 +941,7 @@ class AiMusicLightsRuntime:
                         is_fast_effect=opt.is_fast_effect,
                         max_age_sec=ttl,
                         now=now,
+                        trace_frame=step_idx if trace is not None else None,
                     )
 
                 step_idx += 1
@@ -940,6 +965,29 @@ class AiMusicLightsRuntime:
                 _LOGGER.warning("LumenForge choreography loop error: %s", exc)
                 await asyncio.sleep(1.0)
                 next_deadline = time.monotonic()
+
+    async def async_trace_effect(self, entity_id: str) -> dict[str, Any]:
+        """Collect a short sample without changing any light or engine settings."""
+        if entity_id not in self.light_entities:
+            raise HomeAssistantError("Choose a light configured in LumenForge.")
+        if self.scheduler.effect_trace is not None:
+            raise HomeAssistantError("An effect trace is already running.")
+        trace = EffectTrace(entity_id)
+        self.scheduler.effect_trace = trace
+        initial_effect = self.effect_mode
+        try:
+            await asyncio.sleep(8)
+            return {
+                "duration_sec": 8,
+                "initial_effect": initial_effect,
+                "final_effect": self.effect_mode,
+                "engine_status": self._status_label,
+                "interrupted": self._stopping,
+                "stages": trace.stages,
+            }
+        finally:
+            trace.active = False
+            self.scheduler.effect_trace = None
 
     def get_telemetry_snapshot(self) -> dict[str, Any]:
         sched = self.scheduler.get_telemetry()
@@ -1067,6 +1115,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise HomeAssistantError(f"Invalid effect: {effect}")
             rt.set_effect_mode(effect)
 
+        async def _svc_trace_effect(call: ServiceCall) -> dict[str, Any]:
+            if call.context is None or call.context.user_id is None:
+                raise HomeAssistantError("An administrator session is required.")
+            rt = await _require_admin_or_system(hass, call)
+            return await rt.async_trace_effect(call.data["entity_id"])
+
         async def _svc_refresh_matter(call: ServiceCall) -> None:
             rt = await _require_admin_or_system(hass, call)
             await rt.async_discover_matter_targets()
@@ -1080,6 +1134,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             "set_effect",
             _svc_set_effect,
             schema=vol.Schema({vol.Required("effect"): vol.In(EFFECTS)}),
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "trace_effect",
+            _svc_trace_effect,
+            schema=vol.Schema({vol.Required("entity_id"): str}),
+            supports_response=SupportsResponse.ONLY,
         )
         hass.data[DOMAIN]["services_registered"] = True
 
