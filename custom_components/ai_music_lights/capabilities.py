@@ -199,7 +199,7 @@ def build_service_payload(
         payload[color_info[0]] = color_info[1]
     if brightness_changed:
         payload["brightness_pct"] = b_target
-    if trans > 0:
+    if trans > 0 or is_fast_effect:
         payload["transition"] = trans
 
     # Delta Channel Splitting saved a Matter cluster command whenever exactly one

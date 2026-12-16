@@ -9,15 +9,28 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.4.2";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.5.0";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto", label_fr: "Auto" },
+  { id: "hyper_strobe", label: "Hyper Strobe", label_fr: "Hyper Stroboscope" },
+  { id: "spatial_strobe", label: "Spatial Strobe", label_fr: "Stroboscope Spatial" },
+  { id: "police_laser", label: "Laser Double-Flash", label_fr: "Laser Club (Double Flash)" },
+  { id: "lightning_storm", label: "Lightning Storm", label_fr: "Orage / Foudre" },
+  { id: "drum_section", label: "Drum Punch", label_fr: "Percussions" },
+  { id: "concert_drop", label: "Concert Drop", label_fr: "Drop Concert" },
+  { id: "prism_vortex", label: "Prism Vortex", label_fr: "Vortex Prisme" },
+  { id: "cymatic_chladni", label: "Chladni Waves", label_fr: "Ondes Chladni" },
+  { id: "chromatic_mirage", label: "Optical Mirage", label_fr: "Mirage Optique" },
+  { id: "cyberpunk_overdrive", label: "Cyberpunk Neon", label_fr: "Cyberpunk Néon" },
+  { id: "inferno_ember", label: "Inferno Fire", label_fr: "Brasier / Feu" },
+  { id: "room_relay", label: "Room Relay", label_fr: "Poursuite / Relais" },
   { id: "color_tide", label: "Colour Tide", label_fr: "Marée de couleurs" },
-  { id: "room_relay", label: "Room Relay", label_fr: "Relais entre les pièces" },
-  { id: "drum_section", label: "Drum Section", label_fr: "Percussions" },
   { id: "chromatic_counterpoint", label: "Colour Counterpoint", label_fr: "Contrepoint chromatique" },
   { id: "hypnagogic_ganzfeld", label: "Hypnotic Spiral", label_fr: "Spirale hypnotique" },
+  { id: "pendulum_trance", label: "Hypnotic Pendulum", label_fr: "Pendule hypnotique" },
+  { id: "respiratory_pacer", label: "Cardiac Coherence 0.1Hz", label_fr: "Cohérence cardiaque 0.1 Hz" },
+  { id: "theta_ganzfeld", label: "Theta Optical Beat", label_fr: "Ondes Thêta (Battement)" },
   { id: "cinema_ambient", label: "Cinema", label_fr: "Cinéma" },
 ];
 

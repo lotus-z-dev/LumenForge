@@ -71,7 +71,7 @@ class PredictiveTransitionOptimizer:
             self.hardware_transitions_delegated += 1
 
         prev = self._last_state.get(entity_id)
-        if prev is not None and not force and not is_beat_accent:
+        if prev is not None and not force and not is_beat_accent and not is_fast_effect:
             prev_lab, prev_b, prev_ts = prev
             de = oklab_delta_e(oklab, prev_lab)
             if (t - prev_ts < max_suppression_sec and de < self._delta_e_threshold

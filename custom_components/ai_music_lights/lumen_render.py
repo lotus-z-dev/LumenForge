@@ -358,7 +358,7 @@ def _render_show(
         ], cadence, round(1.0 / cadence, 1)
 
     if effect == "room_relay":
-        cadence = max(interval_floor, min(0.24, beat_sec / 3.0))
+        cadence = max(interval_floor, min(0.20, beat_sec / 3.0))
         cue_period = max(0.34, beat_sec / speed)
         cue = int(elapsed / cue_period)
         lane_count = max(lane_by_entity.values()) + 1
@@ -368,33 +368,34 @@ def _render_show(
         for node in nodes:
             lane = lane_by_entity[node.entity_id]
             if lane_count == 1:
-                level = (92, 54, 16, 54)[cue % 4]
+                level = (98, 52, 10, 52)[cue % 4]
             else:
-                level = 94 if lane == active else 14
+                level = 100 if lane == active else 6
             hs = colors[(lane + palette_shift) % len(colors)]
             targets.append(LightTarget(
-                node.entity_id, hs, max(3, int(level * intensity)),
-                max(0.15, min(0.40, cue_period * 0.55)), False,
+                node.entity_id, hs, max(3, min(100, int(level * intensity))),
+                0.1, False,
             ))
         return targets, cadence, round(1.0 / cadence, 1)
 
-    # drum_section: crisp half-beat bass/treble hits with strong contrast (guard clamps centrally if enabled).
-    cadence = max(interval_floor, min(0.20, beat_sec / 3.0))
+    # drum_section: razor-sharp 0ms kick/snare slam with maximum contrast (guard clamps only if enabled).
+    cadence = max(interval_floor, min(0.16, beat_sec / 3.0))
     first_half = phase < 0.5
     phrase = int(elapsed / max(1.0, 4.0 * beat_sec / speed))
-    bass_strength = 0.78 if audio is None else min(1.0, max(0.0, audio.bass))
-    high_strength = 0.70 if audio is None else min(1.0, max(0.0, audio.high))
+    bass_strength = 0.85 if audio is None else min(1.0, max(0.0, audio.bass))
+    high_strength = 0.80 if audio is None else min(1.0, max(0.0, audio.high))
     targets = []
     for index, node in enumerate(nodes):
         low_voice = index % 2 == 0
         accent = first_half == low_voice
         strength = bass_strength if low_voice else high_strength
-        level = 64 + 34 * strength if accent else 10 + 10 * strength
-        if accent and low_voice and beat_in_bar == 0:
-            level = min(100, level + 4)
+        if accent:
+            level = min(100, int(72 + 28 * strength)) if audio is not None else 100
+        else:
+            level = 4
         hs = colors[(index + phrase + (1 if accent else 0)) % len(colors)]
         targets.append(LightTarget(node.entity_id, hs, max(3, min(100, int(level * intensity))),
-                                  0.1, True))
+                                  0.0, True))
     return targets, cadence, round(1.0 / cadence, 1)
 
 
@@ -523,27 +524,14 @@ def render_musical_scene(
             sil_targets.append(LightTarget(node.entity_id, hs, b, 1.6, False))
         return (sil_targets, 1.0, 1.0)
 
-    # Guard only raw strobe effects against unconfident noise while never hijacking user effects.
-    anticipated_any = any(_bulb_anticipated(eid) for eid in entity_ids)
-    if (
-        live_audio
-        and audio is not None
-        and effect in ("hyper_strobe", "spatial_strobe")
-        and audio.confidence < 0.20
-        and not audio.beat
-        and audio.onset_strength < 0.25
-        and audio.bass < 0.45
-        and not anticipated_any
-    ):
-        effect = "ambient_flow"
-
+    # Never downgrade user-selected strobe effects on non-silent audio.
     targets: list[LightTarget] = []
 
     if effect == "chromatic_mirage":
-        # Hering Opponent-Process Isoluminant Afterimage Surge: constant lightness, 180 deg opponent flips on beats.
+        # Hering Opponent-Process Isoluminant Afterimage Surge: constant lightness, 0ms 180 deg opponent flips.
         base_rot = (dom_chroma * 15.0 + bar_phase * 45.0) % 360.0
         flip_parity = (beat_in_bar + (1 if beat_hit else 0)) % 2
-        trans = 0.0 if beat_hit else 0.25
+        trans = 0.0
         for i, node in enumerate(nodes):
             pal_idx = (beat_in_bar // 2 + i) % len(oklch_palette) if palette_name != "ai_auto" else 0
             h_a = (oklch_palette[pal_idx][2] + base_rot) % 360.0
@@ -667,67 +655,175 @@ def render_musical_scene(
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "hypnagogic_ganzfeld":
-        # A moving point of focus travels around the room. Brightness swells
-        # and releases on a slower cycle than the rotation of the palette.
-        hyp_cols = (
-            _perceptual_palette(PALETTE_PRESETS["hypnagogic_aura"])
-            if palette_name == "ai_auto"
-            else oklch_palette
-        )
-        cadence = max(min_bulb_interval, 0.55)
-        drift = (int(elapsed_sec / cadence) + 1) * cadence * speed
+        # Klüver Log-Polar Vortex: vivid full-chroma spiral rotation across all room bulbs + deep 8%..98% wave.
+        hyp_hs = PALETTE_PRESETS["hypnagogic_aura"] if palette_name == "ai_auto" else colors
+        cadence = max(min_bulb_interval, 0.28 / speed)
+        trans = round(max(0.25, min(0.5, 0.32 / speed)), 1)
+        rot = elapsed_sec * 1.95 * speed
         for i, node in enumerate(nodes):
             dx = node.x - 0.5
             dy = node.y - 0.5
+            bulb_theta = (i / float(max(1, n))) * math.tau
             if abs(dx) + abs(dy) <= 1e-4:
                 r = ((i + 1) / float(n + 1)) * 0.5
-                theta = (i / float(max(1, n))) * math.tau
+                theta = bulb_theta
             else:
                 r = math.hypot(dx, dy)
-                theta = math.atan2(dy, dx) % math.tau
-            spiral = math.log(r + 0.18) * 0.9 + theta - drift * 0.52
-            focus = (0.5 + 0.5 * math.cos(spiral)) ** 2
-            breath = 0.5 + 0.5 * math.sin(drift * 0.77)
-            pal_pos = (spiral / math.tau % 1.0) * len(hyp_cols)
-            idx_a = int(math.floor(pal_pos)) % len(hyp_cols)
-            idx_b = (idx_a + 1) % len(hyp_cols)
-            c_mix = interpolate_oklch(hyp_cols[idx_a], hyp_cols[idx_b], pal_pos % 1.0)
-            hs = oklch_to_hs(*c_mix)
-            level = 10 + 52 * focus + 30 * breath + 8 * energy
-            targets.append(LightTarget(node.entity_id, hs, max(2, round(level * scale)), cadence, False))
-        return targets, cadence, round(1.0 / cadence, 1)
+                theta = 0.5 * (math.atan2(dy, dx) % math.tau) + 0.5 * bulb_theta
+            spiral = math.log(r + 0.18) * 1.35 + theta - rot
+            focus = (0.5 + 0.5 * math.cos(spiral)) ** 1.6
+            pal_pos = ((spiral / math.tau) % 1.0) * len(hyp_hs)
+            idx_a = int(math.floor(pal_pos)) % len(hyp_hs)
+            idx_b = (idx_a + 1) % len(hyp_hs)
+            frac = pal_pos % 1.0
+            h1, s1 = hyp_hs[idx_a]
+            h2, s2 = hyp_hs[idx_b]
+            dh = ((h2 - h1 + 180.0) % 360.0) - 180.0
+            hue = round((h1 + frac * dh) % 360.0, 1)
+            sat_raw = s1 + frac * (s2 - s1)
+            sat = round(max(85.0 if palette_name == "ai_auto" else 0.0, min(100.0, sat_raw)), 1)
+            level = 8 + 90 * focus
+            targets.append(LightTarget(node.entity_id, (hue, sat), max(2, min(100, round(level * scale))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "pendulum_trance":
+        # James Braid / Ericksonian Oculomotor Smooth-Pursuit Pendulum with natural dwell at turning points.
+        swing = 0.5 + 0.5 * math.sin(elapsed_sec * 1.45 * speed)
+        cadence = max(min_bulb_interval, 0.24 / speed)
+        trans = round(max(0.2, min(0.45, 0.30 / speed)), 1)
+        is_extremum = abs(swing - 0.5) > 0.38
+        focal_h = (24.0 if is_extremum else 38.0) if palette_name == "ai_auto" else oklch_palette[0][2]
+        bg_h = 242.0 if palette_name == "ai_auto" else oklch_palette[min(1, len(oklch_palette) - 1)][2]
+        for i, node in enumerate(nodes):
+            if n == 1:
+                beam = swing
+            else:
+                pos = i / float(n - 1)
+                beam = math.exp(-0.5 * ((pos - swing) / 0.26) ** 2)
+            hs = _max_chroma_hs(0.72, focal_h, 0.37) if beam >= 0.42 else _max_chroma_hs(0.45, bg_h, 0.34)
+            level = 6 + 92 * beam
+            targets.append(LightTarget(node.entity_id, hs, max(2, min(100, round(level * scale))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "respiratory_pacer":
+        # Lehrer & Gevirtz 0.1 Hz Cardiac Coherence / Schultz Autogenic Breathing (4s in, 0.5s hold, 5s out, 0.5s rest).
+        period = 10.0 / speed
+        cadence = max(min_bulb_interval, 0.35 / speed)
+        trans = round(max(0.3, min(0.6, 0.45 / speed)), 1)
+        for i, node in enumerate(nodes):
+            u = ((elapsed_sec - i * 0.18) % period) / period
+            if u < 0.40:
+                breath = 0.5 - 0.5 * math.cos((u / 0.40) * math.pi)
+                hue = 230.0 - 45.0 * breath if u < 0.20 else 185.0 - 151.0 * ((u - 0.20) / 0.20)
+            elif u < 0.45:
+                breath = 1.0
+                hue = 34.0
+            elif u < 0.95:
+                exh = (u - 0.45) / 0.50
+                breath = 0.5 + 0.5 * math.cos(exh * math.pi)
+                hue = (342.0 - 112.0 * exh) % 360.0
+            else:
+                breath = 0.0
+                hue = 230.0
+            if palette_name != "ai_auto":
+                c_mix = interpolate_oklch(oklch_palette[0], oklch_palette[min(1, len(oklch_palette) - 1)], breath)
+                hue = c_mix[2]
+            hs = _max_chroma_hs(0.45 + 0.27 * breath, hue % 360.0, 0.36)
+            level = 6 + 90 * breath
+            targets.append(LightTarget(node.entity_id, hs, max(2, min(100, round(level * scale))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "theta_ganzfeld":
+        # Walter & Walter Theta Photic Entrainment + Dual-Frequency Interference Beat + Hering Opponent-Process.
+        cadence = max(min_bulb_interval, 0.20 / speed)
+        trans = round(max(0.2, min(0.35, 0.25 / speed)), 1)
+        base_h = (248.0 + elapsed_sec * 10.0 * speed) % 360.0 if palette_name == "ai_auto" else oklch_palette[0][2]
+        opp_h = (base_h + 180.0) % 360.0 if palette_name == "ai_auto" else oklch_palette[min(1, len(oklch_palette) - 1)][2]
+        for i, node in enumerate(nodes):
+            f_bulb = (1.25 if i % 2 == 0 else 1.42) * speed
+            wave = 0.5 + 0.5 * math.sin(elapsed_sec * f_bulb * math.tau + i * 0.4)
+            hue = base_h if i % 2 == 0 else opp_h
+            hs = _max_chroma_hs(0.68, hue, 0.37)
+            level = 10 + 86 * (wave ** 1.3)
+            targets.append(LightTarget(node.entity_id, hs, max(3, min(100, round(level * scale))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "police_laser":
+        # Classic double-tap club/police strobe: crisp 0ms crimson/electric-blue bursts separated by 1% dark gaps.
+        pat = step_idx % 8
+        red_hs = (0.0, 100.0)
+        blue_hs = (235.0, 100.0)
+        for i, eid in enumerate(entity_ids):
+            is_red_side = (i % 2 == 0) if n > 1 else (pat < 4)
+            active_side = pat in (0, 2) if is_red_side else pat in (4, 6)
+            hs = red_hs if is_red_side else blue_hs
+            b = int(round(100 * scale)) if active_side else 1
+            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
+        interval = max(0.06, min(0.18, min_bulb_interval / speed))
+        return (targets, interval, round(1.0 / interval, 1))
+
+    if effect == "lightning_storm":
+        # Midnight storm baseline (4%) ripped by unpredictable 0ms lightning bolts (100%) and violet thunder glow.
+        slot = int(elapsed_sec * 4.5 * speed)
+        h_val = (slot * 2654435761) & 0xFFFFFFFF
+        prev_h = ((max(0, slot - 1)) * 2654435761) & 0xFFFFFFFF
+        is_bolt = (h_val % 100) < 28
+        sheet_bolt = ((h_val >> 8) % 3) == 0
+        strike_bulb = h_val % max(1, n)
+        is_afterglow = (not is_bolt) and ((prev_h % 100) < 28)
+        for i, eid in enumerate(entity_ids):
+            if is_bolt and (sheet_bolt or i == strike_bulb):
+                hs = (212.0, 6.0)
+                b = int(round(100 * scale))
+                tr = 0.0
+            elif is_afterglow:
+                hs = (262.0, 90.0)
+                b = int(round(28 * scale))
+                tr = 0.2
+            else:
+                hs = (232.0, 95.0)
+                b = 4
+                tr = 0.1
+            targets.append(LightTarget(eid, hs, max(1, b), tr, True))
+        interval = max(0.08, min(0.20, min_bulb_interval / speed))
+        return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "spatial_strobe":
-        # Kinetic beat-locked Phi-phenomenon jumper with vivid 180 deg opponent twin and 3% dark troughs.
+        # Kinetic 0ms Phi-phenomenon jumper: dark bulbs hold constant hue so Delta Splitting skips them.
         anchor = (beat_in_bar + (step_idx // 2)) % n if live_audio else (step_idx % n)
         active_pair = (anchor, (anchor + max(1, n // 2)) % n)
         bar_c = oklch_palette[(beat_in_bar + (step_idx // 8)) % len(oklch_palette)]
+        dark_hs = _max_chroma_hs(0.55, oklch_palette[0][2], 0.30)
         for i, eid in enumerate(entity_ids):
             if i == active_pair[0]:
-                hs = _max_chroma_hs(0.72, bar_c[2], 0.37)
+                hs = _max_chroma_hs(0.74, bar_c[2], 0.37)
                 b = int(round(100 * scale))
             elif n >= 3 and i == active_pair[1]:
-                hs = _max_chroma_hs(0.70, (bar_c[2] + 180.0) % 360.0, 0.37)
-                b = int(round(95 * scale))
+                hs = _max_chroma_hs(0.72, (bar_c[2] + 180.0) % 360.0, 0.37)
+                b = int(round(98 * scale))
             else:
-                hs = _max_chroma_hs(0.55, (bar_c[2] + 90.0) % 360.0, 0.30)
-                b = 3
+                hs = dark_hs
+                b = 1
             targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        sub_step = max(0.05, min(0.14, (min_bulb_interval * 1.1) / max(1.0, n / 2.0) / speed))
+        sub_step = max(0.05, min(0.14 if n >= 6 else 0.10, (min_bulb_interval * 1.1) / max(1.0, n / 2.0) / speed))
         return (targets, sub_step, round(1.0 / sub_step, 1))
 
     if effect == "hyper_strobe":
-        # Hard beat-locked room slam: 100% peak on beat/anticipation -> 1% trough between beats + opponent color jumps.
+        # Maximum-speed 0ms Matter strobe: blinding 100% <-> 1% blackouts + opponent neon & white strobe hits.
         beat_window = (0.0 < beat_phase < 0.25) and (bass >= 0.45 or energy >= 0.55)
         base_hue = oklch_palette[(beat_in_bar + (step_idx // 4)) % len(oklch_palette)][2]
+        white_hit = downbeat_hit or (step_idx % 8 == 0)
         for i, eid in enumerate(entity_ids):
             bulb_beat = beat_hit or _bulb_anticipated(eid)
             flash_on = bulb_beat or (beat_window if live_audio else (step_idx % 2 == 0))
-            hue = (base_hue + (180.0 if (not flash_on and i % 2 == 1) else 0.0)) % 360.0
-            hs = _max_chroma_hs(0.72 if flash_on else 0.52, hue, 0.37)
+            if flash_on and white_hit and palette_name == "ai_auto":
+                hs = (210.0, 6.0)
+            else:
+                hue = (base_hue + (180.0 if (not flash_on and i % 2 == 1) else 0.0)) % 360.0
+                hs = _max_chroma_hs(0.74 if flash_on else 0.50, hue, 0.37)
             b = int(round(100 * scale)) if flash_on else 1
             targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        interval = max(min_bulb_interval, min(0.40, 0.20 / speed))
+        interval = max(0.06, min(0.20, min_bulb_interval / speed))
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "bass_reactor":

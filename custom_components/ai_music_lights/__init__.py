@@ -51,6 +51,7 @@ from .const import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_PERF_PROFILE,
+    DEFAULT_PHOTOSENSITIVE_GUARD,
     DEFAULT_PREEMPT_ENTITIES,
     DEFAULT_SYNC_OFFSET_MS,
     DEFAULT_TRANSPORT_MODE,
@@ -157,8 +158,9 @@ class AiMusicLightsRuntime:
 
         self.audio_store = AudioFrameStore()
         self.clock = LumenClock(user_sync_offset_ms=self.sync_offset_ms)
-        # Entries created before 3.3 already used the limiter.
-        self.guard = PhotosensitiveGuard(enabled=cfg.get(CONF_PHOTOSENSITIVE_GUARD, True))
+        self.guard = PhotosensitiveGuard(
+            enabled=bool(cfg.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD))
+        )
         self.predictor = PredictiveTransitionOptimizer()
         self.hardware_registry = HardwareProfileRegistry()
         self.perf_profile = str(cfg.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE))

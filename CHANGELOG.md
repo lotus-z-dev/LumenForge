@@ -1,5 +1,11 @@
 # Changelog
 
+## `v3.5.0`
+
+- Disable `PhotosensitiveGuard` by default for both new and upgraded entries (available as an opt-in switch under Advanced), and remove hidden strobe throttling and automatic strobe-to-ambient downgrades.
+- Emit explicit `"transition": 0` payloads for fast/strobe cues so Matter bulbs snap instantaneously instead of applying default ~450 ms firmware fades, never suppress fast frames in `PredictiveTransitionOptimizer`, and tighten `recommended_min_bulb_interval()` and post-ACK pacing.
+- Expose 20 distinct effects in LumenStudio and `ai_music_lights.set_effect`: `hyper_strobe` (0 ms 100%<->1% + downbeat white strobe hits), `spatial_strobe` (constant-hue dark bulbs skipped by Delta Splitting), `police_laser` (crimson/blue double-tap club bursts), `lightning_storm` (4% storm blue + 0 ms lightning strikes), `drum_section` (0 ms kick/snare slam), `concert_drop`, `prism_vortex`, `cymatic_chladni`, `chromatic_mirage`, `cyberpunk_overdrive`, `inferno_ember`, `room_relay`, `color_tide`, `chromatic_counterpoint`, fixed vivid `hypnagogic_ganzfeld` (Klüver log-polar vortex), and 3 new science-grounded hypnosis effects (`pendulum_trance`, `respiratory_pacer` 0.1 Hz cardiac coherence, `theta_ganzfeld` optical interference beat).
+
 ## `v3.4.4`
 
 - Fix AIMD rate collapse on healthy Home Assistant Universal Mode RTT (200-350 ms): raise congestion threshold from 120 ms to 550 ms, pace from call start instead of post-ACK, and cap `recommended_min_bulb_interval()` at 0.24 s so half-beats are not aliased.

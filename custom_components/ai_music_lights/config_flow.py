@@ -253,7 +253,7 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         current = {**self.config_entry.data, **self.config_entry.options}
-        current.setdefault(CONF_PHOTOSENSITIVE_GUARD, True)
+        current.setdefault(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD)
 
         if user_input is not None:
             ollama_enabled = bool(user_input.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))

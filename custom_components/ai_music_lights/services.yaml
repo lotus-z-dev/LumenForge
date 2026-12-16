@@ -25,11 +25,24 @@ set_effect:
         select:
           options:
             - ai_director
-            - color_tide
-            - room_relay
+            - hyper_strobe
+            - spatial_strobe
+            - police_laser
+            - lightning_storm
             - drum_section
+            - concert_drop
+            - prism_vortex
+            - cymatic_chladni
+            - chromatic_mirage
+            - cyberpunk_overdrive
+            - inferno_ember
+            - room_relay
+            - color_tide
             - chromatic_counterpoint
             - hypnagogic_ganzfeld
+            - pendulum_trance
+            - respiratory_pacer
+            - theta_ganzfeld
             - cinema_ambient
 
 trace_effect:

@@ -15,7 +15,21 @@
   - `checkpoint/phase9-lumenstudio` (`191874f`)
   - `checkpoint/phase10-v3.0.0` (`51095d8`), `v3.0.0`, `v3.1.0` et `v3.2.0` (historique)
   - Archive vérifiée sur `crostini-brya` (`0600`) : `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 : `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`)
-- **Version de travail** `3.4.4` sur `main`.
+- **Version de travail** `3.5.0` sur `main`.
+
+## Stroboscopes Matter 0 ms, garde désactivée par défaut et 3 nouveaux effets d'hypnose scientifiques v3.5.0, 2026-12-16
+
+- **Correctifs d'exécution et suppression des brides cachées :**
+  - `PhotosensitiveGuard` passe à `False` par défaut dans `__init__.py`, `config_flow.py` et `scheduler.py` (y compris sur les configurations existantes sans clé explicite) ; il reste disponible en option manuelle sous Avancé.
+  - Suppression du repli automatique de `hyper_strobe` / `spatial_strobe` vers `ambient_flow` sur audio à faible confiance dans `lumen_render.py` (seul le silence réel `audio.is_silent` reste calme).
+  - `capabilities.py` envoie explicitement `"transition": 0` sur les effets rapides (`is_fast_effect=True`) afin que les ampoules Matter exécutent un saut instantané sans fondu firmware par défaut.
+  - `lumen_predict.py` ne supprime plus aucune trame lorsque `is_fast_effect=True`.
+  - `scheduler.py` réduit le délai plancher post-ACK à `5 ms` et abaisse `recommended_min_bulb_interval()` à `[0.06, 0.18] s`.
+- **20 effets publics distincts exposés dans LumenStudio et `services.yaml` :**
+  - Stroboscopes et scène : `hyper_strobe` (0 ms 100 % <-> 1 % + flashs blancs sur temps forts), `spatial_strobe` (teinte sombre constante sur ampoules éteintes pour saut delta), `police_laser` (double-flash rouge/bleu 0 ms), `lightning_storm` (bleu orage 4 % + éclairs blancs 100 % à 0 ms + rémanence violette), `drum_section` (0 ms 100 % <-> 4 %), `concert_drop`, `prism_vortex`, `cymatic_chladni`, `chromatic_mirage`, `cyberpunk_overdrive`, `inferno_ember`, `room_relay`, `color_tide`, `chromatic_counterpoint`, `cinema_ambient`, `ai_director`.
+  - Hypnose (4 méthodes distinctes) : `hypnagogic_ganzfeld` corrigé (vortex logarithmique Klüver haute saturation HS >= 85 % et balayage 8 %..98 %), `pendulum_trance` (pendule oculomoteur de Braid/Erickson à ralentissement aux extrêmes), `respiratory_pacer` (cohérence cardiaque 0,1 Hz de Lehrer & Gevirtz : 4 s inspiration / 0,5 s pause / 5 s expiration / 0,5 s repos), et `theta_ganzfeld` (entraînement photique Walter & Walter + battement d'interférence bifréquence 1,25/1,42 Hz en couleurs opposées).
+- **Vérification locale (`PASS`) :** `68/68` tests Python (`unittest`) PASS, `6/6` tests JS (`node --test`) PASS, `node --check` PASS sur les 3 fichiers JS, `git diff --check` propre.
+- **En attente sur `crostini-brya` / `nixcenter` :** pousser `main` vers GitHub, déployer via `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` et recharger Home Assistant (`Ctrl+Shift+R`) pour afficher les 20 effets v3.5.0.
 
 ## Correctif AIMD Universal Mode, contraste des effets et statuts batch v3.4.4, 2026-12-16
 

@@ -198,7 +198,7 @@ class BulbStats:
         else:
             self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.5)
         anchor = started_at if started_at is not None else max(0.0, now - dt_sec)
-        self.next_allowed_ts = max(now + 0.02, anchor + self.min_interval_sec())
+        self.next_allowed_ts = max(now + 0.005, anchor + self.min_interval_sec())
 
     def record_error(self, now: float) -> None:
         """Multiplicative backoff on RPC failure or timeout without delaying circuit breaker."""
@@ -246,7 +246,7 @@ class MatterHyperScheduler:
         self._call_timeout_sec = max(0.02, float(call_timeout_sec))
         self._fast_ttl_sec = max(0.05, float(default_fast_ttl_sec))
         self._slow_ttl_sec = max(0.2, float(default_slow_ttl_sec))
-        self._guard = guard if guard is not None else PhotosensitiveGuard()
+        self._guard = guard if guard is not None else PhotosensitiveGuard(enabled=False)
 
         self._mailboxes: dict[str, _LatestMailbox] = {
             eid: _LatestMailbox() for eid in self._entity_ids
@@ -322,9 +322,9 @@ class MatterHyperScheduler:
         )
         if not active_latencies:
             return 0.25
-        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs, without aliasing half-beats.
+        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs, while keeping strobe cadence fast.
         q25 = _percentile(active_latencies, 25.0)
-        return max(0.10, min(0.24, q25))
+        return max(0.06, min(0.18, q25 * 0.75))
 
     def async_start(self) -> None:
         if self._running:

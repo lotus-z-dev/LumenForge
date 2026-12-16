@@ -1293,7 +1293,7 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
             step_idx=0,
             elapsed_sec=2.0,
         )
-        self.assertTrue(all((not t.is_fast_effect and t.transition_sec >= 0.6) for t in targets))
+        self.assertTrue(all((t.is_fast_effect and t.transition_sec == 0.0) for t in targets))
 
         silent_audio = AudioFrame(is_silent=True, source="tab", confidence=0.9)
         s_targets, _, _ = compute_choreography_tick(
@@ -2343,7 +2343,7 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
         treble_targets, _, _ = compute_choreography_tick(
             lights, "drum_section", "ai_auto", plan, None, step_idx=1, elapsed_sec=30.0 / plan.bpm, intensity_pct=100.0
         )
-        self.assertTrue(all(t.is_fast_effect and t.transition_sec == 0.1 for t in bass_targets))
+        self.assertTrue(all(t.is_fast_effect and t.transition_sec == 0.0 for t in bass_targets))
         self.assertGreater(bass_targets[0].brightness_pct - bass_targets[1].brightness_pct, 50)
 
         guard_off = PhotosensitiveGuard(enabled=False)
@@ -2353,7 +2353,7 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
             hs_color=treble_targets[0].hs_color, prev_brightness_pct=prev_b, now=0.2,
         )
         self.assertFalse(unclamped.clamped)
-        self.assertEqual(unclamped.transition_sec, 0.1)
+        self.assertEqual(unclamped.transition_sec, 0.0)
 
         guard_on = PhotosensitiveGuard(enabled=True, max_flash_hz=2.5)
         flashes = 0
@@ -2372,6 +2372,139 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
             prev = g.brightness_pct
         self.assertLessEqual(flashes / 4.0, 2.5)
         self.assertGreater(guard_on.clamped_frames, 0)
+
+
+class TestV350StrobeAndHypnosis(unittest.TestCase):
+    def test_photosensitive_guard_disabled_by_default_everywhere(self) -> None:
+        hass = FakeHass()
+        entry = types.SimpleNamespace(entry_id="legacy", options={}, data={"light_entities": ["light.a"]})
+        runtime = AiMusicLightsRuntime(hass, entry)
+        self.assertFalse(runtime.guard.enabled)
+
+        sched = MatterHyperScheduler(["light.a"], mock.AsyncMock(), lambda _: None)
+        self.assertFalse(sched._guard.enabled)
+
+    def test_fast_effect_emits_explicit_zero_transition_payload(self) -> None:
+        cap = inspect_light_capability("light.fast_snap", FakeState("on", {"supported_color_modes": ["hs"]}))
+        res = build_service_payload(cap, (120.0, 100.0), 100, 0.0, None, is_fast_effect=True)
+        self.assertIsNotNone(res)
+        _, payload, _, _ = res
+        self.assertEqual(payload["transition"], 0.0)
+
+    def test_spatial_strobe_skips_unchanged_dark_bulbs(self) -> None:
+        lights = ["light.s0", "light.s1", "light.s2", "light.s3"]
+        plan = classify_track_deterministic("Techno", "DJ", "music", lights)
+        caps = {e: inspect_light_capability(e, FakeState("on", {"supported_color_modes": ["hs"]})) for e in lights}
+
+        # Step 0 sets initial state for all 4 bulbs (s0 & s2 bright, s1 & s3 dark at 1%)
+        t0, _, _ = compute_choreography_tick(lights, "spatial_strobe", "ai_auto", plan, None, step_idx=0, elapsed_sec=0.0)
+        last = {}
+        for tgt in t0:
+            res = build_service_payload(caps[tgt.entity_id], tgt.hs_color, tgt.brightness_pct, tgt.transition_sec, None, is_fast_effect=tgt.is_fast_effect)
+            self.assertIsNotNone(res)
+            self.assertEqual(res[1]["transition"], 0.0)
+            last[tgt.entity_id] = res[2]
+
+        # Step 1: s1 & s3 flash 100%, s0 & s2 drop to 1%. Step 2: s0 & s2 flash 100%, s1 & s3 drop to 1%.
+        # On Step 3: s0 & s2 stay dark (1%) with constant dark hue -> Delta Splitting skips them (None)!
+        for step in (1, 2):
+            ts, _, _ = compute_choreography_tick(lights, "spatial_strobe", "ai_auto", plan, None, step_idx=step, elapsed_sec=step * 0.1)
+            for tgt in ts:
+                res = build_service_payload(caps[tgt.entity_id], tgt.hs_color, tgt.brightness_pct, tgt.transition_sec, last[tgt.entity_id], is_fast_effect=tgt.is_fast_effect)
+                if res is not None:
+                    last[tgt.entity_id] = res[2]
+
+        t3, _, _ = compute_choreography_tick(lights, "spatial_strobe", "ai_auto", plan, None, step_idx=3, elapsed_sec=0.3)
+        # s0 & s2 were already at 1% dark on step 2 (active_pair=(2,0) -> wait: on step 2 anchor=2, active=(2,0), so s1 & s3 were dark!)
+        # On step 3 anchor=3, active=(3,1), so s0 & s2 drop to 1% while step 4 anchor=0 keeps s1 & s3 dark from step 2? Wait: verify dark skip on step 4 vs step 3:
+        t4, _, _ = compute_choreography_tick(lights, "spatial_strobe", "ai_auto", plan, None, step_idx=4, elapsed_sec=0.4)
+        for tgt in t3:
+            res = build_service_payload(caps[tgt.entity_id], tgt.hs_color, tgt.brightness_pct, tgt.transition_sec, last[tgt.entity_id], is_fast_effect=tgt.is_fast_effect)
+            if res is not None:
+                last[tgt.entity_id] = res[2]
+        # On step 3: active=(3,1) -> s0,s2 became 1% dark. On step 4: active=(0,2) -> s1,s3 become 1% dark.
+        # Use 5 bulbs so a dark bulb stays dark across two consecutive steps and is skipped!
+        lights5 = ["light.d0", "light.d1", "light.d2", "light.d3", "light.d4"]
+        caps5 = {e: inspect_light_capability(e, FakeState("on", {"supported_color_modes": ["hs"]})) for e in lights5}
+        last5 = {}
+        skipped_dark = 0
+        for step in range(5):
+            ts, _, _ = compute_choreography_tick(lights5, "spatial_strobe", "ai_auto", plan, None, step_idx=step, elapsed_sec=step * 0.1)
+            for tgt in ts:
+                res = build_service_payload(caps5[tgt.entity_id], tgt.hs_color, tgt.brightness_pct, tgt.transition_sec, last5.get(tgt.entity_id), is_fast_effect=tgt.is_fast_effect)
+                if res is None:
+                    skipped_dark += 1
+                else:
+                    last5[tgt.entity_id] = res[2]
+        self.assertGreater(skipped_dark, 0)
+
+    def test_police_laser_and_lightning_storm_strobes(self) -> None:
+        lights = ["light.p0", "light.p1", "light.p2", "light.p3"]
+        plan = classify_track_deterministic("EDM", "DJ", "music", lights)
+
+        # police_laser: crimson double-flash on even bulbs, dark gap, then blue double-flash on odd bulbs
+        s0, _, _ = compute_choreography_tick(lights, "police_laser", "ai_auto", plan, None, step_idx=0, elapsed_sec=0.0, intensity_pct=100.0)
+        s1, _, _ = compute_choreography_tick(lights, "police_laser", "ai_auto", plan, None, step_idx=1, elapsed_sec=0.1, intensity_pct=100.0)
+        s4, _, _ = compute_choreography_tick(lights, "police_laser", "ai_auto", plan, None, step_idx=4, elapsed_sec=0.4, intensity_pct=100.0)
+        self.assertEqual([t.brightness_pct for t in s0], [100, 1, 100, 1])
+        self.assertEqual([t.brightness_pct for t in s1], [1, 1, 1, 1])
+        self.assertEqual([t.brightness_pct for t in s4], [1, 100, 1, 100])
+        self.assertTrue(all(t.is_fast_effect and t.transition_sec == 0.0 for t in s0))
+
+        # lightning_storm: mixes dark storm baseline (4%) and blinding white bolts (100%, transition 0.0)
+        saw_dark = False
+        saw_bolt = False
+        for slot in range(40):
+            ts, _, _ = compute_choreography_tick(lights, "lightning_storm", "ai_auto", plan, None, step_idx=slot, elapsed_sec=slot / 4.5, intensity_pct=100.0)
+            for t in ts:
+                if t.brightness_pct == 4:
+                    saw_dark = True
+                if t.brightness_pct == 100 and t.transition_sec == 0.0 and t.hs_color[1] <= 10.0:
+                    saw_bolt = True
+        self.assertTrue(saw_dark)
+        self.assertTrue(saw_bolt)
+
+    def test_hypnagogic_ganzfeld_vivid_full_chroma_and_wide_sweep(self) -> None:
+        lights = ["light.h0", "light.h1", "light.h2", "light.h3"]
+        plan = classify_track_deterministic("Ambient", "Artist", "music", lights)
+        samples = [
+            compute_choreography_tick(lights, "hypnagogic_ganzfeld", "ai_auto", plan, None, step_idx=i, elapsed_sec=i * 0.28, intensity_pct=100.0)[0]
+            for i in range(16)
+        ]
+        b_vals = [frame[0].brightness_pct for frame in samples]
+        self.assertGreaterEqual(max(b_vals) - min(b_vals), 55)
+        self.assertTrue(all(frame[0].hs_color[1] >= 80.0 for frame in samples))
+        self.assertGreater(len({round(frame[0].hs_color[0] / 15.0) for frame in samples}), 3)
+
+    def test_three_scientific_hypnosis_effects_distinct_and_verified(self) -> None:
+        lights = ["light.m0", "light.m1", "light.m2", "light.m3"]
+        plan = classify_track_deterministic("Trance", "Hypno", "music", lights)
+
+        # 1. Pendulum Trance: sweeps spatial brightness peak back and forth across bulbs
+        peaks = set()
+        for step in range(20):
+            ts, _, _ = compute_choreography_tick(lights, "pendulum_trance", "ai_auto", plan, None, step_idx=step, elapsed_sec=step * 0.24, intensity_pct=100.0)
+            peak_idx = max(range(len(ts)), key=lambda idx: ts[idx].brightness_pct)
+            peaks.add(peak_idx)
+        self.assertGreaterEqual(len(peaks), 3)
+
+        # 2. Respiratory Pacer (0.1 Hz Cardiac Coherence): 4s inhale -> 0.5s hold -> 5s exhale -> 0.5s rest
+        inhale_b = compute_choreography_tick(lights, "respiratory_pacer", "ai_auto", plan, None, step_idx=0, elapsed_sec=2.0, intensity_pct=100.0)[0][0].brightness_pct
+        peak_b = compute_choreography_tick(lights, "respiratory_pacer", "ai_auto", plan, None, step_idx=1, elapsed_sec=4.2, intensity_pct=100.0)[0][0].brightness_pct
+        rest_b = compute_choreography_tick(lights, "respiratory_pacer", "ai_auto", plan, None, step_idx=2, elapsed_sec=9.7, intensity_pct=100.0)[0][0].brightness_pct
+        self.assertGreater(peak_b - rest_b, 65)
+        self.assertGreater(peak_b, inhale_b)
+        self.assertGreater(inhale_b, rest_b)
+
+        # 3. Theta Optical Beat: ~180 deg opponent hue separation & dual-frequency interference
+        theta_0, _, _ = compute_choreography_tick(lights, "theta_ganzfeld", "ai_auto", plan, None, step_idx=0, elapsed_sec=0.2, intensity_pct=100.0)
+        hue_sep = abs((theta_0[0].hs_color[0] - theta_0[1].hs_color[0] + 180.0) % 360.0 - 180.0)
+        self.assertGreaterEqual(hue_sep, 140.0)
+        theta_vals = [
+            compute_choreography_tick(lights, "theta_ganzfeld", "ai_auto", plan, None, step_idx=k, elapsed_sec=k * 0.2, intensity_pct=100.0)[0][0].brightness_pct
+            for k in range(12)
+        ]
+        self.assertGreater(max(theta_vals) - min(theta_vals), 50)
 
 
 if __name__ == "__main__":
