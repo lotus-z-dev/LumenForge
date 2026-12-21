@@ -153,10 +153,11 @@ class BulbStats:
 
     entity_id: str
     ema_latency_sec: float = 0.055
-    aimd_rate_hz: float = 2.5
+    aimd_rate_hz: float = 2.0
     min_rate_hz: float = 0.5
-    max_rate_hz: float = 3.5
+    max_rate_hz: float = 2.5
     next_allowed_ts: float = 0.0
+    last_channel: str = ""
     level_call_ms: float | None = None
     color_call_ms: float | None = None
     ha_calls_sent: int = 0
@@ -208,9 +209,9 @@ class BulbStats:
         alpha = 0.30
         self.ema_latency_sec = (1.0 - alpha) * self.ema_latency_sec + alpha * dt_sec
 
-        # Per-operation congestion threshold (300 ms/op -> 600 ms for 2-op Universal calls).
+        # Per-operation congestion threshold (320 ms/op: healthy 250 ms Universal stays smooth, 350+ ms Tapo spikes back off).
         per_op_dt = dt_sec / float(ops)
-        congestion_threshold = 0.30
+        congestion_threshold = 0.32
         if per_op_dt > congestion_threshold:
             self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.70)
         else:
@@ -220,7 +221,7 @@ class BulbStats:
         gap = (
             max(0.0, float(post_ack_gap_sec))
             if post_ack_gap_sec is not None
-            else (0.08 if ops == 1 else 0.18)
+            else (0.15 if ops == 1 else 0.25)
         )
         self.next_allowed_ts = max(now + gap, anchor + self.min_interval_sec() * ops)
 
@@ -232,7 +233,8 @@ class BulbStats:
     def reset_for_recovery(self) -> None:
         """Reset delta cache and ramp rate conservatively when a bulb goes unavailable."""
         self.last_sent = None
-        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.5))
+        self.last_channel = ""
+        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.2))
 
     def percentiles_ms(self) -> tuple[float, float, float, float]:
         if not self.latency_samples_ms:
@@ -264,9 +266,10 @@ class MatterHyperScheduler:
         call_timeout_sec: float = 5.0,
         default_fast_ttl_sec: float = 0.35,
         default_slow_ttl_sec: float = 1.5,
-        max_bulb_rate_hz: float = 3.5,
+        max_bulb_rate_hz: float = 2.5,
         post_ack_gap_sec: float | None = None,
         error_backoff_sec: float | None = None,
+        timeout_trips_breaker: bool = True,
         is_native_batched_fn: Callable[[str], bool] | None = None,
         guard: PhotosensitiveGuard | None = None,
     ) -> None:
@@ -286,10 +289,11 @@ class MatterHyperScheduler:
             if error_backoff_sec is not None
             else min(8.0, max(0.05, self._circuit_breaker_sec * 0.2))
         )
+        self._timeout_trips_breaker = bool(timeout_trips_breaker)
         self._is_native_batched = is_native_batched_fn
         self._guard = guard if guard is not None else PhotosensitiveGuard(enabled=False)
 
-        init_rate = min(self._max_bulb_rate_hz, 2.5 if self._max_bulb_rate_hz <= 6.0 else self._max_bulb_rate_hz)
+        init_rate = min(self._max_bulb_rate_hz, 2.0 if self._max_bulb_rate_hz <= 6.0 else self._max_bulb_rate_hz)
         self._mailboxes: dict[str, _LatestMailbox] = {
             eid: _LatestMailbox() for eid in self._entity_ids
         }
@@ -618,6 +622,9 @@ class MatterHyperScheduler:
                 )
 
                 cap = self.get_capability(entity_id)
+                can_batch_native = bool(
+                    self._is_native_batched is not None and self._is_native_batched(entity_id)
+                )
                 built = build_service_payload(
                     cap,
                     guarded.clamped_hs_color or cmd.hs_color,
@@ -627,6 +634,8 @@ class MatterHyperScheduler:
                     allow_hard_blackout=cmd.allow_hard_blackout,
                     is_fast_effect=cmd.is_fast_effect,
                     force_full=cmd.force_full,
+                    single_cluster_only=(not can_batch_native),
+                    prefer_color_next=(st.last_channel == "brightness"),
                 )
                 if cmd.trace is not None and guarded.clamped:
                     cmd.trace.record("guard_adjusted", frame=cmd.trace_frame,
@@ -646,11 +655,7 @@ class MatterHyperScheduler:
                 )
                 has_brightness = "brightness_pct" in payload
                 cluster_ops = max(1, (1 if has_color else 0) + (1 if has_brightness else 0))
-                native_batched = bool(
-                    svc_name == "turn_on"
-                    and self._is_native_batched is not None
-                    and self._is_native_batched(entity_id)
-                )
+                native_batched = bool(svc_name == "turn_on" and can_batch_native)
                 wire_ops = 1 if native_batched else cluster_ops
                 if wire_ops > 1:
                     # Charge the extra Matter wire invoke so global budget reflects real radio load.
@@ -692,8 +697,12 @@ class MatterHyperScheduler:
                         cmd.trace.record("failed", frame=cmd.trace_frame, error=type(exc).__name__)
                     st.record_error(err_now, backoff_sec=self._error_backoff_sec)
                     err_text = (str(exc) or "").lower()
-                    immediate_trip = bool(getattr(exc, "trip_breaker_immediately", False)) or (
-                        "channel is closed" in err_text or "peer-ack-missing" in err_text
+                    is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    immediate_trip = (
+                        (is_timeout and self._timeout_trips_breaker)
+                        or bool(getattr(exc, "trip_breaker_immediately", False))
+                        or "channel is closed" in err_text
+                        or "peer-ack-missing" in err_text
                     )
                     if immediate_trip:
                         st.consecutive_errors = max(st.consecutive_errors + 1, self._max_errors)
@@ -731,6 +740,10 @@ class MatterHyperScheduler:
                 )
                 if cmd.generation == self._generation and cmd.session_id == self._session_id:
                     st.last_sent = new_state
+                    if has_color and not has_brightness:
+                        st.last_channel = "color"
+                    elif has_brightness and not has_color:
+                        st.last_channel = "brightness"
 
                 st.ha_calls_sent += 1
                 if has_color:

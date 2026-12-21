@@ -466,7 +466,9 @@ class TestMatterHyperScheduler(unittest.IsolatedAsyncioTestCase):
             frames.put_nowait(payload)
 
         state = FakeState("on", {"supported_color_modes": ["hs"]})
-        scheduler = MatterHyperScheduler([eid], call, lambda _: state, guard=guard)
+        scheduler = MatterHyperScheduler(
+            [eid], call, lambda _: state, guard=guard, max_bulb_rate_hz=25.0, post_ack_gap_sec=0.005
+        )
         scheduler.async_start()
 
         async def send(hue):
@@ -1920,8 +1922,8 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
         first, second = "light.first", "light.second"
         bridge = MatterNativeBridge([first, second])
         bridge.register_targets([
-            MatterNodeTarget(entity_id=first, node_id=1),
-            MatterNodeTarget(entity_id=second, node_id=2),
+            MatterNodeTarget(entity_id=first, node_id=1, max_paths_per_invoke=2),
+            MatterNodeTarget(entity_id=second, node_id=2, max_paths_per_invoke=2),
         ])
         bridge._connected = True
         bridge._writer = mock.Mock()
@@ -2255,6 +2257,8 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
             lambda eid: states.get(eid),
             budget_cmd_per_sec=40.0,
             default_fast_ttl_sec=0.60,
+            max_bulb_rate_hz=6.5,
+            post_ack_gap_sec=0.05,
         )
         sched.async_start()
         try:
@@ -2316,8 +2320,8 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
         first, second = "light.batch_fail", "light.batch_ok"
         bridge = MatterNativeBridge([first, second])
         bridge.register_targets([
-            MatterNodeTarget(entity_id=first, node_id=1),
-            MatterNodeTarget(entity_id=second, node_id=2),
+            MatterNodeTarget(entity_id=first, node_id=1, max_paths_per_invoke=2),
+            MatterNodeTarget(entity_id=second, node_id=2, max_paths_per_invoke=2),
         ])
         bridge._connected = True
         bridge._server_schema_version = 15
@@ -2529,7 +2533,8 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sched._max_errors, 2)
         self.assertEqual(sched._call_timeout_sec, 5.0)
         self.assertEqual(sched._error_backoff_sec, 8.0)
-        self.assertEqual(sched._max_bulb_rate_hz, 3.5)
+        self.assertEqual(sched._max_bulb_rate_hz, 2.5)
+        self.assertTrue(sched._timeout_trips_breaker)
         self.assertAlmostEqual(sched._bucket.burst_capacity, 3.0, places=2)
 
         bridge = MatterNativeBridge(["light.tapo_1"])
@@ -2631,7 +2636,8 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
 
         now = time.monotonic()
         self.assertEqual(attempts["light.timeout_lamp"], 1)
-        self.assertGreater(sched._stats["light.timeout_lamp"].next_allowed_ts - now, 7.0)
+        self.assertTrue(sched._stats["light.timeout_lamp"].is_circuit_open(now))
+        self.assertGreater(sched._stats["light.timeout_lamp"].circuit_open_until - now, 40.0)
         self.assertEqual(attempts["light.closed_lamp"], 1)
         self.assertTrue(sched._stats["light.closed_lamp"].is_circuit_open(now))
         self.assertGreater(sched._stats["light.closed_lamp"].circuit_open_until - now, 40.0)
@@ -2673,6 +2679,154 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dec.suspend_ollama)
         self.assertLess(dec.tick_scale, 1.0)
         self.assertTrue(dec.security_intact)
+
+
+class TestV352MaxPathsAndSingleClusterInterleaving(unittest.IsolatedAsyncioTestCase):
+    async def test_max_paths_per_invoke_1_sends_single_device_command_never_batch(self) -> None:
+        from ai_music_lights.matter_native import MatterRejectedError, parse_matter_node_attributes
+
+        # Tapo node omits 0/40/21 -> Matter spec defaults MaxPathsPerInvoke to 1.
+        tapo_rec = {
+            "node_id": 107,
+            "available": True,
+            "attributes": {
+                "0/29/1": [29, 40, 49, 54, 63],
+                "1/29/1": [4, 6, 8, 768],
+                "0/40/1": "Tapo",
+                "0/40/3": "Smart Multicolor Bulb",
+                "0/40/10": "1.3.0",
+                "1/8/65532": 3,
+                "1/768/65532": 25,
+            },
+        }
+        parsed = parse_matter_node_attributes(tapo_rec, "light.tapo_107")
+        assert parsed is not None
+        tapo_tgt, _ = parsed
+        self.assertEqual(tapo_tgt.max_paths_per_invoke, 1)
+
+        # Node reporting 0/40/21 = 2 supports batched invokes.
+        batch_rec = {**tapo_rec, "node_id": 200, "attributes": {**tapo_rec["attributes"], "0/40/21": 2}}
+        parsed_b = parse_matter_node_attributes(batch_rec, "light.batch_200")
+        assert parsed_b is not None
+        batch_tgt, _ = parsed_b
+        self.assertEqual(batch_tgt.max_paths_per_invoke, 2)
+
+        bridge = MatterNativeBridge(["light.tapo_107", "light.batch_200"])
+        bridge.register_targets([tapo_tgt, batch_tgt])
+        bridge._connected = True
+        bridge._server_schema_version = 15
+        bridge._writer = mock.Mock()
+        bridge._reader = mock.Mock()
+
+        self.assertFalse(bridge.supports_batching_for("light.tapo_107"))
+        self.assertTrue(bridge.supports_batching_for("light.batch_200"))
+
+        sent_payloads: list[dict] = []
+
+        async def _fake_rpc(payload: dict, timeout_sec: float) -> dict:
+            sent_payloads.append(payload)
+            return {"result": None}
+
+        cmds = [
+            build_level_command(80, 0.0),
+            build_color_command((180.0, 100.0), 0.0, color_feature_map=25),
+        ]
+        with mock.patch.object(bridge, "_async_rpc", side_effect=_fake_rpc):
+            await bridge.async_send_commands("light.tapo_107", cmds, inter_command_gap_sec=0.02)
+
+        # Tapo node MUST receive 2 separate device_command invokes, NEVER batched_device_commands.
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertTrue(all(p["command"] == "device_command" for p in sent_payloads))
+
+        # Dynamic downgrade if a node claiming MaxPathsPerInvoke=2 gets rejected by matterjs-server.
+        with mock.patch.object(bridge, "_async_rpc", new_callable=mock.AsyncMock) as rpc:
+            rpc.return_value = {
+                "error_code": 3,
+                "details": "batched_device_commands has 2 commands, but node accepts at most 1 (its MaxPathsPerInvoke)",
+            }
+            with self.assertRaises(MatterRejectedError) as ctx:
+                await bridge.async_send_commands("light.batch_200", cmds)
+            self.assertTrue(ctx.exception.is_batch_unsupported)
+            self.assertFalse(ctx.exception.trip_breaker_immediately)
+            self.assertFalse(bridge.supports_batching_for("light.batch_200"))
+            self.assertTrue(bridge.is_native_ready_for("light.batch_200"))
+
+    def test_single_cluster_interleaving_eliminates_back_to_back_double_tap(self) -> None:
+        from ai_music_lights.capabilities import LightCapability, SentLightState, build_service_payload
+
+        cap = LightCapability(
+            entity_id="light.tapo_107",
+            available=True,
+            preferred_mode="hs",
+            min_kelvin=2500,
+            max_kelvin=6500,
+            is_onoff_only=False,
+            supports_color=True,
+            supports_brightness=True,
+        )
+        # Already on: both hue (0 -> 180) and brightness (20 -> 95) change simultaneously.
+        prev = SentLightState(("hs", 0, 50), 20, True)
+
+        # Tick 1 (prefer_color_next=False): emits ONLY brightness, keeps old color_sig dirty!
+        r1 = build_service_payload(
+            cap, (180.0, 100.0), 95, 0.0, prev,
+            is_fast_effect=True, single_cluster_only=True, prefer_color_next=False,
+        )
+        assert r1 is not None
+        _, p1, st1, _ = r1
+        self.assertIn("brightness_pct", p1)
+        self.assertNotIn("hs_color", p1)
+        self.assertEqual(st1.color_sig, prev.color_sig)
+        self.assertEqual(st1.brightness_pct, 95)
+
+        # Tick 2 (prefer_color_next=True): emits ONLY color, even if brightness changes again!
+        r2 = build_service_payload(
+            cap, (180.0, 100.0), 30, 0.0, st1,
+            is_fast_effect=True, single_cluster_only=True, prefer_color_next=True,
+        )
+        assert r2 is not None
+        _, p2, st2, _ = r2
+        self.assertIn("hs_color", p2)
+        self.assertNotIn("brightness_pct", p2)
+        self.assertEqual(st2.brightness_pct, 95)
+
+    async def test_scheduler_steady_state_emits_only_single_cluster_calls_for_non_batched_bulbs(self) -> None:
+        states = {"light.tapo_107": FakeState("on", {"supported_color_modes": ["hs"]})}
+        payloads: list[dict] = []
+
+        async def _rec(svc: str, payload: dict) -> None:
+            payloads.append(dict(payload))
+
+        sched = MatterHyperScheduler(
+            ["light.tapo_107"],
+            _rec,
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=15.0,
+            max_bulb_rate_hz=25.0,
+            post_ack_gap_sec=0.005,
+            is_native_batched_fn=lambda _: False,
+        )
+        sched.async_start()
+        try:
+            # Frame 0 wakes the bulb up (both color + brightness), then frames 1..4 change both every tick.
+            for idx, (hue, bri) in enumerate([(10.0, 90), (120.0, 20), (240.0, 95), (300.0, 30), (60.0, 85)]):
+                sched.enqueue_frame("light.tapo_107", (hue, 100.0), bri, 0.0, is_fast_effect=True)
+                await asyncio.sleep(0.06)
+            await asyncio.sleep(0.06)
+        finally:
+            await sched.async_stop()
+
+        self.assertGreaterEqual(len(payloads), 4)
+        # Every steady-state frame after initial wake-up must carry AT MOST ONE cluster attribute!
+        steady = payloads[1:]
+        for p in steady:
+            self.assertFalse(
+                ("hs_color" in p and "brightness_pct" in p),
+                f"Steady-state payload sent both clusters back-to-back: {p}",
+            )
+        # Both brightness-only and color-only ticks must appear (fair alternating interleaving).
+        self.assertTrue(any("brightness_pct" in p and "hs_color" not in p for p in steady))
+        self.assertTrue(any("hs_color" in p and "brightness_pct" not in p for p in steady))
 
 
 if __name__ == "__main__":

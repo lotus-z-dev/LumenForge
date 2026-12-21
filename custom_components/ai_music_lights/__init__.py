@@ -243,7 +243,7 @@ class AiMusicLightsRuntime:
             budget_cmd_per_sec=self.matter_budget,
             is_native_batched_fn=lambda eid: (
                 self.matter_bridge.is_native_ready_for(eid)
-                and self.matter_bridge.supports_batching
+                and self.matter_bridge.supports_batching_for(eid)
             ),
             guard=self.guard,
         )
@@ -555,7 +555,7 @@ class AiMusicLightsRuntime:
             self.hardware_registry.register_or_update(
                 tgt,
                 transport=transport,
-                supports_batched_invoke=self.matter_bridge.supports_batching,
+                supports_batched_invoke=(self.matter_bridge.supports_batching and tgt.max_paths_per_invoke >= 2),
             )
 
         self.matter_bridge.register_targets(targets)
@@ -749,7 +749,7 @@ class AiMusicLightsRuntime:
                     if tgt is not None and bs is not None:
                         self.hardware_registry.register_or_update(
                             tgt,
-                            supports_batched_invoke=self.matter_bridge.supports_batching,
+                            supports_batched_invoke=(self.matter_bridge.supports_batching and tgt.max_paths_per_invoke >= 2),
                             p50_ms=float(bs.get("p50_ms", 0.0)),
                             p95_ms=float(bs.get("p95_ms", 0.0)),
                             jitter_ms=float(bs.get("jitter_ms", 0.0)),

@@ -152,6 +152,8 @@ def build_service_payload(
     allow_hard_blackout: bool = False,
     is_fast_effect: bool = False,
     force_full: bool = False,
+    single_cluster_only: bool = False,
+    prefer_color_next: bool = False,
 ) -> tuple[str, dict[str, Any], SentLightState, bool] | None:
     """Build a minimal Matter service call using Delta Channel Splitting.
 
@@ -193,6 +195,14 @@ def build_service_payload(
 
     if not color_changed and not brightness_changed:
         return None
+
+    # For MaxPathsPerInvoke=1 bulbs (and Universal Mode), never fire ColorControl + LevelControl
+    # back-to-back 3-6 ms apart on an already-on bulb; interleave one cluster per paced tick.
+    if single_cluster_only and not waking_up and color_changed and brightness_changed:
+        if prefer_color_next:
+            brightness_changed = False
+        else:
+            color_changed = False
 
     payload = {"entity_id": cap.entity_id}
     if color_changed and color_info is not None:

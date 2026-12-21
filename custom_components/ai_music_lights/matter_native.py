@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import ipaddress
 import json
@@ -179,6 +179,12 @@ def parse_matter_node_attributes(
     else:
         col_fmap = 0
 
+    raw_max_paths = attrs.get("0/40/21")
+    if isinstance(raw_max_paths, int) and not isinstance(raw_max_paths, bool) and raw_max_paths >= 1:
+        max_paths = min(16, raw_max_paths)
+    else:
+        max_paths = 1
+
     target = MatterNodeTarget(
         entity_id=entity_id,
         node_id=node_id,
@@ -191,6 +197,7 @@ def parse_matter_node_attributes(
         clusters_ep0=tuple(ep0_clusters),
         clusters_ep1=tuple(ep_clusters),
         available=bool(node_dict.get("available", True)),
+        max_paths_per_invoke=max_paths,
     )
     transport = detect_node_transport(attrs, ep0_clusters)
     return (target, transport)
@@ -300,6 +307,7 @@ class MatterNodeTarget:
     clusters_ep0: tuple[int, ...] = (CLUSTER_GROUP_KEY_MGMT,)
     clusters_ep1: tuple[int, ...] = (CLUSTER_GROUPS, CLUSTER_ON_OFF, CLUSTER_LEVEL_CONTROL, CLUSTER_COLOR_CONTROL)
     available: bool = True
+    max_paths_per_invoke: int = 1
 
 
 def build_level_command(
@@ -469,14 +477,18 @@ class MatterBatchStatusError(RuntimeError):
 class MatterRejectedError(RuntimeError):
     """Raised when matterjs-server returns an explicit error_code for a lighting command."""
 
-    trip_breaker_immediately = True
-
     def __init__(self, error_code: Any, details: str = "") -> None:
         self.error_code = error_code
-        safe_details = re.sub(r"[^A-Za-z0-9 _.:/\[\]\-()]", "", _clean_text(details, 80, "")).strip()
-        if any(word in safe_details.lower() for word in ("token", "secret", "password", "key", "auth")):
+        raw_clean = re.sub(r"[^A-Za-z0-9 _.:/\[\]\-()]", "", _clean_text(details, 180, "")).strip()
+        raw_low = raw_clean.lower()
+        self.is_batch_unsupported = (
+            "maxpathsperinvoke" in raw_low or "at most 1 per invoke" in raw_low
+        )
+        safe_details = raw_clean[:100].strip()
+        if any(word in raw_low for word in ("token", "secret", "password", "key", "auth")):
             safe_details = ""
         self.details = safe_details
+        self.trip_breaker_immediately = not self.is_batch_unsupported
         suffix = f" (code={error_code}: {safe_details})" if safe_details else f" (code={error_code})"
         super().__init__(f"Matter server rejected the lighting command{suffix}")
 
@@ -536,6 +548,19 @@ class MatterNativeBridge:
     @property
     def supports_batching(self) -> bool:
         return self._server_schema_version >= 14 or self._mode_requested == "research"
+
+    def supports_batching_for(self, entity_id: str) -> bool:
+        """Return True only if both matterjs-server AND the node's MaxPathsPerInvoke support >= 2 commands."""
+        if not self.supports_batching:
+            return False
+        tgt = self.get_target(entity_id)
+        return tgt is not None and tgt.max_paths_per_invoke >= 2
+
+    def downgrade_batching(self, entity_id: str) -> None:
+        """Mark a node as MaxPathsPerInvoke=1 so future invokes use single device_command payloads."""
+        tgt = self._targets.get(entity_id)
+        if tgt is not None and tgt.max_paths_per_invoke > 1:
+            self._targets[entity_id] = replace(tgt, max_paths_per_invoke=1)
 
     def set_mode(self, mode: str) -> str:
         if mode in TRANSPORT_MODES:
@@ -849,6 +874,8 @@ class MatterNativeBridge:
         self,
         entity_id: str,
         commands: list[dict[str, Any]],
+        *,
+        inter_command_gap_sec: float = 0.25,
     ) -> dict[str, Any]:
         """Send one or more allowlisted Matter commands to an allowlisted node."""
         target = self.get_target(entity_id)
@@ -860,18 +887,23 @@ class MatterNativeBridge:
 
         if not commands:
             raise ValueError("At least one Matter command is required")
-        batches = [commands] if self.supports_batching else [[command] for command in commands]
+        can_batch = self.supports_batching_for(entity_id)
+        batches = [commands] if can_batch else [[command] for command in commands]
         # Validate the complete request before sending its first command.
         payloads = []
         for batch in batches:
             self._msg_seq += 1
             payloads.append(build_ws_invoke_payload(
-                target, batch, message_id=f"lf_{self._msg_seq}", supports_batching=self.supports_batching
+                target, batch, message_id=f"lf_{self._msg_seq}", supports_batching=can_batch
             ))
         msg: dict[str, Any] = {}
-        deadline = time.monotonic() + min(4.5, self._timeout_sec)
+        gap_sec = max(0.0, float(inter_command_gap_sec))
+        total_budget = min(8.0, min(4.5, self._timeout_sec) * len(payloads) + gap_sec * max(0, len(payloads) - 1))
+        deadline = time.monotonic() + total_budget
         writer = self._writer
-        for payload in payloads:
+        for idx, payload in enumerate(payloads):
+            if idx > 0 and gap_sec > 0.0:
+                await asyncio.sleep(gap_sec)
             if writer is not self._writer:
                 raise ConnectionError("Matter WS changed during native dispatch")
             remaining = deadline - time.monotonic()
@@ -883,10 +915,15 @@ class MatterNativeBridge:
                 self._native_retry_after[entity_id] = time.monotonic() + 300.0
                 raise
             if "error_code" in msg:
-                # Let subsequent cues use Home Assistant. This invoke may
-                # have reached the lamp, so never replay it on another path.
-                self._native_retry_after[entity_id] = time.monotonic() + 300.0
-                raise MatterRejectedError(msg.get("error_code"), str(msg.get("details", "") or ""))
+                err = MatterRejectedError(msg.get("error_code"), str(msg.get("details", "") or ""))
+                if err.is_batch_unsupported:
+                    # Permanently downgrade this node to single invokes without banning native mode.
+                    self.downgrade_batching(entity_id)
+                else:
+                    # Let subsequent cues use Home Assistant. This invoke may
+                    # have reached the lamp, so never replay it on another path.
+                    self._native_retry_after[entity_id] = time.monotonic() + 300.0
+                raise err
             result = msg.get("result")
             if isinstance(result, list):
                 statuses = [
