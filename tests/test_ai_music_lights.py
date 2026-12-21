@@ -360,6 +360,9 @@ class TestMatterHyperScheduler(unittest.IsolatedAsyncioTestCase):
             budget_cmd_per_sec=40.0,
             circuit_breaker_sec=10.0,
             max_consecutive_errors=3,
+            max_bulb_rate_hz=25.0,
+            post_ack_gap_sec=0.005,
+            error_backoff_sec=0.01,
         )
         sched.async_start()
         try:
@@ -528,6 +531,9 @@ class TestMatterHyperScheduler(unittest.IsolatedAsyncioTestCase):
             circuit_breaker_sec=10.0,
             max_consecutive_errors=3,
             call_timeout_sec=0.05,
+            max_bulb_rate_hz=25.0,
+            post_ack_gap_sec=0.005,
+            error_backoff_sec=0.01,
         )
         sched.async_start()
         try:
@@ -2221,17 +2227,18 @@ class TestV344UniversalAimdAndEffects(unittest.IsolatedAsyncioTestCase):
     async def test_healthy_universal_250ms_rtt_does_not_collapse_aimd(self) -> None:
         from ai_music_lights.scheduler import BulbStats
 
-        st = BulbStats(entity_id="light.universal_ok", aimd_rate_hz=12.0)
+        st = BulbStats(entity_id="light.universal_ok", aimd_rate_hz=2.0, max_rate_hz=3.5)
         now = 100.0
-        for _ in range(12):
+        for _ in range(8):
             started = now
             now += 0.25
-            st.record_ack(0.25, now, started_at=started)
-        self.assertGreater(st.aimd_rate_hz, 12.0)
+            st.record_ack(0.25, now, started_at=started, wire_ops=2)
+        self.assertGreater(st.aimd_rate_hz, 2.5)
+        self.assertLessEqual(st.aimd_rate_hz, 3.5)
 
-        # True congestion (> 550 ms) triggers multiplicative backoff
+        # True congestion (> 300 ms/op -> 750 ms for 2-op Universal) triggers multiplicative backoff
         prev_rate = st.aimd_rate_hz
-        st.record_ack(0.75, now + 0.75, started_at=now)
+        st.record_ack(0.75, now + 0.75, started_at=now, wire_ops=2)
         self.assertLess(st.aimd_rate_hz, prev_rate * 0.8)
 
         # Scheduler dispatch with 250ms RTT sustains >= 2.5 cmd/s and recommended_min_bulb_interval <= 0.24s
@@ -2505,6 +2512,167 @@ class TestV350StrobeAndHypnosis(unittest.TestCase):
             for k in range(12)
         ]
         self.assertGreater(max(theta_vals) - min(theta_vals), 50)
+
+
+class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
+    def test_production_defaults_protect_tapo_mrp_and_case_window(self) -> None:
+        from ai_music_lights.matter_native import MatterRejectedError
+
+        sched = MatterHyperScheduler(
+            ["light.tapo_1"],
+            mock.AsyncMock(),
+            lambda _: FakeState("on", {"supported_color_modes": ["hs"]}),
+            budget_cmd_per_sec=15.0,
+        )
+        # Circuit breaker (45s) strictly exceeds matterjs-server 38.3s MRP timeout.
+        self.assertEqual(sched._circuit_breaker_sec, 45.0)
+        self.assertEqual(sched._max_errors, 2)
+        self.assertEqual(sched._call_timeout_sec, 5.0)
+        self.assertEqual(sched._error_backoff_sec, 8.0)
+        self.assertEqual(sched._max_bulb_rate_hz, 3.5)
+        self.assertAlmostEqual(sched._bucket.burst_capacity, 3.0, places=2)
+
+        bridge = MatterNativeBridge(["light.tapo_1"])
+        self.assertEqual(bridge._timeout_sec, 5.0)
+
+        color_cmd = build_color_command((180.0, 90.0), 0.1, color_feature_map=1)
+        self.assertIsNotNone(color_cmd)
+        self.assertEqual(color_cmd["payload"]["optionsMask"], 1)
+        self.assertEqual(color_cmd["payload"]["optionsOverride"], 1)
+
+        rej = MatterRejectedError(0, "[peer-ack-missing] timed out; token=secret123")
+        self.assertTrue(rej.trip_breaker_immediately)
+        self.assertNotIn("secret123", str(rej))
+        self.assertIn("code=0", str(rej))
+
+        rej_clean = MatterRejectedError(0, "[closed] Channel is closed")
+        self.assertIn("Channel is closed", str(rej_clean))
+
+    async def test_per_bulb_rate_cap_and_dual_cluster_universal_debit_prevent_domino(self) -> None:
+        # 5 offline bulbs + 1 surviving online bulb with global budget 15 must NOT hammer the survivor.
+        states = {
+            "light.survivor": FakeState("on", {"supported_color_modes": ["hs"]}),
+            "light.off1": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+            "light.off2": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+            "light.off3": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+            "light.off4": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+            "light.off5": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+        }
+        call_times: list[float] = []
+
+        async def _universal_call(svc: str, payload: dict) -> None:
+            call_times.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+        sched = MatterHyperScheduler(
+            list(states.keys()),
+            _universal_call,
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=15.0,
+            is_native_batched_fn=lambda _: False,
+        )
+        tokens_before = sched._bucket._tokens
+        sched.async_start()
+        try:
+            for step in range(10):
+                # Change BOTH hue and brightness every tick (2-op Universal Mode)
+                sched.enqueue_frame(
+                    "light.survivor",
+                    ((step * 47.0) % 360.0, 100.0),
+                    20 + (step % 2) * 70,
+                    0.0,
+                    is_fast_effect=True,
+                )
+                await asyncio.sleep(0.08)
+            await asyncio.sleep(0.20)
+        finally:
+            await sched.async_stop()
+
+        # Over ~1.0s with 2-op Universal calls, a single bulb must fire <= 2 calls (spacing >= ~500ms).
+        self.assertGreaterEqual(len(call_times), 1)
+        self.assertLessEqual(len(call_times), 2)
+        if len(call_times) >= 2:
+            self.assertGreaterEqual(call_times[1] - call_times[0], 0.45)
+        self.assertLess(sched._bucket._tokens, tokens_before)
+
+    async def test_first_timeout_waits_mrp_backoff_and_rejection_trips_breaker_immediately(self) -> None:
+        from ai_music_lights.matter_native import MatterRejectedError
+
+        states = {
+            "light.timeout_lamp": FakeState("on", {"supported_color_modes": ["hs"]}),
+            "light.closed_lamp": FakeState("on", {"supported_color_modes": ["hs"]}),
+        }
+        attempts: dict[str, int] = {"light.timeout_lamp": 0, "light.closed_lamp": 0}
+
+        async def _failing_call(svc: str, payload: dict) -> None:
+            eid = payload["entity_id"]
+            attempts[eid] += 1
+            if eid == "light.timeout_lamp":
+                raise asyncio.TimeoutError()
+            raise MatterRejectedError(0, "[closed] Channel is closed")
+
+        sched = MatterHyperScheduler(
+            list(states.keys()),
+            _failing_call,
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=15.0,
+        )
+        sched.async_start()
+        try:
+            sched.enqueue_frame("light.timeout_lamp", (180.0, 100.0), 80, 0.0, is_fast_effect=True)
+            sched.enqueue_frame("light.closed_lamp", (180.0, 100.0), 80, 0.0, is_fast_effect=True)
+            await asyncio.sleep(0.15)
+            # Enqueue another frame immediately: timeout_lamp must stay quiet for >= 8s, closed_lamp breaker open >= 45s.
+            sched.enqueue_frame("light.timeout_lamp", (240.0, 100.0), 40, 0.0, is_fast_effect=True)
+            sched.enqueue_frame("light.closed_lamp", (240.0, 100.0), 40, 0.0, is_fast_effect=True)
+            await asyncio.sleep(0.15)
+        finally:
+            await sched.async_stop()
+
+        now = time.monotonic()
+        self.assertEqual(attempts["light.timeout_lamp"], 1)
+        self.assertGreater(sched._stats["light.timeout_lamp"].next_allowed_ts - now, 7.0)
+        self.assertEqual(attempts["light.closed_lamp"], 1)
+        self.assertTrue(sched._stats["light.closed_lamp"].is_circuit_open(now))
+        self.assertGreater(sched._stats["light.closed_lamp"].circuit_open_until - now, 40.0)
+
+    async def test_unavailable_bulb_resets_for_gentle_recovery_and_adaptive_governor_scales(self) -> None:
+        from ai_music_lights.capabilities import SentLightState
+        from ai_music_lights.lumen_adaptive import LumenAdaptiveGovernor, ResourceTelemetry
+
+        states = {
+            "light.recovering": FakeState("unavailable", {"supported_color_modes": ["hs"]}),
+            "light.troubled": FakeState("on", {"supported_color_modes": ["hs"]}),
+        }
+        sched = MatterHyperScheduler(
+            list(states.keys()),
+            mock.AsyncMock(),
+            lambda eid: states.get(eid),
+            budget_cmd_per_sec=15.0,
+        )
+        sched._stats["light.recovering"].last_sent = SentLightState(("hs", 90, 50), 80, True)
+        sched._stats["light.recovering"].aimd_rate_hz = 3.5
+        sched.async_start()
+        try:
+            sched.enqueue_frame("light.recovering", (180.0, 100.0), 80, 0.0, is_fast_effect=True)
+            await asyncio.sleep(0.08)
+        finally:
+            await sched.async_stop()
+
+        self.assertIsNone(sched._stats["light.recovering"].last_sent)
+        self.assertLessEqual(sched._stats["light.recovering"].aimd_rate_hz, 1.5)
+
+        # Open circuit breaker on the online bulb -> get_load_metrics reports 100% error_rate_pct -> governor scales down.
+        sched._stats["light.troubled"].available = True
+        sched._stats["light.troubled"].circuit_open_until = time.monotonic() + 45.0
+        p95_ms, err_pct = sched.get_load_metrics()
+        self.assertGreaterEqual(err_pct, 50.0)
+        dec = LumenAdaptiveGovernor("adaptive").evaluate(
+            ResourceTelemetry(matter_p95_ms=p95_ms, error_rate_pct=err_pct, is_active=True)
+        )
+        self.assertTrue(dec.suspend_ollama)
+        self.assertLess(dec.tick_scale, 1.0)
+        self.assertTrue(dec.security_intact)
 
 
 if __name__ == "__main__":

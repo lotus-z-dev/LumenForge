@@ -241,6 +241,10 @@ class AiMusicLightsRuntime:
             _call_light,
             hass.states.get,
             budget_cmd_per_sec=self.matter_budget,
+            is_native_batched_fn=lambda eid: (
+                self.matter_bridge.is_native_ready_for(eid)
+                and self.matter_bridge.supports_batching
+            ),
             guard=self.guard,
         )
 
@@ -769,7 +773,12 @@ class AiMusicLightsRuntime:
             return
         self._last_track_key = track_key
         self._active_plan = self.director.get_initial_plan(title, artist, media_type)
-        if self.director.ollama_enabled and self.director.ollama_available and self._active_plan.source != "ollama":
+        if (
+            self.director.ollama_enabled
+            and self.director.ollama_available
+            and self._active_plan.source != "ollama"
+            and not self.adaptive.get_telemetry().get("suspend_ollama", False)
+        ):
             if self._bg_ai_task is not None and not self._bg_ai_task.done():
                 self._bg_ai_task.cancel()
             base = self._active_plan
@@ -854,6 +863,17 @@ class AiMusicLightsRuntime:
                 self._show_active = True
                 self.scheduler.resume()
 
+                p95_ms, err_pct = self.scheduler.get_load_metrics()
+                adaptive_dec = self.adaptive.evaluate(
+                    ResourceTelemetry(
+                        matter_p95_ms=p95_ms,
+                        error_rate_pct=err_pct,
+                        ha_available=True,
+                        matter_available=not self._security_blocked(),
+                        is_active=True,
+                    )
+                )
+
                 if snap.is_playing:
                     self._refresh_plan_if_needed(snap.title, snap.artist, snap.media_type)
                     self._status_label = "cinema" if (self.cinema_auto and snap.is_cinema) else "playing"
@@ -907,6 +927,9 @@ class AiMusicLightsRuntime:
                     clock_snap=clock_snap,
                     room_ids=self._room_ids,
                 )
+                if adaptive_dec.tick_scale < 1.0:
+                    sleep_sec = min(2.0, sleep_sec / max(0.35, adaptive_dec.tick_scale))
+                    room_hz = round(1.0 / max(0.05, sleep_sec), 1)
                 self.scheduler.update_room_hz(room_hz)
 
                 is_beat_accent = bool(
@@ -1002,9 +1025,11 @@ class AiMusicLightsRuntime:
     def get_telemetry_snapshot(self) -> dict[str, Any]:
         sched = self.scheduler.get_telemetry()
         audio = self.audio_store.get_active_frame()
+        _, err_pct = self.scheduler.get_load_metrics()
         decision = self.adaptive.evaluate(
             ResourceTelemetry(
                 matter_p95_ms=sched.get("ha_call_latency_p95_ms", 40.0),
+                error_rate_pct=err_pct,
                 ha_available=True,
                 matter_available=self._status_label != "preempted_by_security",
                 is_active=self.enabled and self._status_label != "idle",

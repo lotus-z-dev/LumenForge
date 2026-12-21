@@ -348,8 +348,8 @@ def build_color_command(
                 "enhancedHue": enh_hue,
                 "saturation": sat,
                 "transitionTime": trans_ds,
-                "optionsMask": 0,
-                "optionsOverride": 0,
+                "optionsMask": 1,
+                "optionsOverride": 1,
             },
         }
 
@@ -363,8 +363,8 @@ def build_color_command(
                 "hue": hue,
                 "saturation": sat,
                 "transitionTime": trans_ds,
-                "optionsMask": 0,
-                "optionsOverride": 0,
+                "optionsMask": 1,
+                "optionsOverride": 1,
             },
         }
 
@@ -378,8 +378,8 @@ def build_color_command(
                 "colorX": cx,
                 "colorY": cy,
                 "transitionTime": trans_ds,
-                "optionsMask": 0,
-                "optionsOverride": 0,
+                "optionsMask": 1,
+                "optionsOverride": 1,
             },
         }
 
@@ -392,8 +392,8 @@ def build_color_command(
             "payload": {
                 "colorTemperatureMireds": mireds,
                 "transitionTime": trans_ds,
-                "optionsMask": 0,
-                "optionsOverride": 0,
+                "optionsMask": 1,
+                "optionsOverride": 1,
             },
         }
 
@@ -459,9 +459,26 @@ def build_ws_invoke_payload(
 class MatterBatchStatusError(RuntimeError):
     """Raised when a Matter batched_device_commands RPC envelope reports per-command failure status."""
 
+    trip_breaker_immediately = True
+
     def __init__(self, statuses: list[int]) -> None:
         self.statuses = list(statuses)
         super().__init__(f"Matter batch reported non-zero command status: {self.statuses}")
+
+
+class MatterRejectedError(RuntimeError):
+    """Raised when matterjs-server returns an explicit error_code for a lighting command."""
+
+    trip_breaker_immediately = True
+
+    def __init__(self, error_code: Any, details: str = "") -> None:
+        self.error_code = error_code
+        safe_details = re.sub(r"[^A-Za-z0-9 _.:/\[\]\-()]", "", _clean_text(details, 80, "")).strip()
+        if any(word in safe_details.lower() for word in ("token", "secret", "password", "key", "auth")):
+            safe_details = ""
+        self.details = safe_details
+        suffix = f" (code={error_code}: {safe_details})" if safe_details else f" (code={error_code})"
+        super().__init__(f"Matter server rejected the lighting command{suffix}")
 
 
 class MatterNativeBridge:
@@ -473,12 +490,12 @@ class MatterNativeBridge:
         *,
         ws_url: str = "",
         mode: str = "auto",
-        timeout_sec: float = 2.0,
+        timeout_sec: float = 5.0,
     ) -> None:
         self._allowed_entities = frozenset(allowed_entities)
         self._ws_url = str(ws_url or "").strip()
         self._mode_requested = mode if mode in TRANSPORT_MODES else "auto"
-        self._timeout_sec = max(0.3, min(10.0, float(timeout_sec)))
+        self._timeout_sec = max(0.3, min(15.0, float(timeout_sec)))
 
         self._targets: dict[str, MatterNodeTarget] = {}
         self._native_retry_after: dict[str, float] = {}
@@ -800,7 +817,7 @@ class MatterNativeBridge:
             try:
                 await asyncio.wait_for(
                     self._send_raw_frame(0x01, json.dumps(payload).encode("utf-8"), writer=writer),
-                    timeout=min(0.8, timeout_sec),
+                    timeout=min(1.5, timeout_sec),
                 )
             except Exception as exc:
                 if writer is self._writer and self._connected:
@@ -852,7 +869,7 @@ class MatterNativeBridge:
                 target, batch, message_id=f"lf_{self._msg_seq}", supports_batching=self.supports_batching
             ))
         msg: dict[str, Any] = {}
-        deadline = time.monotonic() + min(1.2, self._timeout_sec)
+        deadline = time.monotonic() + min(4.5, self._timeout_sec)
         writer = self._writer
         for payload in payloads:
             if writer is not self._writer:
@@ -869,7 +886,7 @@ class MatterNativeBridge:
                 # Let subsequent cues use Home Assistant. This invoke may
                 # have reached the lamp, so never replay it on another path.
                 self._native_retry_after[entity_id] = time.monotonic() + 300.0
-                raise RuntimeError("Matter server rejected the lighting command")
+                raise MatterRejectedError(msg.get("error_code"), str(msg.get("details", "") or ""))
             result = msg.get("result")
             if isinstance(result, list):
                 statuses = [

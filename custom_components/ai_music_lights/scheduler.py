@@ -38,7 +38,7 @@ class GlobalTokenBucket:
 
     def __init__(self, rate_per_sec: float = 28.0, burst: float | None = None) -> None:
         self._rate = max(4.0, float(rate_per_sec))
-        self._capacity = float(burst if burst is not None else max(6.0, self._rate * 0.5))
+        self._capacity = float(burst if burst is not None else max(2.0, min(4.0, self._rate * 0.2)))
         self._tokens = self._capacity
         self._last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -47,14 +47,22 @@ class GlobalTokenBucket:
     def rate_per_sec(self) -> float:
         return self._rate
 
+    @property
+    def burst_capacity(self) -> float:
+        return self._capacity
+
     def set_rate(self, rate_per_sec: float) -> None:
         self._rate = max(4.0, float(rate_per_sec))
-        self._capacity = max(6.0, self._rate * 0.5)
+        self._capacity = max(2.0, min(4.0, self._rate * 0.2))
         self._tokens = min(self._tokens, self._capacity)
 
     def refund(self, tokens: float = 1.0) -> None:
         """Return a reservation that never resulted in a dispatch."""
         self._tokens = min(self._capacity, self._tokens + tokens)
+
+    def debit(self, tokens: float = 1.0) -> None:
+        """Account for extra Matter wire invokes (e.g. dual-cluster Universal Mode) without sleeping."""
+        self._tokens = max(-self._capacity, self._tokens - max(0.0, float(tokens)))
 
     async def acquire(self, tokens: float = 1.0) -> None:
         while True:
@@ -141,13 +149,13 @@ class _LatestMailbox:
 
 @dataclass
 class BulbStats:
-    """Live per-bulb empirical HA service-call metrics and AIMD rate controller."""
+    """Live per-bulb empirical HA service-call metrics and Matter-safe AIMD rate controller."""
 
     entity_id: str
     ema_latency_sec: float = 0.055
-    aimd_rate_hz: float = 25.0
-    min_rate_hz: float = 1.0
-    max_rate_hz: float = 25.0
+    aimd_rate_hz: float = 2.5
+    min_rate_hz: float = 0.5
+    max_rate_hz: float = 3.5
     next_allowed_ts: float = 0.0
     level_call_ms: float | None = None
     color_call_ms: float | None = None
@@ -179,8 +187,16 @@ class BulbStats:
     def min_interval_sec(self) -> float:
         return 1.0 / max(self.min_rate_hz, self.aimd_rate_hz)
 
-    def record_ack(self, dt_sec: float, now: float, *, started_at: float | None = None) -> None:
-        """Update per-bulb latency stats and true AIMD transmission rate."""
+    def record_ack(
+        self,
+        dt_sec: float,
+        now: float,
+        *,
+        started_at: float | None = None,
+        wire_ops: int = 1,
+        post_ack_gap_sec: float | None = None,
+    ) -> None:
+        """Update per-bulb latency stats and Matter-safe AIMD transmission rate."""
         dt_ms = max(0.5, dt_sec * 1000.0)
         if self.last_sample_ms is not None:
             self.jitter_samples_ms.append(abs(dt_ms - self.last_sample_ms))
@@ -188,22 +204,35 @@ class BulbStats:
         self.latency_samples_ms.append(dt_ms)
         self.tx_timestamps.append(now)
 
+        ops = max(1, int(wire_ops))
         alpha = 0.30
         self.ema_latency_sec = (1.0 - alpha) * self.ema_latency_sec + alpha * dt_sec
 
-        # True AIMD: multiplicative decrease only on genuine congestion (>550 ms), additive increase otherwise.
-        congestion_threshold = 0.55
-        if dt_sec > congestion_threshold:
+        # Per-operation congestion threshold (300 ms/op -> 600 ms for 2-op Universal calls).
+        per_op_dt = dt_sec / float(ops)
+        congestion_threshold = 0.30
+        if per_op_dt > congestion_threshold:
             self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.70)
         else:
-            self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.5)
+            self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.15)
         anchor = started_at if started_at is not None else max(0.0, now - dt_sec)
-        self.next_allowed_ts = max(now + 0.005, anchor + self.min_interval_sec())
+        # Mandatory post-ACK breathing room lets Wi-Fi Matter bulbs finish DataReport + StatusResponse.
+        gap = (
+            max(0.0, float(post_ack_gap_sec))
+            if post_ack_gap_sec is not None
+            else (0.08 if ops == 1 else 0.18)
+        )
+        self.next_allowed_ts = max(now + gap, anchor + self.min_interval_sec() * ops)
 
-    def record_error(self, now: float) -> None:
-        """Multiplicative backoff on RPC failure or timeout without delaying circuit breaker."""
-        self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.65)
-        self.next_allowed_ts = now + self.min_interval_sec()
+    def record_error(self, now: float, *, backoff_sec: float = 8.0) -> None:
+        """Multiplicative backoff with an MRP quiet window so in-flight retries can drain."""
+        self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.50)
+        self.next_allowed_ts = now + max(self.min_interval_sec(), max(0.0, float(backoff_sec)))
+
+    def reset_for_recovery(self) -> None:
+        """Reset delta cache and ramp rate conservatively when a bulb goes unavailable."""
+        self.last_sent = None
+        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.5))
 
     def percentiles_ms(self) -> tuple[float, float, float, float]:
         if not self.latency_samples_ms:
@@ -230,29 +259,43 @@ class MatterHyperScheduler:
         get_state_fn: GetStateFn,
         *,
         budget_cmd_per_sec: float = 28.0,
-        circuit_breaker_sec: float = 15.0,
-        max_consecutive_errors: int = 3,
-        call_timeout_sec: float = 2.5,
+        circuit_breaker_sec: float = 45.0,
+        max_consecutive_errors: int = 2,
+        call_timeout_sec: float = 5.0,
         default_fast_ttl_sec: float = 0.35,
         default_slow_ttl_sec: float = 1.5,
+        max_bulb_rate_hz: float = 3.5,
+        post_ack_gap_sec: float | None = None,
+        error_backoff_sec: float | None = None,
+        is_native_batched_fn: Callable[[str], bool] | None = None,
         guard: PhotosensitiveGuard | None = None,
     ) -> None:
         self._entity_ids = list(dict.fromkeys(entity_ids))
         self._call_light = call_light_fn
         self._get_state = get_state_fn
         self._bucket = GlobalTokenBucket(rate_per_sec=budget_cmd_per_sec)
-        self._circuit_breaker_sec = circuit_breaker_sec
-        self._max_errors = max_consecutive_errors
+        self._circuit_breaker_sec = max(0.5, float(circuit_breaker_sec))
+        self._max_errors = max(1, int(max_consecutive_errors))
         self._call_timeout_sec = max(0.02, float(call_timeout_sec))
         self._fast_ttl_sec = max(0.05, float(default_fast_ttl_sec))
         self._slow_ttl_sec = max(0.2, float(default_slow_ttl_sec))
+        self._max_bulb_rate_hz = max(1.0, float(max_bulb_rate_hz))
+        self._post_ack_gap_sec = post_ack_gap_sec
+        self._error_backoff_sec = (
+            max(0.0, float(error_backoff_sec))
+            if error_backoff_sec is not None
+            else min(8.0, max(0.05, self._circuit_breaker_sec * 0.2))
+        )
+        self._is_native_batched = is_native_batched_fn
         self._guard = guard if guard is not None else PhotosensitiveGuard(enabled=False)
 
+        init_rate = min(self._max_bulb_rate_hz, 2.5 if self._max_bulb_rate_hz <= 6.0 else self._max_bulb_rate_hz)
         self._mailboxes: dict[str, _LatestMailbox] = {
             eid: _LatestMailbox() for eid in self._entity_ids
         }
         self._stats: dict[str, BulbStats] = {
-            eid: BulbStats(entity_id=eid) for eid in self._entity_ids
+            eid: BulbStats(entity_id=eid, aimd_rate_hz=init_rate, max_rate_hz=self._max_bulb_rate_hz)
+            for eid in self._entity_ids
         }
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._turning_off: set[str] = set()
@@ -321,10 +364,30 @@ class MatterHyperScheduler:
             if st.available and not st.is_circuit_open()
         )
         if not active_latencies:
-            return 0.25
-        # Use fastest-quartile latency so one slow bulb never stalls fast bulbs, while keeping strobe cadence fast.
+            return 0.30
         q25 = _percentile(active_latencies, 25.0)
-        return max(0.06, min(0.18, q25 * 0.75))
+        return max(0.14, min(0.24, q25 * 0.90))
+
+    def get_load_metrics(self) -> tuple[float, float]:
+        """Return lightweight (matter_p95_ms, error_rate_pct) for the adaptive load governor."""
+        now = time.monotonic()
+        samples: list[float] = []
+        total_online = 0
+        troubled = 0
+        for st in self._stats.values():
+            if not st.available:
+                continue
+            total_online += 1
+            samples.extend(st.latency_samples_ms)
+            if st.is_circuit_open(now) or st.consecutive_errors > 0:
+                troubled += 1
+        if samples:
+            samples.sort()
+            p95_ms = _percentile(samples, 95.0)
+        else:
+            p95_ms = 55.0
+        err_pct = (100.0 * troubled / float(total_online)) if total_online > 0 else 0.0
+        return (p95_ms, err_pct)
 
     def async_start(self) -> None:
         if self._running:
@@ -513,6 +576,7 @@ class MatterHyperScheduler:
                 if not self.get_capability(entity_id).available:
                     if peeked.trace is not None:
                         peeked.trace.record("bulb_unavailable", frame=peeked.trace_frame)
+                    st.reset_for_recovery()
                     mb.clear()
                     continue
 
@@ -576,6 +640,22 @@ class MatterHyperScheduler:
                     continue
 
                 svc_name, payload, new_state, split_saved = built
+                has_color = any(
+                    key in payload
+                    for key in ("hs_color", "rgb_color", "xy_color", "color_temp_kelvin")
+                )
+                has_brightness = "brightness_pct" in payload
+                cluster_ops = max(1, (1 if has_color else 0) + (1 if has_brightness else 0))
+                native_batched = bool(
+                    svc_name == "turn_on"
+                    and self._is_native_batched is not None
+                    and self._is_native_batched(entity_id)
+                )
+                wire_ops = 1 if native_batched else cluster_ops
+                if wire_ops > 1:
+                    # Charge the extra Matter wire invoke so global budget reflects real radio load.
+                    self._bucket.debit(float(wire_ops - 1))
+
                 if cmd.trace is not None:
                     cmd.trace.record(
                         "dispatch_attempt", frame=cmd.trace_frame, service=svc_name,
@@ -610,11 +690,18 @@ class MatterHyperScheduler:
                     err_now = time.monotonic()
                     if cmd.trace is not None:
                         cmd.trace.record("failed", frame=cmd.trace_frame, error=type(exc).__name__)
-                    st.record_error(err_now)
-                    st.consecutive_errors += 1
+                    st.record_error(err_now, backoff_sec=self._error_backoff_sec)
+                    err_text = (str(exc) or "").lower()
+                    immediate_trip = bool(getattr(exc, "trip_breaker_immediately", False)) or (
+                        "channel is closed" in err_text or "peer-ack-missing" in err_text
+                    )
+                    if immediate_trip:
+                        st.consecutive_errors = max(st.consecutive_errors + 1, self._max_errors)
+                    else:
+                        st.consecutive_errors += 1
                     if st.consecutive_errors >= self._max_errors:
                         retries = min(4, st.consecutive_errors - self._max_errors)
-                        cooldown = self._circuit_breaker_sec * (2 ** retries)
+                        cooldown = min(300.0, self._circuit_breaker_sec * (2 ** retries))
                         st.circuit_open_until = err_now + cooldown
                         _LOGGER.warning(
                             "Circuit breaker open %.0fs for %s after %d errors (%s)",
@@ -635,21 +722,21 @@ class MatterHyperScheduler:
                 dt = max(0.002, done_now - t0)
                 if cmd.trace is not None:
                     cmd.trace.record("call_returned", frame=cmd.trace_frame, elapsed_ms=round(dt * 1000, 1))
-                st.record_ack(dt, done_now, started_at=t0)
+                st.record_ack(
+                    dt,
+                    done_now,
+                    started_at=t0,
+                    wire_ops=wire_ops,
+                    post_ack_gap_sec=self._post_ack_gap_sec,
+                )
                 if cmd.generation == self._generation and cmd.session_id == self._session_id:
                     st.last_sent = new_state
 
                 st.ha_calls_sent += 1
-                cluster_ops = 0
-                if "hs_color" in payload or "rgb_color" in payload or "xy_color" in payload or "color_temp_kelvin" in payload:
-                    cluster_ops += 1
+                if has_color:
                     st.color_call_ms = round(dt * 1000.0, 1)
-                if "brightness_pct" in payload:
-                    cluster_ops += 1
-                    if cluster_ops == 1:
-                        st.level_call_ms = round(dt * 1000.0, 1)
-                if cluster_ops == 0:
-                    cluster_ops = 1
+                if has_brightness and not has_color:
+                    st.level_call_ms = round(dt * 1000.0, 1)
                 st.estimated_cluster_ops_sent += cluster_ops
                 if split_saved:
                     st.split_saved_cluster_ops += 1
