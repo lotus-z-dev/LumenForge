@@ -1892,14 +1892,14 @@ class TestV320StabilityAndOpticalScience(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             with self.assertRaisesRegex(Exception, "already running"):
                 await action(admin)
-            runtime.set_effect_mode("drum_section")
+            runtime.set_effect_mode("contrast_surge")
             await asyncio.sleep(1.4)
-            runtime.set_effect_mode("hypnagogic_ganzfeld")
+            runtime.set_effect_mode("hypnotic_abyss")
             result = await capture
-            self.assertEqual(result["final_effect"], "hypnagogic_ganzfeld")
+            self.assertEqual(result["final_effect"], "hypnotic_abyss")
             self.assertEqual(result["engine_status"], "playing")
             stages = result["stages"]
-            self.assertEqual(stages["rendered"]["last"]["computed_effect"], "hypnagogic_ganzfeld")
+            self.assertEqual(stages["rendered"]["last"]["computed_effect"], "hypnotic_abyss")
             self.assertGreater(stages["universal"]["count"], 0)
             self.assertGreater(stages["call_returned"]["count"], 0)
             self.assertIn("brightness_pct", stages["dispatch_attempt"]["first"])
@@ -2534,11 +2534,12 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sched._max_errors, 2)
         self.assertEqual(sched._call_timeout_sec, 5.0)
         self.assertEqual(sched._error_backoff_sec, 8.0)
-        self.assertEqual(sched._max_bulb_rate_hz, 1.6)
+        self.assertEqual(sched._max_bulb_rate_hz, 1.25)
         self.assertEqual(sched._recovery_warmup_sec, 15.0)
-        self.assertAlmostEqual(sched._min_global_spacing_sec, 0.035, places=3)
+        self.assertEqual(sched._thermal_cooldown_sec, 600.0)
+        self.assertAlmostEqual(sched._min_global_spacing_sec, 0.060, places=3)
         self.assertTrue(sched._timeout_trips_breaker)
-        self.assertAlmostEqual(sched._bucket.burst_capacity, 1.8, places=2)
+        self.assertAlmostEqual(sched._bucket.burst_capacity, 1.5, places=2)
 
         bridge = MatterNativeBridge(["light.tapo_1"])
         self.assertEqual(bridge._timeout_sec, 5.0)
@@ -2688,7 +2689,7 @@ class TestV352MaxPathsAndSingleClusterInterleaving(unittest.IsolatedAsyncioTestC
     async def test_max_paths_per_invoke_1_sends_single_device_command_never_batch(self) -> None:
         from ai_music_lights.matter_native import MatterRejectedError, parse_matter_node_attributes
 
-        # Tapo node omits 0/40/21 -> Matter spec defaults MaxPathsPerInvoke to 1.
+        # Tapo node reports 0/40/21 = 16973824 (SpecificationVersion 1.3.0) and omits 0/40/22 (MaxPathsPerInvoke -> 1).
         tapo_rec = {
             "node_id": 107,
             "available": True,
@@ -2698,6 +2699,7 @@ class TestV352MaxPathsAndSingleClusterInterleaving(unittest.IsolatedAsyncioTestC
                 "0/40/1": "Tapo",
                 "0/40/3": "Smart Multicolor Bulb",
                 "0/40/10": "1.3.0",
+                "0/40/21": 16973824,
                 "1/8/65532": 3,
                 "1/768/65532": 25,
             },
@@ -2707,8 +2709,8 @@ class TestV352MaxPathsAndSingleClusterInterleaving(unittest.IsolatedAsyncioTestC
         tapo_tgt, _ = parsed
         self.assertEqual(tapo_tgt.max_paths_per_invoke, 1)
 
-        # Node reporting 0/40/21 = 2 supports batched invokes.
-        batch_rec = {**tapo_rec, "node_id": 200, "attributes": {**tapo_rec["attributes"], "0/40/21": 2}}
+        # Node reporting 0/40/22 = 2 supports batched invokes.
+        batch_rec = {**tapo_rec, "node_id": 200, "attributes": {**tapo_rec["attributes"], "0/40/22": 2}}
         parsed_b = parse_matter_node_attributes(batch_rec, "light.batch_200")
         assert parsed_b is not None
         batch_tgt, _ = parsed_b
@@ -2949,7 +2951,7 @@ class TestV360AntiOverloadOrderingGroupsAndPunch(unittest.IsolatedAsyncioTestCas
         for s in range(5):
             w_targets, _, _ = compute_choreography_tick(
                 lights, "wave_cascade", "cyberpunk", plan, None,
-                step_idx=s, elapsed_sec=s * 0.25 + 0.01, intensity_pct=100.0, spatial_mode="ordered",
+                step_idx=s, elapsed_sec=s * 0.38 + 0.02, intensity_pct=100.0, spatial_mode="ordered",
             )
             self.assertEqual(max(t.brightness_pct for t in w_targets), 100)
             self.assertEqual(min(t.brightness_pct for t in w_targets), 2)
@@ -2968,7 +2970,7 @@ class TestV360AntiOverloadOrderingGroupsAndPunch(unittest.IsolatedAsyncioTestCas
         for s in range(3):
             g_targets, _, _ = compute_choreography_tick(
                 lights, "wave_cascade", "club_neon", plan, None,
-                step_idx=s, elapsed_sec=s * 0.25 + 0.01, intensity_pct=100.0,
+                step_idx=s, elapsed_sec=s * 0.38 + 0.02, intensity_pct=100.0,
                 spatial_mode="groups", light_groups=groups, group_order=group_order,
             )
             by_eid = {t.entity_id: t for t in g_targets}
@@ -3084,6 +3086,141 @@ class TestV360AntiOverloadOrderingGroupsAndPunch(unittest.IsolatedAsyncioTestCas
         })
         self.assertEqual(done["data"]["light_order"], ["light.c", "light.a", "light.b"])
         self.assertEqual(done["data"]["light_groups"], {"light.a": "Salon"})
+
+
+class TestV370MatterAttrFixAndCuratedShows(unittest.IsolatedAsyncioTestCase):
+    async def test_spec_version_attr_never_enables_batching_and_cooldown_caps_rate(self) -> None:
+        from ai_music_lights.scheduler import BulbStats
+
+        # Out-of-spec 0/40/22 > 16 AND SpecificationVersion 0/40/21 = 16973824 must BOTH resolve to 1!
+        bogus = {
+            "node_id": 106,
+            "available": True,
+            "attributes": {
+                "0/29/1": [29, 40], "1/29/1": [6, 8, 768],
+                "0/40/21": 16973824, "0/40/22": 999,
+                "1/8/65532": 3, "1/768/65532": 25,
+            },
+        }
+        parsed = parse_matter_node_attributes(bogus, "light.tapo_106")
+        assert parsed is not None
+        self.assertEqual(parsed[0].max_paths_per_invoke, 1)
+
+        # Thermal cool-down caps AIMD rate at 0.75 Hz even after clean ACKs
+        st = BulbStats(entity_id="light.tapo_106", aimd_rate_hz=1.25, max_rate_hz=1.25)
+        now = 200.0
+        st.record_error(now, backoff_sec=8.0, cooldown_sec=600.0)
+        self.assertTrue(st.is_in_cooldown(now + 10.0))
+        self.assertLessEqual(st.aimd_rate_hz, 0.75)
+        for i in range(10):
+            t = now + 70.0 + i * 2.0
+            st.record_ack(0.06, t, started_at=t - 0.06, wire_ops=1)
+        self.assertLessEqual(st.aimd_rate_hz, 0.75)
+
+        # Preemption skips scene.turn_on when all snapshotted lights are now offline
+        hass = FakeHass()
+        hass.states_map["light.tapo_106"] = FakeState("on")
+        pm = PreemptionManager(hass, lambda _: None, preempt_entities=[], security_guard=False, restore_scene=True)
+        self.assertTrue(await pm.async_begin_session(["light.tapo_106"]))
+        hass.states_map["light.tapo_106"] = FakeState("unavailable")
+        hass.service_calls.clear()
+        await pm.async_end_session()
+        self.assertFalse(any(d == "scene" and s == "turn_on" for d, s, _ in hass.service_calls))
+        self.assertTrue(any(d == "scene" and s == "delete" for d, s, _ in hass.service_calls))
+
+    def test_16_curated_shows_distinct_repeatable_holidays_and_hypnosis(self) -> None:
+        from ai_music_lights.const import SHOW_EFFECTS, canonical_effect
+
+        lights = ["light.l1", "light.l2", "light.l3", "light.l4", "light.l5"]
+        plan = classify_track_deterministic("Showtime", "DJ", "music", lights)
+        curated = [e for e in SHOW_EFFECTS if e != "ai_director"]
+        self.assertEqual(len(curated), 16)
+
+        # Every curated show produces a distinct visual trajectory across 6 time slices
+        trajectories = {}
+        for eff in curated:
+            seq = tuple(
+                tuple(
+                    (t.hs_color, t.brightness_pct)
+                    for t in compute_choreography_tick(
+                        lights, eff, "ai_auto", plan, None,
+                        step_idx=k, elapsed_sec=k * 0.85 + 0.05, intensity_pct=100.0, spatial_mode="ordered",
+                    )[0]
+                )
+                for k in range(6)
+            )
+            trajectories[eff] = seq
+        self.assertEqual(len(set(trajectories.values())), len(curated))
+
+        # 1. Neon Pulse: clean Electric Violet (285 deg) <-> Crisp White (sat <= 10%) <-> 2% blackout dip
+        np_frames = [
+            compute_choreography_tick(
+                lights, "neon_pulse", "ai_auto", plan, None,
+                step_idx=s, elapsed_sec=s * 1.0 + 0.1, intensity_pct=100.0, spatial_mode="uniform",
+            )[0][0]
+            for s in range(4)
+        ]
+        self.assertEqual(np_frames[0].hs_color, (285.0, 100.0))
+        self.assertEqual(np_frames[0].brightness_pct, 100)
+        self.assertLessEqual(np_frames[1].hs_color[1], 10.0)
+        self.assertEqual(np_frames[1].brightness_pct, 100)
+        self.assertEqual(np_frames[3].brightness_pct, 2)
+
+        # 2. Saint-Jean-Baptiste: strictly Bleu Fleurdelise (218 deg) & Pure White (sat <= 10%)!
+        for k in range(12):
+            sj_t, _, _ = compute_choreography_tick(
+                lights, "saint_jean", "ai_auto", plan, None,
+                step_idx=k, elapsed_sec=k * 0.8 + 0.05, intensity_pct=100.0, spatial_mode="ordered",
+            )
+            for t in sj_t:
+                is_blue = abs(t.hs_color[0] - 218.0) <= 2.0 and t.hs_color[1] >= 95.0
+                is_white = t.hs_color[1] <= 10.0
+                self.assertTrue(is_blue or is_white, f"Stray non-Saint-Jean color: {t.hs_color}")
+
+        # 3. Christmas Magic: Red, Green, Gold and Snow White
+        xmas_colors = set()
+        for k in range(8):
+            xm_t, _, _ = compute_choreography_tick(
+                lights, "christmas_magic", "ai_auto", plan, None,
+                step_idx=k, elapsed_sec=k * 0.85 + 0.05, intensity_pct=100.0, spatial_mode="ordered",
+            )
+            for t in xm_t:
+                xmas_colors.add(t.hs_color)
+        self.assertIn((0.0, 100.0), xmas_colors)
+        self.assertIn((135.0, 100.0), xmas_colors)
+        self.assertIn((38.0, 96.0), xmas_colors)
+        self.assertIn((205.0, 10.0), xmas_colors)
+
+        # 4. Valentine Heartbeat: high-contrast lub-dub (100% peak and <= 5% rest)
+        val_b = [
+            compute_choreography_tick(
+                lights, "valentine_passion", "ai_auto", plan, None,
+                step_idx=k, elapsed_sec=k * 0.25 + 0.05, intensity_pct=100.0, spatial_mode="ordered",
+            )[0][0].brightness_pct
+            for k in range(10)
+        ]
+        self.assertGreaterEqual(max(val_b), 95)
+        self.assertLessEqual(min(val_b), 5)
+
+        # 5. Deep Hypnosis shows (hypnotic_abyss, pendulum_trance, aurora_breath): smooth & huge dimmer swing >= 75%
+        for hyp in ("hypnotic_abyss", "pendulum_trance", "aurora_breath"):
+            vals = []
+            for k in range(20):
+                ht, _, _ = compute_choreography_tick(
+                    lights, hyp, "ai_auto", plan, None,
+                    step_idx=k, elapsed_sec=k * 0.55, intensity_pct=100.0, spatial_mode="ordered",
+                )
+                self.assertTrue(all((not t.is_fast_effect and t.transition_sec >= 0.3) for t in ht))
+                vals.extend(t.brightness_pct for t in ht)
+            self.assertGreaterEqual(max(vals) - min(vals), 75, f"Insufficient contrast swing on {hyp}")
+
+        # 6. Auto Director holiday auto-classification + legacy effect canonical mapping
+        self.assertEqual(classify_track_deterministic("Petit Papa Noël", "Choeur", "music", lights).recommended_effect, "christmas_magic")
+        self.assertEqual(classify_track_deterministic("Gens du pays", "Gilles Vigneault Québec", "music", lights).recommended_effect, "saint_jean")
+        self.assertEqual(classify_track_deterministic("Mon Amour Romantique", "Artiste", "music", lights).recommended_effect, "valentine_passion")
+        self.assertEqual(classify_track_deterministic("Thriller Halloween", "Artist", "music", lights).recommended_effect, "halloween_haunt")
+        self.assertEqual(canonical_effect("hypnagogic_ganzfeld"), "hypnotic_abyss")
+        self.assertEqual(canonical_effect("room_relay"), "wave_cascade")
 
 
 if __name__ == "__main__":

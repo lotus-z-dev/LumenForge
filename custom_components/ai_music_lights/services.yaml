@@ -25,26 +25,21 @@ set_effect:
         select:
           options:
             - ai_director
+            - neon_pulse
             - wave_cascade
             - contrast_surge
-            - hyper_strobe
-            - spatial_strobe
             - police_laser
             - lightning_storm
-            - drum_section
+            - hyper_strobe
             - concert_drop
-            - prism_vortex
-            - cymatic_chladni
-            - chromatic_mirage
             - cyberpunk_overdrive
-            - inferno_ember
-            - room_relay
-            - color_tide
-            - chromatic_counterpoint
-            - hypnagogic_ganzfeld
+            - christmas_magic
+            - valentine_passion
+            - saint_jean
+            - halloween_haunt
+            - hypnotic_abyss
             - pendulum_trance
-            - respiratory_pacer
-            - theta_ganzfeld
+            - aurora_breath
             - cinema_ambient
 
 set_spatial_mode:

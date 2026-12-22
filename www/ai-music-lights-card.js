@@ -9,31 +9,26 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.6.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.7.0";
 
 const EFFECTS = [
-  { id: "ai_director", label: "Auto", label_fr: "Auto" },
-  { id: "wave_cascade", label: "Domino Wave", label_fr: "Vague Domino" },
-  { id: "contrast_surge", label: "Contrast Surge", label_fr: "Choc Contraste" },
-  { id: "hyper_strobe", label: "Hyper Strobe", label_fr: "Hyper Stroboscope" },
-  { id: "spatial_strobe", label: "Spatial Strobe", label_fr: "Stroboscope Spatial" },
-  { id: "police_laser", label: "Laser Double-Flash", label_fr: "Laser Club (Double Flash)" },
-  { id: "lightning_storm", label: "Lightning Storm", label_fr: "Orage / Foudre" },
-  { id: "drum_section", label: "Drum Punch", label_fr: "Percussions" },
-  { id: "concert_drop", label: "Concert Drop", label_fr: "Drop Concert" },
-  { id: "prism_vortex", label: "Prism Vortex", label_fr: "Vortex Prisme" },
-  { id: "cymatic_chladni", label: "Chladni Waves", label_fr: "Ondes Chladni" },
-  { id: "chromatic_mirage", label: "Optical Mirage", label_fr: "Mirage Optique" },
-  { id: "cyberpunk_overdrive", label: "Cyberpunk Neon", label_fr: "Cyberpunk Néon" },
-  { id: "inferno_ember", label: "Inferno Fire", label_fr: "Brasier / Feu" },
-  { id: "room_relay", label: "Room Relay", label_fr: "Poursuite / Relais" },
-  { id: "color_tide", label: "Colour Tide", label_fr: "Marée de couleurs" },
-  { id: "chromatic_counterpoint", label: "Colour Counterpoint", label_fr: "Contrepoint chromatique" },
-  { id: "hypnagogic_ganzfeld", label: "Hypnotic Spiral", label_fr: "Spirale hypnotique" },
-  { id: "pendulum_trance", label: "Hypnotic Pendulum", label_fr: "Pendule hypnotique" },
-  { id: "respiratory_pacer", label: "Cardiac Coherence 0.1Hz", label_fr: "Cohérence cardiaque 0.1 Hz" },
-  { id: "theta_ganzfeld", label: "Theta Optical Beat", label_fr: "Ondes Thêta (Battement)" },
-  { id: "cinema_ambient", label: "Cinema", label_fr: "Cinéma" },
+  { id: "ai_director", cat: "show", label: "Auto", label_fr: "Auto" },
+  { id: "neon_pulse", cat: "show", label: "Neon Violet & White", label_fr: "Néon Mauve & Blanc" },
+  { id: "wave_cascade", cat: "show", label: "Domino Wave", label_fr: "Vague Domino" },
+  { id: "contrast_surge", cat: "show", label: "Contrast Surge", label_fr: "Choc Contraste" },
+  { id: "police_laser", cat: "show", label: "Laser Double-Flash", label_fr: "Laser Club (Rouge / Bleu)" },
+  { id: "lightning_storm", cat: "show", label: "Lightning Storm", label_fr: "Orage & Foudre" },
+  { id: "hyper_strobe", cat: "show", label: "Pure Strobe", label_fr: "Stroboscope Pur" },
+  { id: "concert_drop", cat: "show", label: "Concert Drop", label_fr: "Drop Concert" },
+  { id: "cyberpunk_overdrive", cat: "show", label: "Cyberpunk Neon", label_fr: "Cyberpunk Néon" },
+  { id: "christmas_magic", cat: "holiday", label: "Christmas Magic", label_fr: "Noël Féerique" },
+  { id: "valentine_passion", cat: "holiday", label: "Valentine Heartbeat", label_fr: "Saint-Valentin" },
+  { id: "saint_jean", cat: "holiday", label: "Saint-Jean (Blue & White)", label_fr: "Saint-Jean-Baptiste" },
+  { id: "halloween_haunt", cat: "holiday", label: "Halloween Haunt", label_fr: "Halloween" },
+  { id: "hypnotic_abyss", cat: "hypno", label: "Hypnotic Abyss", label_fr: "Abysse Hypnotique" },
+  { id: "pendulum_trance", cat: "hypno", label: "Hypnotic Pendulum", label_fr: "Pendule Hypnotique" },
+  { id: "aurora_breath", cat: "hypno", label: "Aurora Breath 0.1Hz", label_fr: "Aurore & Respiration 0.1 Hz" },
+  { id: "cinema_ambient", cat: "hypno", label: "Cinema", label_fr: "Cinéma" },
 ];
 
 const SPATIAL_MODES = [
@@ -45,6 +40,11 @@ const SPATIAL_MODES = [
 
 const PALETTES = [
   "ai_auto",
+  "violet_white",
+  "christmas",
+  "valentine",
+  "saint_jean",
+  "halloween",
   "optical_opponent",
   "psychedelic_prism",
   "hypnagogic_aura",
@@ -87,7 +87,9 @@ const I18N = {
     btn_stop_audio: "Stop Audio",
     btn_reset: "Reset Defaults",
     btn_export: "Download Anonymized Diagnostics (JSON)",
-    sec_mood: "Mood & Choreography",
+    sec_mood: "Signature Shows & Rhythm",
+    sec_holidays: "Holidays & Seasonal Themes",
+    sec_hypno: "Hypnosis & High-Contrast Contemplation",
     sec_palette: "Color Palette",
     sec_animation: "Animation Controls",
     effect_brightness: "Brightness",
@@ -133,7 +135,9 @@ const I18N = {
     btn_stop_audio: "Arrêter Audio",
     btn_reset: "Réinitialiser",
     btn_export: "Télécharger Diagnostic Anonymisé (JSON)",
-    sec_mood: "Ambiance et Chorégraphie",
+    sec_mood: "Spectacles & Rythme",
+    sec_holidays: "Fêtes & Thèmes Saisonniers",
+    sec_hypno: "Hypnose & Contemplation (Fort Contraste)",
     sec_palette: "Palette de Couleurs",
     sec_animation: "Réglages de l’animation",
     effect_brightness: "Luminosité",
@@ -476,6 +480,8 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.tierTabs.lab.textContent = tr.tab_lab;
     this._els.tierTabs.wizard.textContent = tr.tab_wizard;
     this._els.lblMood.textContent = tr.sec_mood;
+    this._els.lblHolidays.textContent = tr.sec_holidays;
+    this._els.lblHypno.textContent = tr.sec_hypno;
     this._els.lblPalette.textContent = tr.sec_palette;
     this._els.lblSpatial.textContent = tr.sec_spatial;
     this._els.lblLayoutOrder.textContent = tr.sec_layout_order;
@@ -672,21 +678,27 @@ export class AiMusicLightsCard extends BaseElement {
     audioRow.append(this._els.btnTabAudio, this._els.btnMicAudio, this._els.btnStopAudio);
     card.appendChild(audioRow);
 
-    // Tier 1: Simple Panel
+    // Tier 1: Simple Panel (3 clear curated effect categories)
     const pSimple = this._el("div", "");
-    this._els.lblMood = this._el("div", "sec-lbl", tr.sec_mood);
-    pSimple.appendChild(this._els.lblMood);
-    const effRow = this._el("div", "row");
     this._els.effectBtns = {};
-    for (const eff of EFFECTS) {
-      const b = this._el("button", "", this._lang === "fr" ? eff.label_fr : eff.label);
-      b.addEventListener("click", () =>
-        this._callEntityService("select", "select_option", this._entities.effect_select, "Effect selector", { option: eff.id })
-      );
-      this._els.effectBtns[eff.id] = b;
-      effRow.appendChild(b);
-    }
-    pSimple.appendChild(effRow);
+    const addEffectGroup = (labelKey, catId) => {
+      const lbl = this._el("div", "sec-lbl", tr[labelKey]);
+      pSimple.appendChild(lbl);
+      const row = this._el("div", "row");
+      for (const eff of EFFECTS.filter((e) => e.cat === catId)) {
+        const b = this._el("button", "", this._lang === "fr" ? eff.label_fr : eff.label);
+        b.addEventListener("click", () =>
+          this._callEntityService("select", "select_option", this._entities.effect_select, "Effect selector", { option: eff.id })
+        );
+        this._els.effectBtns[eff.id] = b;
+        row.appendChild(b);
+      }
+      pSimple.appendChild(row);
+      return lbl;
+    };
+    this._els.lblMood = addEffectGroup("sec_mood", "show");
+    this._els.lblHolidays = addEffectGroup("sec_holidays", "holiday");
+    this._els.lblHypno = addEffectGroup("sec_hypno", "hypno");
     this._els.guardWarning = this._el("div", "sub", tr.guard_warning);
     pSimple.appendChild(this._els.guardWarning);
 
@@ -1094,6 +1106,7 @@ export class AiMusicLightsCard extends BaseElement {
         available: Boolean(item.available),
         circuit_open: Boolean(item.circuit_open),
         warming_up: Boolean(item.warming_up),
+        in_cooldown: Boolean(item.in_cooldown),
       })),
       group_order: Array.isArray(layout.group_order) ? [...layout.group_order] : [],
     };
@@ -1129,9 +1142,17 @@ export class AiMusicLightsCard extends BaseElement {
     draft.lights.forEach((item, idx) => {
       const row = this._el("div", "layout-row");
       const badge = this._el("span", "pos-badge", `#${idx + 1}`);
-      const dotClass = !item.available ? "dot off" : (item.circuit_open || item.warming_up ? "dot warn" : "dot ok");
+      const dotClass = !item.available ? "dot off" : (item.circuit_open || item.warming_up || item.in_cooldown ? "dot warn" : "dot ok");
       const dot = this._el("span", dotClass);
-      dot.title = !item.available ? "Offline" : item.warming_up ? "Warmup (15s)" : item.circuit_open ? "Circuit breaker" : "Online";
+      dot.title = !item.available
+        ? "Offline"
+        : item.warming_up
+          ? "Warmup (15s)"
+          : item.circuit_open
+            ? "Circuit breaker"
+            : item.in_cooldown
+              ? "Thermal cooldown (0.75 Hz)"
+              : "Online";
       const nameLbl = this._el("span", "", item.name);
       nameLbl.style.overflow = "hidden";
       nameLbl.style.textOverflow = "ellipsis";

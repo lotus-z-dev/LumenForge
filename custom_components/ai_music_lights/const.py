@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.6.0"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.6.0"
+VERSION = "3.7.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.7.0"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -17,30 +17,37 @@ DEFAULT_PREEMPT_ENTITIES: tuple[str, ...] = ()
 
 SHOW_EFFECTS: tuple[str, ...] = (
     "ai_director",
+    "neon_pulse",
     "wave_cascade",
     "contrast_surge",
-    "hyper_strobe",
-    "spatial_strobe",
     "police_laser",
     "lightning_storm",
-    "drum_section",
+    "hyper_strobe",
     "concert_drop",
+    "cyberpunk_overdrive",
+    "christmas_magic",
+    "valentine_passion",
+    "saint_jean",
+    "halloween_haunt",
+    "hypnotic_abyss",
+    "pendulum_trance",
+    "aurora_breath",
+    "cinema_ambient",
+)
+
+EFFECTS: tuple[str, ...] = SHOW_EFFECTS + (
+    "spatial_strobe",
+    "drum_section",
     "prism_vortex",
     "cymatic_chladni",
     "chromatic_mirage",
-    "cyberpunk_overdrive",
     "inferno_ember",
     "room_relay",
     "color_tide",
     "chromatic_counterpoint",
     "hypnagogic_ganzfeld",
-    "pendulum_trance",
     "respiratory_pacer",
     "theta_ganzfeld",
-    "cinema_ambient",
-)
-
-EFFECTS: tuple[str, ...] = SHOW_EFFECTS + (
     "bass_reactor",
     "color_chase",
     "aurora_borealis",
@@ -57,11 +64,11 @@ EFFECTS: tuple[str, ...] = SHOW_EFFECTS + (
 )
 
 _LEGACY_EFFECT_GROUPS = {
-    "color_tide": ("aurora_borealis", "ambient_flow", "chill", "jazz_lounge", "classical"),
-    "room_relay": ("color_chase", "immersive_room"),
-    "drum_section": ("bass_reactor", "electronic"),
-    "chromatic_counterpoint": ("harmonic_flow", "custom_choreography", "chromostereopsis"),
-    "theta_ganzfeld": ("purkinje_hypnosis",),
+    "aurora_breath": ("aurora_borealis", "ambient_flow", "chill", "jazz_lounge", "classical", "respiratory_pacer", "color_tide"),
+    "wave_cascade": ("color_chase", "immersive_room", "room_relay", "spatial_strobe"),
+    "contrast_surge": ("bass_reactor", "electronic", "drum_section", "chromatic_counterpoint", "chromatic_mirage", "harmonic_flow", "custom_choreography", "chromostereopsis"),
+    "hypnotic_abyss": ("purkinje_hypnosis", "theta_ganzfeld", "hypnagogic_ganzfeld", "prism_vortex", "cymatic_chladni"),
+    "concert_drop": ("inferno_ember",),
 }
 _LEGACY_EFFECTS = {
     legacy: show for show, names in _LEGACY_EFFECT_GROUPS.items() for legacy in names
@@ -94,6 +101,11 @@ PALETTE_PRESETS: dict[str, tuple[tuple[float, float], ...]] = {
     "optical_opponent": ((325.0, 100.0), (145.0, 100.0), (248.0, 100.0), (52.0, 100.0)),
     "psychedelic_prism": ((315.0, 100.0), (185.0, 100.0), (62.0, 100.0), (265.0, 100.0)),
     "hypnagogic_aura": ((278.0, 100.0), (332.0, 100.0), (186.0, 100.0), (42.0, 100.0)),
+    "violet_white": ((285.0, 100.0), (210.0, 4.0), (312.0, 100.0), (210.0, 4.0)),
+    "christmas": ((0.0, 100.0), (135.0, 100.0), (38.0, 96.0), (205.0, 10.0)),
+    "valentine": ((352.0, 100.0), (328.0, 92.0), (28.0, 16.0), (342.0, 100.0)),
+    "saint_jean": ((218.0, 100.0), (210.0, 3.0), (206.0, 100.0), (210.0, 3.0)),
+    "halloween": ((22.0, 100.0), (278.0, 100.0), (115.0, 100.0), (210.0, 6.0)),
 }
 
 PALETTE_OPTIONS: tuple[str, ...] = tuple(PALETTE_PRESETS.keys())

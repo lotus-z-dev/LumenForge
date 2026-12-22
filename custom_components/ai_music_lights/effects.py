@@ -141,10 +141,54 @@ def classify_track_deterministic(
             source="deterministic",
         )
 
+    if any(k in text for k in ("noel", "noël", "christmas", "xmas", "jingle", "santa", "sapin", "silent night", "holy night", "hiver", "neige")):
+        return ChoreographyPlan(
+            colors_hs=PALETTE_PRESETS["christmas"],
+            recommended_effect="christmas_magic",
+            bpm=112.0,
+            energy=0.72,
+            mood="christmas",
+            roles=roles,
+            source="deterministic",
+        )
+
+    if any(k in text for k in ("saint-jean", "saint jean", "st-jean", "fete nationale", "fête nationale", "gens du pays", "quebec", "québec", "cowboys fringants", "harmonium", "fleurdelis")):
+        return ChoreographyPlan(
+            colors_hs=PALETTE_PRESETS["saint_jean"],
+            recommended_effect="saint_jean",
+            bpm=118.0,
+            energy=0.80,
+            mood="saint_jean",
+            roles=roles,
+            source="deterministic",
+        )
+
+    if any(k in text for k in ("valentin", "valentine", "amour", "romantic", "romantique", "love song", "je t'aime", "mon coeur", "heartbeat")):
+        return ChoreographyPlan(
+            colors_hs=PALETTE_PRESETS["valentine"],
+            recommended_effect="valentine_passion",
+            bpm=92.0,
+            energy=0.58,
+            mood="valentine",
+            roles=roles,
+            source="deterministic",
+        )
+
+    if any(k in text for k in ("halloween", "spooky", "thriller", "ghostbusters", "monster", "witch", "zombie", "citrouille", "haunted")):
+        return ChoreographyPlan(
+            colors_hs=PALETTE_PRESETS["halloween"],
+            recommended_effect="halloween_haunt",
+            bpm=116.0,
+            energy=0.78,
+            mood="halloween",
+            roles=roles,
+            source="deterministic",
+        )
+
     if any(k in text for k in ("techno", "edm", "electro", "dubstep", "dnb", "rave", "hardstyle", "trance", "house", "bass", "club", "dj", "remix")):
         return ChoreographyPlan(
             colors_hs=PALETTE_PRESETS["cyberpunk"],
-            recommended_effect="spatial_strobe",
+            recommended_effect="neon_pulse",
             bpm=134.0,
             energy=0.95,
             mood="electronic_high",
@@ -166,7 +210,7 @@ def classify_track_deterministic(
     if any(k in text for k in ("chill", "lofi", "lo-fi", "ambient", "jazz", "piano", "sleep", "acoustic", "rain", "study", "relax")):
         return ChoreographyPlan(
             colors_hs=PALETTE_PRESETS["aurora"],
-            recommended_effect="aurora_borealis",
+            recommended_effect="aurora_breath",
             bpm=84.0,
             energy=0.38,
             mood="chill_ambient",
@@ -177,7 +221,7 @@ def classify_track_deterministic(
     if any(k in text for k in ("rap", "hip hop", "hip-hop", "trap", "drill", "phonk")):
         return ChoreographyPlan(
             colors_hs=PALETTE_PRESETS["club_neon"],
-            recommended_effect="bass_reactor",
+            recommended_effect="contrast_surge",
             bpm=118.0,
             energy=0.84,
             mood="hiphop_bass",
@@ -196,7 +240,7 @@ def classify_track_deterministic(
     ])
     bpm = 104.0 + (digest[1] % 34)
     energy = 0.68 + ((digest[2] % 28) / 100.0)
-    effect = ("color_chase", "cyberpunk_overdrive", "spatial_strobe", "concert_drop")[digest[3] % 4]
+    effect = ("neon_pulse", "wave_cascade", "contrast_surge", "cyberpunk_overdrive")[digest[3] % 4]
     return ChoreographyPlan(
         colors_hs=colors,
         recommended_effect=effect,

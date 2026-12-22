@@ -179,9 +179,11 @@ def parse_matter_node_attributes(
     else:
         col_fmap = 0
 
-    raw_max_paths = attrs.get("0/40/21")
-    if isinstance(raw_max_paths, int) and not isinstance(raw_max_paths, bool) and raw_max_paths >= 1:
-        max_paths = min(16, raw_max_paths)
+    # Matter BasicInformation cluster (0x0028=40): 0/40/21 is SpecificationVersion (e.g. 0x01030000),
+    # while 0/40/22 (0x0016) is MaxPathsPerInvoke (1 on Tapo fw 1.3.0). Reject out-of-spec values > 16.
+    raw_max_paths = attrs.get("0/40/22")
+    if isinstance(raw_max_paths, int) and not isinstance(raw_max_paths, bool) and 1 <= raw_max_paths <= 16:
+        max_paths = raw_max_paths
     else:
         max_paths = 1
 

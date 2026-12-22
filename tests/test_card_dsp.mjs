@@ -103,8 +103,12 @@ test("LumenStudio i18n, 11-step setup wizard, and anonymized export blob", () =>
   const fr = getLocalizedStrings("fr");
   assert.equal(en.tab_simple, "Effects");
   assert.equal(en.tab_layout, "Order & Groups");
+  assert.ok(en.sec_holidays.includes("Holidays"));
+  assert.ok(en.sec_hypno.includes("Hypnosis"));
   assert.equal(fr.tab_simple, "Effets");
   assert.equal(fr.tab_layout, "Ordre & Groupes");
+  assert.ok(fr.sec_holidays.includes("Fêtes"));
+  assert.ok(fr.sec_hypno.includes("Hypnose"));
   assert.equal(fr.effect_contrast, "Contraste lumineux");
   assert.equal(fr.tab_advanced, "Avancé");
   assert.ok(fr.btn_save_layout.includes("Enregistrer"));

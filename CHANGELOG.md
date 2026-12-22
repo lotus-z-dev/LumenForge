@@ -1,5 +1,18 @@
 # Changelog
 
+## `v3.7.0`
+
+- **Root-Cause Matter Fix (`0/40/21` -> `0/40/22`):**
+  - Fix `BasicInformation.MaxPathsPerInvoke` lookup in `matter_native.py`: read attribute `0/40/22` (`0x0016`) instead of `0/40/21` (`SpecificationVersion`, e.g., `16973824`), with strict `1 <= val <= 16` sanity check defaulting to `1`. Eliminates false batching and accidental 300 s Universal Mode fallbacks on Tapo fw `1.3.0` bulbs.
+  - Tighten Tapo-safe per-bulb envelope (`1.25 Hz` max / `1.0 Hz` start, `400 ms` post-ACK breathing room, `60 ms` global inter-dispatch spacing, burst `1.5`) and add a **10-minute `0.75 Hz` post-timeout thermal cool-down** (`in_cooldown` telemetry + LumenStudio badge).
+  - Skip `scene.turn_on` restore in `PreemptionManager` when no snapshotted bulbs are currently online.
+- **Curated 16-Show Catalog (Repeatable LED-Strip Loops, Seasonal Holidays & Deep Hypnosis):**
+  - Replace noisy/overlapping presets with 16 unmistakable, repeatable signature shows organized into 3 categories in LumenStudio (`Shows & Rhythm`, `Holidays & Seasonal Themes`, `Hypnosis & Contemplation`):
+    - *Shows & Rhythm:* `neon_pulse` (1 s Electric Violet <-> 1 s Crisp White <-> 2% blackout dip), `wave_cascade`, `contrast_surge`, `police_laser`, `lightning_storm`, `hyper_strobe` (locked 3-color phrase strobe), `concert_drop`, `cyberpunk_overdrive`.
+    - *Seasonal Holidays:* `christmas_magic` (Emerald/Red/Gold wave/Snow sparkles), `valentine_passion` (Ruby/Rose/Pearl `lub-dub` heartbeat), `saint_jean` (pure Bleu Fleurdelisé & Blanc Pur wave + firework hits), `halloween_haunt` (Pumpkin/Purple swells + 0 ms Toxic Green/Ghost jump-scare), plus automatic holiday track detection in `ai_director` (`Auto`).
+    - *Deep Hypnosis:* `hypnotic_abyss` (slow 100%<->2% Deep Indigo vs Molten Gold wave), `pendulum_trance` (100% Gold focal beam over 3% Cobalt abyss), `aurora_breath` (0.1 Hz 4 s/0.5 s/5 s Emerald->Cyan->Violet breathing), `cinema_ambient`.
+  - Add `violet_white`, `christmas`, `valentine`, `saint_jean`, and `halloween` palettes while preserving all legacy effect IDs via `canonical_effect()`.
+
 ## `v3.6.0`
 
 - **Bulletproof Tapo/Matter Anti-Overload:**

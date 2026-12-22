@@ -40,6 +40,7 @@ class PreemptionManager:
         self._lock = asyncio.Lock()
         self._unsub: Callable[[], None] | None = None
         self._snapshot_active = False
+        self._snapshot_entities: list[str] = []
         self._preempted_since_snapshot = False
         self._yielded = False
         self._preemption_reason = "none"
@@ -154,6 +155,7 @@ class PreemptionManager:
                 if self.is_preempted() or generation != self._alert_generation:
                     await self._async_delete_snapshot()
                     return False
+                self._snapshot_entities = list(online)
                 self._snapshot_active = True
                 return True
             except asyncio.TimeoutError:
@@ -183,15 +185,23 @@ class PreemptionManager:
         """Restore pre-session light states unless preempted or snapshot was invalidated."""
         async with self._lock:
             had_snapshot = self._snapshot_active
+            snap_entities = list(self._snapshot_entities)
             was_preempted = self._preempted_since_snapshot or self.is_preempted()
             self._snapshot_active = False
+            self._snapshot_entities = []
             self._preempted_since_snapshot = False
 
             if not had_snapshot:
                 return
 
+            has_online = any(
+                (st := self._hass.states.get(eid)) is not None
+                and str(getattr(st, "state", "")).lower() not in ("unavailable", "unknown")
+                for eid in snap_entities
+            ) if snap_entities else True
+
             try:
-                if not (skip_restore or was_preempted or self.is_preempted()):
+                if has_online and not (skip_restore or was_preempted or self.is_preempted()):
                     self._restore_task = asyncio.create_task(asyncio.wait_for(
                         self._hass.services.async_call(
                             "scene", "turn_on", {"entity_id": f"scene.{SCENE_SNAPSHOT_ID}"}, blocking=True

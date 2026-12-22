@@ -45,7 +45,7 @@ class GlobalTokenBucket:
     ) -> None:
         self._rate = max(4.0, float(rate_per_sec))
         self._effective_rate = self._rate
-        self._capacity = float(burst if burst is not None else max(1.5, min(2.0, self._rate * 0.12)))
+        self._capacity = float(burst if burst is not None else max(1.0, min(1.5, self._rate * 0.10)))
         self._tokens = self._capacity
         self._last_refill = time.monotonic()
         self._min_spacing_sec = max(0.0, float(min_spacing_sec))
@@ -67,7 +67,7 @@ class GlobalTokenBucket:
     def set_rate(self, rate_per_sec: float) -> None:
         self._rate = max(4.0, float(rate_per_sec))
         self._effective_rate = min(self._effective_rate, self._rate) if self._effective_rate > 0 else self._rate
-        self._capacity = max(1.5, min(2.0, self._rate * 0.12))
+        self._capacity = max(1.0, min(1.5, self._rate * 0.10))
         self._tokens = min(self._tokens, self._capacity)
 
     def set_effective_cap(self, max_rate_per_sec: float) -> None:
@@ -179,9 +179,11 @@ class BulbStats:
     entity_id: str
     ema_latency_sec: float = 0.055
     baseline_latency_sec: float = 0.080
-    aimd_rate_hz: float = 1.25
-    min_rate_hz: float = 0.45
-    max_rate_hz: float = 1.6
+    aimd_rate_hz: float = 1.0
+    min_rate_hz: float = 0.40
+    max_rate_hz: float = 1.25
+    cooldown_max_rate_hz: float = 0.75
+    cooldown_until: float = 0.0
     next_allowed_ts: float = 0.0
     warmup_until: float = 0.0
     was_unavailable: bool = False
@@ -212,6 +214,10 @@ class BulbStats:
     def is_warming_up(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
         return t < self.warmup_until
+
+    def is_in_cooldown(self, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        return t < self.cooldown_until
 
     def lead_time_sec(self) -> float:
         """Predictive beat-anticipation lead time capped safely at 90 ms."""
@@ -248,6 +254,11 @@ class BulbStats:
         congestion = per_op_dt > 0.22 or (
             len(self.latency_samples_ms) >= 4 and per_op_dt > relative_threshold
         )
+        active_ceiling = (
+            min(self.max_rate_hz, self.cooldown_max_rate_hz)
+            if self.is_in_cooldown(now)
+            else self.max_rate_hz
+        )
         if congestion:
             self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.65)
         else:
@@ -255,19 +266,22 @@ class BulbStats:
                 0.035,
                 min(0.16, 0.85 * self.baseline_latency_sec + 0.15 * per_op_dt),
             )
-            self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.08)
+            self.aimd_rate_hz = min(active_ceiling, self.aimd_rate_hz + 0.08)
         anchor = started_at if started_at is not None else max(0.0, now - dt_sec)
-        # Mandatory post-ACK breathing room (300 ms) lets Wi-Fi Matter bulbs finish DataReport + StatusResponse.
+        # Mandatory post-ACK breathing room (400 ms) lets Wi-Fi Matter bulbs finish DataReport + StatusResponse.
         gap = (
             max(0.0, float(post_ack_gap_sec))
             if post_ack_gap_sec is not None
-            else (0.30 if ops == 1 else 0.40)
+            else (0.40 if ops == 1 else 0.50)
         )
         self.next_allowed_ts = max(now + gap, anchor + self.min_interval_sec() * ops)
 
-    def record_error(self, now: float, *, backoff_sec: float = 8.0) -> None:
-        """Multiplicative backoff with an MRP quiet window so in-flight retries can drain."""
+    def record_error(self, now: float, *, backoff_sec: float = 8.0, cooldown_sec: float = 0.0) -> None:
+        """Multiplicative backoff with MRP quiet window and optional thermal cool-down."""
         self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.50)
+        if cooldown_sec > 0.0:
+            self.cooldown_until = max(self.cooldown_until, now + float(cooldown_sec))
+            self.aimd_rate_hz = min(self.aimd_rate_hz, self.cooldown_max_rate_hz)
         self.next_allowed_ts = now + max(self.min_interval_sec(), max(0.0, float(backoff_sec)))
 
     def reset_for_recovery(self) -> None:
@@ -275,7 +289,7 @@ class BulbStats:
         self.last_sent = None
         self.last_channel = ""
         self.was_unavailable = True
-        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.0))
+        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 0.85))
 
     def percentiles_ms(self) -> tuple[float, float, float, float]:
         if not self.latency_samples_ms:
@@ -307,11 +321,12 @@ class MatterHyperScheduler:
         call_timeout_sec: float = 5.0,
         default_fast_ttl_sec: float = 0.35,
         default_slow_ttl_sec: float = 1.5,
-        max_bulb_rate_hz: float = 1.6,
+        max_bulb_rate_hz: float = 1.25,
         post_ack_gap_sec: float | None = None,
         error_backoff_sec: float | None = None,
         timeout_trips_breaker: bool = True,
         recovery_warmup_sec: float = 15.0,
+        thermal_cooldown_sec: float | None = None,
         min_global_spacing_sec: float | None = None,
         is_native_batched_fn: Callable[[str], bool] | None = None,
         guard: PhotosensitiveGuard | None = None,
@@ -319,12 +334,17 @@ class MatterHyperScheduler:
         self._entity_ids = list(dict.fromkeys(entity_ids))
         self._call_light = call_light_fn
         self._get_state = get_state_fn
-        self._max_bulb_rate_hz = max(1.0, float(max_bulb_rate_hz))
-        default_spacing = 0.035 if self._max_bulb_rate_hz <= 4.0 else 0.0
+        self._max_bulb_rate_hz = max(0.75, float(max_bulb_rate_hz))
+        default_spacing = 0.060 if self._max_bulb_rate_hz <= 4.0 else 0.0
         self._min_global_spacing_sec = (
             max(0.0, float(min_global_spacing_sec))
             if min_global_spacing_sec is not None
             else default_spacing
+        )
+        self._thermal_cooldown_sec = (
+            max(0.0, float(thermal_cooldown_sec))
+            if thermal_cooldown_sec is not None
+            else (600.0 if self._max_bulb_rate_hz <= 4.0 else 0.0)
         )
         self._bucket = GlobalTokenBucket(
             rate_per_sec=budget_cmd_per_sec,
@@ -346,7 +366,7 @@ class MatterHyperScheduler:
         self._is_native_batched = is_native_batched_fn
         self._guard = guard if guard is not None else PhotosensitiveGuard(enabled=False)
 
-        init_rate = min(self._max_bulb_rate_hz, 1.25 if self._max_bulb_rate_hz <= 4.0 else self._max_bulb_rate_hz)
+        init_rate = min(self._max_bulb_rate_hz, 1.0 if self._max_bulb_rate_hz <= 4.0 else self._max_bulb_rate_hz)
         self._mailboxes: dict[str, _LatestMailbox] = {
             eid: _LatestMailbox() for eid in self._entity_ids
         }
@@ -789,9 +809,13 @@ class MatterHyperScheduler:
                     err_now = time.monotonic()
                     if cmd.trace is not None:
                         cmd.trace.record("failed", frame=cmd.trace_frame, error=type(exc).__name__)
-                    st.record_error(err_now, backoff_sec=self._error_backoff_sec)
                     err_text = (str(exc) or "").lower()
                     is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    st.record_error(
+                        err_now,
+                        backoff_sec=self._error_backoff_sec,
+                        cooldown_sec=self._thermal_cooldown_sec if is_timeout else 0.0,
+                    )
                     immediate_trip = (
                         (is_timeout and self._timeout_trips_breaker)
                         or bool(getattr(exc, "trip_breaker_immediately", False))
@@ -806,6 +830,9 @@ class MatterHyperScheduler:
                         retries = min(4, st.consecutive_errors - self._max_errors)
                         cooldown = min(300.0, self._circuit_breaker_sec * (2 ** retries))
                         st.circuit_open_until = err_now + cooldown
+                        if self._thermal_cooldown_sec > 0.0:
+                            st.cooldown_until = max(st.cooldown_until, err_now + self._thermal_cooldown_sec)
+                            st.aimd_rate_hz = min(st.aimd_rate_hz, st.cooldown_max_rate_hz)
                         _LOGGER.warning(
                             "Circuit breaker open %.0fs for %s after %d errors (%s)",
                             cooldown,
@@ -1029,6 +1056,7 @@ class MatterHyperScheduler:
                 "dropped": st.dropped_superseded + st.dropped_expired + st.dropped_stale_generation,
                 "circuit_open": st.is_circuit_open(now),
                 "warming_up": st.is_warming_up(now),
+                "in_cooldown": st.is_in_cooldown(now),
                 # Legacy aliases preserved for backwards compatibility
                 "rtt_ms": bp50,
                 "level_ms": st.level_call_ms,

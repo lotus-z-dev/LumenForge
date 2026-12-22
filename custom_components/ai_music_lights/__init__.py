@@ -878,6 +878,7 @@ class AiMusicLightsRuntime:
                 "available": bool(bs.get("available", getattr(st_obj, "state", "unavailable") not in ("unavailable", "unknown"))),
                 "circuit_open": bool(bs.get("circuit_open", False)),
                 "warming_up": bool(bs.get("warming_up", False)),
+                "in_cooldown": bool(bs.get("in_cooldown", False)),
             })
         return {
             "spatial_mode": self.spatial_mode,

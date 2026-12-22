@@ -639,15 +639,204 @@ def render_musical_scene(
     # Never downgrade user-selected strobe effects on non-silent audio.
     targets: list[LightTarget] = []
 
+    if effect == "neon_pulse":
+        # Iconic repeatable LED-strip signature: 1s Electric Violet -> 1s Crisp White -> 1s Violet -> 2% Blackout Dip!
+        slot_sec = max(0.45, min(1.4, 1.0 / speed))
+        slot = (int(elapsed_sec / slot_sec) if elapsed_sec > 0.0 else step_idx) % 4
+        primary_hs = (285.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        white_hs = (210.0, 4.0) if palette_name == "ai_auto" else (
+            colors[1] if len(colors) > 1 and colors[1][1] < 25.0 else (210.0, 4.0)
+        )
+        for i, eid in enumerate(entity_ids):
+            if slot == 3:
+                # Universal blackout breath for maximum punch when slot 0 slams back to 100%!
+                hs = primary_hs
+                b = 2
+            elif n == 1:
+                hs = white_hs if slot == 1 else primary_hs
+                b = int(round(100 * scale))
+            else:
+                use_white = ((i + slot) % 2 == 1) if slot in (0, 1) else (i % 2 == 1)
+                hs = white_hs if use_white else primary_hs
+                b = int(round(100 * scale)) if (slot != 2 or i % 2 == 0) else 4
+            targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
+        cadence = max(min_bulb_interval, min(0.50, slot_sec / 2.0))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "christmas_magic":
+        # Festive Christmas signature: Emerald Tree + Crimson Red alternating, Warm Gold wave, Snow White sparkles!
+        step_sec = max(0.50, min(1.25, 0.85 / speed))
+        c_step = int(elapsed_sec / step_sec) if elapsed_sec > 0.0 else step_idx
+        phase_4 = c_step % 4
+        red_hs = (0.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        green_hs = (135.0, 100.0) if palette_name == "ai_auto" else colors[min(1, len(colors) - 1)]
+        gold_hs = (38.0, 96.0) if palette_name == "ai_auto" else colors[min(2, len(colors) - 1)]
+        snow_hs = (205.0, 10.0)
+        gold_head = (c_step // 1) % max(1, n)
+        for i, eid in enumerate(entity_ids):
+            if n == 1:
+                seq = ((red_hs, 100), (green_hs, 100), (gold_hs, 100), (snow_hs, 100))
+                hs, lvl = seq[phase_4]
+                if phase_4 == 1 and beat_phase > 0.6:
+                    lvl = 14
+                targets.append(LightTarget(eid, hs, max(2, int(round(lvl * scale))), 0.1 if phase_4 != 3 else 0.0, True))
+            elif phase_4 in (0, 2):
+                is_red = ((i + (0 if phase_4 == 0 else 1)) % 2 == 0)
+                hs = red_hs if is_red else green_hs
+                lvl = 100 if (is_red == (phase_4 == 0)) else 14
+                targets.append(LightTarget(eid, hs, max(2, int(round(lvl * scale))), 0.1, True))
+            elif phase_4 == 1:
+                if i == gold_head or i == (gold_head + max(1, n // 2)) % n:
+                    targets.append(LightTarget(eid, gold_hs, max(2, int(round(100 * scale))), 0.0, True))
+                else:
+                    hs = red_hs if i % 2 == 0 else green_hs
+                    targets.append(LightTarget(eid, hs, max(2, int(round(10 * scale))), 0.2, True))
+            else:
+                sparkle = (i % 2 == (c_step // 4) % 2) or downbeat_hit
+                if sparkle:
+                    targets.append(LightTarget(eid, snow_hs, max(2, int(round(100 * scale))), 0.0, True))
+                else:
+                    hs = green_hs if i % 2 == 0 else red_hs
+                    targets.append(LightTarget(eid, hs, max(2, int(round(6 * scale))), 0.1, True))
+        cadence = max(min_bulb_interval, min(0.45, step_sec / 2.0))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "valentine_passion":
+        # Romantic high-contrast cardiac heartbeat (lub-dub): Ruby Red, Hot Rose & Pearl Champagne!
+        cycle_sec = max(1.6, min(3.2, 2.2 / speed))
+        u = ((elapsed_sec % cycle_sec) / cycle_sec) if elapsed_sec > 0.0 else ((step_idx % 8) / 8.0)
+        ruby_hs = (352.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        rose_hs = (328.0, 92.0) if palette_name == "ai_auto" else colors[min(1, len(colors) - 1)]
+        pearl_hs = (28.0, 16.0)
+        for i, eid in enumerate(entity_ids):
+            if u < 0.18:
+                hs = ruby_hs
+                lvl = 100
+                tr = 0.0
+            elif u < 0.34:
+                hs = rose_hs
+                lvl = 14
+                tr = 0.2
+            elif u < 0.52:
+                hs = pearl_hs if (n > 1 and i % 2 == 1) else rose_hs
+                lvl = 92
+                tr = 0.0
+            else:
+                hs = ruby_hs if i % 2 == 0 else rose_hs
+                lvl = 3
+                tr = 0.5
+            targets.append(LightTarget(eid, hs, max(2, int(round(lvl * scale))), tr, u < 0.52))
+        cadence = max(min_bulb_interval, min(0.40, cycle_sec / 8.0))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "saint_jean":
+        # Pure Quebec Saint-Jean-Baptiste: Bleu Fleurdelise (218 deg) & Pure White repeating wave + firework burst!
+        step_sec = max(0.45, min(1.15, 0.80 / speed))
+        sj_step = int(elapsed_sec / step_sec) if elapsed_sec > 0.0 else step_idx
+        cyc = sj_step % 6
+        blue_hs = (218.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        white_hs = (210.0, 3.0)
+        white_pos = sj_step % max(1, n)
+        for i, eid in enumerate(entity_ids):
+            if cyc == 4:
+                # Deep midnight Fleurdelise dip before the white firework pop
+                targets.append(LightTarget(eid, blue_hs, max(2, int(round(6 * scale))), 0.1, True))
+            elif cyc == 5:
+                # Pure White firework burst (alternating on odd/even in multi-light for crisp depth)
+                hs = white_hs if (n == 1 or (i + (sj_step // 6)) % 2 == 0 or downbeat_hit) else blue_hs
+                targets.append(LightTarget(eid, hs, max(2, int(round(100 * scale))), 0.0, True))
+            elif n == 1:
+                hs = white_hs if cyc % 2 == 1 else blue_hs
+                targets.append(LightTarget(eid, hs, max(2, int(round(100 * scale))), 0.0, True))
+            else:
+                if i == white_pos:
+                    targets.append(LightTarget(eid, white_hs, max(2, int(round(100 * scale))), 0.0, True))
+                elif i == (white_pos - 1) % n:
+                    targets.append(LightTarget(eid, blue_hs, max(2, int(round(100 * scale))), 0.1, True))
+                else:
+                    targets.append(LightTarget(eid, blue_hs, max(2, int(round(10 * scale))), 0.1, True))
+        cadence = max(min_bulb_interval, min(0.45, step_sec / 2.0))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "halloween_haunt":
+        # Spooky Pumpkin Orange + Haunted Purple dimmer swells shattered by 0ms Toxic Lime / Ghost White jump-scares!
+        step_sec = max(0.55, min(1.3, 0.90 / speed))
+        h_step = int(elapsed_sec / step_sec) if elapsed_sec > 0.0 else step_idx
+        cyc = h_step % 6
+        pumpkin_hs = (22.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        purple_hs = (278.0, 100.0) if palette_name == "ai_auto" else colors[min(1, len(colors) - 1)]
+        toxic_hs = (115.0, 100.0)
+        ghost_hs = (205.0, 6.0)
+        for i, eid in enumerate(entity_ids):
+            if cyc == 4:
+                targets.append(LightTarget(eid, purple_hs, 2, 0.2, True))
+            elif cyc == 5:
+                hs = ghost_hs if (i == (h_step // 6) % max(1, n)) else toxic_hs
+                targets.append(LightTarget(eid, hs, max(2, int(round(100 * scale))), 0.0, True))
+            else:
+                is_pumpkin = ((i + cyc) % 2 == 0)
+                hs = pumpkin_hs if is_pumpkin else purple_hs
+                lvl = 88 if is_pumpkin else 5
+                targets.append(LightTarget(eid, hs, max(2, int(round(lvl * scale))), 0.3, False))
+        cadence = max(min_bulb_interval, min(0.45, step_sec / 2.0))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "hypnotic_abyss":
+        # Seat-gluing deep hypnosis: slow 100% <-> 2% rolling wave in Abyss Indigo vs Molten Gold / Royal Violet!
+        cadence = max(min_bulb_interval, min(0.60, 0.48 / speed))
+        trans = round(max(0.4, min(0.9, 0.65 / speed)), 1)
+        crest_hs = (36.0, 100.0) if palette_name == "ai_auto" else colors[0]
+        alt_crest_hs = (288.0, 100.0) if palette_name == "ai_auto" else colors[min(1, len(colors) - 1)]
+        abyss_hs = (256.0, 100.0) if palette_name == "ai_auto" else colors[min(2, len(colors) - 1)]
+        slow_phase = elapsed_sec * 0.55 * speed
+        use_alt = int(elapsed_sec / max(4.0, 12.0 / speed)) % 2 == 1
+        active_crest = alt_crest_hs if use_alt else crest_hs
+        for i, node in enumerate(nodes):
+            wave_pos = slow_phase - (i / float(max(1, n))) * math.tau
+            env = (0.5 + 0.5 * math.cos(wave_pos)) ** 2.1
+            hs = active_crest if env >= 0.45 else abyss_hs
+            lvl = 2 + 98 * env
+            targets.append(LightTarget(node.entity_id, hs, max(2, min(100, int(round(lvl * scale)))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
+    if effect == "aurora_breath":
+        # Deep 0.1 Hz cardiac coherence (4s inhale 2%->100%, 0.5s luminous hold, 5s exhale, 0.5s twilight rest)
+        # flowing smoothly through Emerald Aurora -> Glacial Cyan -> Royal Violet.
+        period = 10.0 / speed
+        cadence = max(min_bulb_interval, min(0.65, 0.45 / speed))
+        trans = round(max(0.4, min(0.8, 0.55 / speed)), 1)
+        for i, node in enumerate(nodes):
+            u = ((elapsed_sec - i * 0.35) % period) / period
+            if u < 0.40:
+                breath = 0.5 - 0.5 * math.cos((u / 0.40) * math.pi)
+                hue = 152.0 + 40.0 * breath
+            elif u < 0.45:
+                breath = 1.0
+                hue = 192.0
+            elif u < 0.95:
+                exh = (u - 0.45) / 0.50
+                breath = 0.5 + 0.5 * math.cos(exh * math.pi)
+                hue = 192.0 + 82.0 * exh
+            else:
+                breath = 0.0
+                hue = 274.0
+            if palette_name != "ai_auto":
+                c_mix = interpolate_oklch(oklch_palette[0], oklch_palette[min(1, len(oklch_palette) - 1)], breath)
+                hue = c_mix[2]
+            hs = _max_chroma_hs(0.46 + 0.28 * breath, hue % 360.0, 0.37)
+            lvl = 2 + 98 * (breath ** 1.35)
+            targets.append(LightTarget(node.entity_id, hs, max(2, min(100, int(round(lvl * scale)))), trans, False))
+        return (targets, cadence, round(1.0 / cadence, 1))
+
     if effect == "wave_cascade":
         # Sequential Domino Wave: blazing 100% 0ms crest races strictly #1 -> #2 -> ... -> #N (or G1 -> G2...),
-        # with a glowing tail and 2% complementary dimmer troughs so only 1-2 bulbs/groups fire per tick!
+        # 1 locked color per full sweep (no random jitter), 22% trailing glow, 2% deep complementary trough!
         beat_sec = 60.0 / max(40.0, min(230.0, bpm))
-        step_period = max(0.16, min(0.45, (beat_sec / 2.0) / speed))
+        step_period = max(0.24, min(0.65, (beat_sec * 0.75) / speed))
         wave_step = int(elapsed_sec / step_period) if elapsed_sec > 0.0 else step_idx
         if n == 1:
             flash_on = (wave_step % 2 == 0) or beat_hit
-            pal_idx = (wave_step // 2) % len(oklch_palette)
+            pal_idx = (wave_step // 4) % len(oklch_palette)
             crest_h = oklch_palette[pal_idx][2]
             trough_h = (crest_h + 180.0) % 360.0
             hs = _max_chroma_hs(0.74 if flash_on else 0.45, crest_h if flash_on else trough_h, 0.37)
@@ -668,10 +857,10 @@ def render_musical_scene(
                 if i == head:
                     targets.append(LightTarget(eid, crest_hs, max(1, int(round(100 * scale))), 0.0, True))
                 elif n >= 3 and i == tail:
-                    targets.append(LightTarget(eid, tail_hs, max(2, int(round(26 * scale))), 0.1, True))
+                    targets.append(LightTarget(eid, tail_hs, max(2, int(round(22 * scale))), 0.1, True))
                 else:
                     targets.append(LightTarget(eid, dark_hs, 2, 0.0, True))
-        cadence = max(0.08, min(0.28, step_period))
+        cadence = max(0.12, min(0.35, step_period))
         return (targets, cadence, round(1.0 / cadence, 1))
 
     if effect == "contrast_surge":
@@ -863,21 +1052,21 @@ def render_musical_scene(
         return (targets, cadence, round(1.0 / cadence, 1))
 
     if effect == "pendulum_trance":
-        # James Braid / Ericksonian Oculomotor Smooth-Pursuit Pendulum with natural dwell at turning points.
-        swing = 0.5 + 0.5 * math.sin(elapsed_sec * 1.45 * speed)
-        cadence = max(min_bulb_interval, 0.24 / speed)
-        trans = round(max(0.2, min(0.45, 0.30 / speed)), 1)
+        # James Braid / Ericksonian Oculomotor Smooth-Pursuit Pendulum: incandescent Gold 100% over 3% Midnight Cobalt!
+        swing = 0.5 + 0.5 * math.sin(elapsed_sec * 1.15 * speed)
+        cadence = max(min_bulb_interval, 0.34 / speed)
+        trans = round(max(0.3, min(0.6, 0.45 / speed)), 1)
         is_extremum = abs(swing - 0.5) > 0.38
-        focal_h = (24.0 if is_extremum else 38.0) if palette_name == "ai_auto" else oklch_palette[0][2]
-        bg_h = 242.0 if palette_name == "ai_auto" else oklch_palette[min(1, len(oklch_palette) - 1)][2]
+        focal_h = (28.0 if is_extremum else 38.0) if palette_name == "ai_auto" else oklch_palette[0][2]
+        bg_h = 238.0 if palette_name == "ai_auto" else oklch_palette[min(1, len(oklch_palette) - 1)][2]
         for i, node in enumerate(nodes):
             if n == 1:
                 beam = swing
             else:
                 pos = i / float(n - 1)
-                beam = math.exp(-0.5 * ((pos - swing) / 0.26) ** 2)
-            hs = _max_chroma_hs(0.72, focal_h, 0.37) if beam >= 0.42 else _max_chroma_hs(0.45, bg_h, 0.34)
-            level = 6 + 92 * beam
+                beam = math.exp(-0.5 * ((pos - swing) / 0.24) ** 2)
+            hs = _max_chroma_hs(0.74, focal_h, 0.37) if beam >= 0.40 else _max_chroma_hs(0.45, bg_h, 0.36)
+            level = 3 + 97 * beam
             targets.append(LightTarget(node.entity_id, hs, max(2, min(100, round(level * scale))), trans, False))
         return (targets, cadence, round(1.0 / cadence, 1))
 
@@ -992,21 +1181,20 @@ def render_musical_scene(
         return (targets, sub_step, round(1.0 / sub_step, 1))
 
     if effect == "hyper_strobe":
-        # Maximum-speed 0ms Matter strobe: blinding 100% <-> 1% blackouts + stable bar hue so 1 cmd = 1 slam!
+        # Clean brutalist 0ms strobe: 100% <-> 1% blackout locked to 3 unmistakable phrase colors (White / Magenta / Cyan).
         beat_window = (0.0 < beat_phase < 0.25) and (bass >= 0.45 or energy >= 0.55)
-        base_hue = oklch_palette[(beat_in_bar + (step_idx // 6)) % len(oklch_palette)][2]
-        white_hit = downbeat_hit or (step_idx % 8 == 0)
+        locked_strobe = ((210.0, 5.0), (328.0, 100.0), (188.0, 100.0))
+        phrase_idx = (step_idx // 8) % 3
         for i, eid in enumerate(entity_ids):
             bulb_beat = beat_hit or _bulb_anticipated(eid)
             flash_on = bulb_beat or (beat_window if live_audio else (step_idx % 2 == 0))
-            if flash_on and white_hit and palette_name == "ai_auto":
-                hs = (210.0, 6.0)
+            if palette_name == "ai_auto":
+                hs = locked_strobe[phrase_idx]
             else:
-                hue = (base_hue + (180.0 if (i % 2 == 1 and n > 1) else 0.0)) % 360.0
-                hs = _max_chroma_hs(0.74, hue, 0.37)
+                hs = colors[phrase_idx % len(colors)]
             b = int(round(100 * scale)) if flash_on else 1
             targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
-        interval = max(0.06, min(0.20, min_bulb_interval / speed))
+        interval = max(0.08, min(0.26, min_bulb_interval / speed))
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "bass_reactor":
@@ -1110,17 +1298,16 @@ def render_musical_scene(
         return (targets, sleep_s, round(1.0 / sleep_s, 1))
 
     if effect == "cyberpunk_overdrive":
-        # Hard-edged architectural zone split (Neon Magenta / Laser Cyan / UV) with crisp 100% <-> 2% beat slams.
-        cyber = PALETTE_PRESETS["cyberpunk"] if palette_name == "ai_auto" else colors
-        swap = (beat_in_bar + (1 if beat_hit else 0)) % 2
+        # Crisp 3-step Blade Runner loop: Neon Magenta -> Laser Cyan -> Ultraviolet with 100% <-> 3% dimmer cuts.
+        cyber = ((328.0, 100.0), (185.0, 100.0), (272.0, 100.0)) if palette_name == "ai_auto" else colors[:3]
+        step_sec = max(0.45, min(1.1, 0.75 / speed))
+        c_slot = int(elapsed_sec / step_sec) if elapsed_sec > 0.0 else step_idx
         for i, node in enumerate(nodes):
-            zone_bit = ((i + swap) % 3)
-            base_h = cyber[zone_bit % len(cyber)][0]
-            hs = _max_chroma_hs(0.70, base_h, 0.37)
-            hot = ((i + beat_in_bar) % 2 == 0) or beat_hit
-            b = int(round((100 if hot else 2) * scale))
+            hs = cyber[(i + c_slot) % len(cyber)]
+            hot = ((i + c_slot) % 2 == 0) or beat_hit or n == 1
+            b = int(round((100 if hot else 3) * scale))
             targets.append(LightTarget(node.entity_id, hs, max(1, b), 0.0 if hot else 0.1, True))
-        interval = max(min_bulb_interval, 0.20 / speed)
+        interval = max(min_bulb_interval, min(0.40, step_sec / 2.0))
         return (targets, interval, round(1.0 / interval, 1))
 
     if effect == "electronic":
