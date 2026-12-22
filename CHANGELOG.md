@@ -1,5 +1,11 @@
 # Changelog
 
+## `v3.7.1`
+
+- **Fix HA Matter `MatterNodeDevice` Entity-to-Node Resolution (`matter_native.py`):**
+  - Extend `parse_matter_entity_address()` to parse modern Home Assistant Matter `unique_id` keys of the form `<16-hex-fabric>-<16-hex-node>-MatterNodeDevice[-<endpoint>]...` directly instead of falling through to `device.identifiers`.
+  - Make the `device.identifiers` fallback deterministic by selecting the highest (most recently commissioned) Matter `node_id` instead of an arbitrary element from an unordered Python `set`. Prevents re-commissioned bulbs that still share a Home Assistant device with an orphaned offline node from routing commands to the dead node (`code=0: Operation aborted`) while the live bulb stays stuck on solid white.
+
 ## `v3.7.0`
 
 - **Root-Cause Matter Fix (`0/40/21` -> `0/40/22`):**

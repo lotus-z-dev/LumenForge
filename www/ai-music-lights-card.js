@@ -9,7 +9,7 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.7.0";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.7.1";
 
 const EFFECTS = [
   { id: "ai_director", cat: "show", label: "Auto", label_fr: "Auto" },

@@ -64,6 +64,9 @@ TRANSPORT_MODES: tuple[str, ...] = ("auto", "universal", "matter_native", "resea
 _LOCAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
 _ALLOWED_LOCAL_NAMES = frozenset({"localhost", "matter-server", "matterjs-server", "host.containers.internal"})
 _ENTITY_UID_RE = re.compile(r"^([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-(\d+)(?:-|$)")
+_ENTITY_UID_NAMED_RE = re.compile(
+    r"^([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-[A-Za-z][A-Za-z0-9_]*(?:-(\d+))?(?:-|$)"
+)
 _DEVICE_ID_RE = re.compile(r"^deviceid_([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})(?:-|$)")
 
 
@@ -78,13 +81,25 @@ def parse_matter_entity_address(
 ) -> tuple[int, int | None] | None:
     """Extract (node_id, endpoint_id) from Home Assistant Matter registry keys without retaining fabric IDs."""
     if unique_id:
-        m = _ENTITY_UID_RE.match(str(unique_id).strip())
+        uid = str(unique_id).strip()
+        m = _ENTITY_UID_RE.match(uid)
         if m:
             node_id = int(m.group(2), 16)
             ep_id = int(m.group(3))
             if node_id > 0 and 1 <= ep_id <= 65534:
                 return (node_id, ep_id)
+        mn = _ENTITY_UID_NAMED_RE.match(uid)
+        if mn:
+            node_id = int(mn.group(2), 16)
+            if node_id > 0:
+                ep_id: int | None = None
+                if mn.group(3) is not None:
+                    raw_ep = int(mn.group(3))
+                    if 1 <= raw_ep <= 65534:
+                        ep_id = raw_ep
+                return (node_id, ep_id)
     if device_identifiers:
+        candidate_nodes: list[int] = []
         for domain, ident in device_identifiers:
             if str(domain) != "matter":
                 continue
@@ -92,7 +107,11 @@ def parse_matter_entity_address(
             if dm:
                 node_id = int(dm.group(2), 16)
                 if node_id > 0:
-                    return (node_id, None)
+                    candidate_nodes.append(node_id)
+        if candidate_nodes:
+            # Deterministic fallback: prefer the highest (most recently commissioned) node_id
+            # when a re-commissioned HA device still carries an orphaned Matter identifier.
+            return (max(candidate_nodes), None)
     return None
 
 

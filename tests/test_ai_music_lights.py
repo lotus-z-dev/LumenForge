@@ -3223,5 +3223,147 @@ class TestV370MatterAttrFixAndCuratedShows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(canonical_effect("room_relay"), "wave_cascade")
 
 
+class TestV371MatterNodeDeviceAddressFix(unittest.IsolatedAsyncioTestCase):
+    def test_parse_matter_node_device_unique_id_and_multi_node_fallback(self) -> None:
+        stale_and_live_idents = {
+            ("matter", "deviceid_1122334455667788-0000000000000069-MatterNodeDevice"),
+            ("matter", "deviceid_1122334455667788-000000000000007C-MatterNodeDevice"),
+        }
+        # Modern HA Matter unique_id with MatterNodeDevice must resolve exact node_id (124), never stale 105
+        self.assertEqual(
+            parse_matter_entity_address(
+                "1122334455667788-000000000000007C-MatterNodeDevice-Light-1-0",
+                stale_and_live_idents,
+            ),
+            (124, None),
+        )
+        # Modern HA Matter unique_id with explicit numeric endpoint right after MatterNodeDevice
+        self.assertEqual(
+            parse_matter_entity_address(
+                "1122334455667788-000000000000007C-MatterNodeDevice-2-6-0",
+                stale_and_live_idents,
+            ),
+            (124, 2),
+        )
+        # Endpoint 0 in MatterNodeDevice format must leave endpoint as None for lighting-endpoint auto-selection
+        self.assertEqual(
+            parse_matter_entity_address(
+                "1122334455667788-000000000000007C-MatterNodeDevice-0-40-1",
+                stale_and_live_idents,
+            ),
+            (124, None),
+        )
+        # Zero node_id must still be rejected even with MatterNodeDevice suffix
+        self.assertIsNone(
+            parse_matter_entity_address("1122334455667788-0000000000000000-MatterNodeDevice")
+        )
+        # Device-identifier fallback with multiple nodes must deterministically choose highest/newest node_id (124)
+        self.assertEqual(parse_matter_entity_address(None, stale_and_live_idents), (124, None))
+        # Classic numeric endpoint format remains unchanged
+        self.assertEqual(
+            parse_matter_entity_address("1122334455667788-0000000000000069-1-MatterNodeDevice"),
+            (105, 1),
+        )
+
+    async def test_async_discover_binds_live_node_when_device_has_stale_orphan_identifier(self) -> None:
+        hass = FakeHass()
+        hass.states_map["light.entry_lamp"] = FakeState("on", {"supported_color_modes": ["hs"]})
+        hass.config_entries = types.SimpleNamespace(
+            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "ws://10.50.41.165:5580/ws"}, options={})]
+            if dom == "matter"
+            else []
+        )
+
+        ent_mod = types.ModuleType("homeassistant.helpers.entity_registry")
+        dev_mod = types.ModuleType("homeassistant.helpers.device_registry")
+        ent_mod.async_get = lambda h: types.SimpleNamespace(
+            async_get=lambda eid: types.SimpleNamespace(
+                unique_id="AAAABBBBCCCCDDDD-000000000000007C-MatterNodeDevice-Light-1-0",
+                device_id="dev_recommissioned",
+            )
+            if eid == "light.entry_lamp"
+            else None
+        )
+        dev_mod.async_get = lambda h: types.SimpleNamespace(
+            async_get=lambda did: types.SimpleNamespace(
+                identifiers={
+                    ("matter", "deviceid_AAAABBBBCCCCDDDD-0000000000000069-MatterNodeDevice"),
+                    ("matter", "deviceid_AAAABBBBCCCCDDDD-000000000000007C-MatterNodeDevice"),
+                }
+            )
+            if did == "dev_recommissioned"
+            else None
+        )
+
+        entry = types.SimpleNamespace(
+            entry_id="e_v371",
+            data={"light_entities": ["light.entry_lamp"], "media_entities": [], "preempt_entities": []},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+
+        sample_nodes = [
+            {
+                "node_id": 105,
+                "available": False,
+                "attributes": {
+                    "0/29/1": [29, 40, 49, 63],
+                    "0/40/1": "Tapo",
+                    "0/40/3": "Smart Multicolor Bulb",
+                    "0/40/10": "1.3.0",
+                    "0/40/21": 16973824,
+                    "0/40/22": 1,
+                    "1/29/1": [4, 6, 8, 768],
+                    "1/8/65532": 3,
+                    "1/768/65532": 25,
+                },
+            },
+            {
+                "node_id": 124,
+                "available": True,
+                "attributes": {
+                    "0/29/1": [29, 40, 49, 63],
+                    "0/40/1": "Tapo",
+                    "0/40/3": "Smart Multicolor Bulb",
+                    "0/40/10": "1.3.0",
+                    "0/40/21": 16973824,
+                    "0/40/22": 1,
+                    "1/29/1": [4, 6, 8, 768],
+                    "1/8/65532": 3,
+                    "1/768/65532": 25,
+                },
+            },
+        ]
+
+        async def _fake_connect() -> bool:
+            rt.matter_bridge._connected = True
+            rt.matter_bridge._server_schema_version = 15
+            rt.matter_bridge._server_sdk_version = "matter-server/1.6.1 (matter.js/0.18.1)"
+            return True
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "homeassistant.helpers.entity_registry": ent_mod,
+                    "homeassistant.helpers.device_registry": dev_mod,
+                },
+            ),
+            mock.patch.object(rt.matter_bridge, "async_connect", side_effect=_fake_connect),
+            mock.patch.object(rt.matter_bridge, "async_fetch_nodes", new=mock.AsyncMock(return_value=sample_nodes)),
+        ):
+            res = await rt.async_discover_matter_targets()
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["mapped"], 1)
+        tgt = rt.matter_bridge.get_target("light.entry_lamp")
+        self.assertIsNotNone(tgt)
+        assert tgt is not None
+        self.assertEqual(tgt.node_id, 124)
+        self.assertEqual(tgt.endpoint_id, 1)
+        self.assertEqual(tgt.max_paths_per_invoke, 1)
+        self.assertTrue(tgt.available)
+
+
 if __name__ == "__main__":
     unittest.main()

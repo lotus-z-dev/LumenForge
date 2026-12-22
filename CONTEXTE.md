@@ -4,34 +4,32 @@ Full history archived at `IA-DATA/.contexte-archives/ha-ai-lights/CONTEXTE_2026-
 
 ## 1. Repo & Rollback
 
-- **Repo:** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`), branch `main`, version `3.7.0`.
-- **Rollback (`0600` on `crostini-brya`):** tag `backup/v2.0.0-pre-nextgen` (`1c5ede1`), archive `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`). Checkpoints `phase1..10`, `v3.0.0..v3.5.2` in Git.
-- **Untracked local diagnostics (DO NOT commit):** `diag-matter-node107.sh`, `diag-lumenforge-logs.sh`.
+- **Repo:** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`), branch `main`, version `3.7.1`.
+- **Rollback (`0600` on `crostini-brya`):** tag `backup/v2.0.0-pre-nextgen` (`1c5ede1`), archive `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`). Checkpoints `phase1..10`, `v3.0.0..v3.7.0` in Git.
+- **Untracked local diagnostics (DO NOT commit):** `diag-matter-node107.sh`, `diag-lumenforge-logs.sh` (fixed to print `0/40/22` `max_paths` + `0/40/21` `spec_ver`).
 
-## 2. Matter / Tapo Stability (Empirical Root Causes & `v3.7.0` Fixes)
+## 2. Matter / Tapo Stability & Node Addressing (`v3.7.0` -> `v3.7.1`)
 
-- **Live audit (`v3.6.0` on `nixcenter`, 2026-12-22):** HA `2026.12.2` + `matterjs-server` `1.6.1` (`matter.js/0.18.1`, Schema `15`, Wi-Fi `Matterine`), 14 total Matter nodes (8 active Tapo bulbs fw `1.3.0` + 1 disabled orphan `105` + 5 non-light nodes: Tapo IR Hub `109`, 2x Kasa plugs `111`/`115`, 2x Amazon plugs `116`/`117`). All 5 non-light nodes stayed `avail=True` (Kasa `111` at `127,990 s` uptime) and `PaysDesSupplices` stayed healthy (`675 MiB` RAM free, `avahi_up=true`).
-  - **Smoking gun fixed in `v3.7.0`:** `matter_native.py` read BasicInformation `0/40/21` (`SpecificationVersion` = `16973824` = Matter 1.3.0) instead of `0/40/22` (`MaxPathsPerInvoke` = `1`), silently setting `max_paths_per_invoke = 16` on every Tapo bulb! That bypassed `single_cluster_only` AND re-enabled the `300 s` Universal Mode ban on `TimeoutError`, causing repeated watchdog reboots (`up_s = 6..10 s`, `reboots +3..+5`) and `hostapd` inactivity deauths.
-  - **`v3.7.0` stability fixes (Step 1 done):**
-    1. `matter_native.py`: read `0/40/22` (`MaxPathsPerInvoke`) with strict `1 <= val <= 16` sanity check (defaults to `1` on missing or out-of-spec values).
-    2. `scheduler.py`: calmer Tapo-safe envelope (`1.25 Hz` max, `1.0 Hz` start, `400 ms` post-ACK gap, `60 ms` global inter-dispatch spacing, burst `1.5`, `60 s` breaker, `15 s` post-reconnection warmup) + 10-minute `0.75 Hz` post-timeout thermal cool-down (`in_cooldown`).
-    3. `preemption.py`: skip `scene.turn_on` restore if no snapshotted lights are online, avoiding restore timeout bursts.
-  - **External device notes:** Google TV Streamer offline in HA is unrelated to LumenForge (`MediaWatcher` is read-only; zero Cast crash logs). Tapo bulbs carry `fabrics=1` (HA only, not Google Home 2026); test flipping wall switches one-by-one (15 s apart) to isolate electrical transient vs simultaneous mDNS burst.
+- **Live `v3.7.0` result on `nixcenter` (`PASS` for stability, 2026-12-22 08:45Z):** All **8/8 active Tapo bulbs** (`106, 107, 108, 110, 112, 113, 114, 124`) stayed **`avail=True`** with zero watchdog reboot loops! Fixing `0/40/21` (`SpecificationVersion = 16973824`) -> `0/40/22` (`MaxPathsPerInvoke = 1`), calm Tapo pacing (`1.25 Hz` max / `1.0 Hz` start / `400 ms` post-ACK / `60 ms` global / `10 min 0.75 Hz` thermal cool-down), and offline-safe scene restore eliminated the offline cascade.
+- **Root cause fixed in `v3.7.1` (entryway ceiling `#1` stuck white with `code=0: Operation aborted`):**
+  - HA Matter 2026 emits `unique_id` as `<16-hex-fabric>-<16-hex-node>-MatterNodeDevice-...` (3rd token is `MatterNodeDevice`, not digits). `_ENTITY_UID_RE` never matched, so discovery always fell back to the unordered `device.identifiers` set.
+  - Because the entryway ceiling HA device carried BOTH dead orphaned Node `105` (`avail=False`) and re-commissioned live Node `124` (`avail=True`), LumenForge bound entryway light `#1` to dead Node `105` -> instant `code=0: Operation aborted` (`60s..300s` breaker) while live Node `124` remained untouched in solid white.
+  - **`v3.7.1` fix (`matter_native.py`):** `parse_matter_entity_address()` now parses `<16-hex>-<16-hex>-MatterNodeDevice[-<ep>]...` directly from `unique_id` (exact live `node_id=124`), AND deterministically selects `max(candidate_nodes)` in the `device_identifiers` fallback.
+- **External device notes:** Google TV Streamer offline in HA is unrelated to LumenForge (`MediaWatcher` is read-only; zero Cast crash logs). Tapo bulbs carry `fabrics=1` (HA only, not Google Home 2026).
 
 ## 3. Curated Signature Effects, Holiday Themes & Spatial Layout (`v3.7.0`)
 
-- **Curated 17-entry catalog (`SHOW_EFFECTS`, Step 2 done):**
-  - *Signature Strip Loops:* `ai_director` (Auto, with holiday keyword detection for Christmas, Valentine's, Saint-Jean-Baptiste, Halloween), `neon_pulse` (1 s Electric Violet <-> 1 s Crisp White <-> 2% blackout dip), `wave_cascade` (ordered `#1..#N` / group domino wave), `contrast_surge` (180-deg 100%<->2% inversions), `police_laser`, `lightning_storm`, `hyper_strobe` (locked 3-color phrase strobe), `concert_drop`, `cyberpunk_overdrive` (3-step Magenta/Cyan/UV loop).
-  - *Seasonal Holidays:* `christmas_magic` (Emerald/Red/Gold wave/Snow sparkle), `valentine_passion` (Ruby/Rose/Pearl `lub-dub` heartbeat), `saint_jean` (pure Bleu Fleurdelisé & Blanc Pur wave + white firework burst), `halloween_haunt` (Pumpkin/Purple swells + 0 ms Toxic Lime/Ghost jump-scare).
-  - *Deep High-Contrast Hypnosis:* `hypnotic_abyss` (slow 100%<->2% Deep Indigo vs Molten Gold wave), `pendulum_trance` (100% Gold focal beam over 3% Cobalt abyss), `aurora_breath` (0.1 Hz 4 s/0.5 s/5 s Emerald->Cyan->Violet breathing), `cinema_ambient`.
-  - All legacy effect IDs remain supported via `canonical_effect()` / `EFFECTS`; added `violet_white`, `christmas`, `valentine`, `saint_jean`, `halloween` palettes.
-- **Spatial modes, numbering, groups & LumenStudio UI (Step 3 done):** `ordered`, `uniform`, `groups`, `ha_areas`; `#1..#N` ordering, custom groups, and `group_order` persisted via LumenStudio `Order & Groups` tab (admin-only WS `ai_music_lights/set_light_layout`, live apply without WS reload, with `in_cooldown` thermal health dot) and HA OptionsFlow Step 2 (`light_layout`). LumenStudio Effects tab organized into 3 categories (Shows & Rhythm, Holidays, Hypnosis & Contemplation). Strict configured-entity allowlist; `Effect Contrast` `0–200%`.
+- **Curated 17-entry catalog (`SHOW_EFFECTS`):**
+  - *Signature Strip Loops:* `ai_director` (Auto + holiday keyword detection), `neon_pulse` (1 s Electric Violet <-> 1 s Crisp White <-> 2% blackout dip), `wave_cascade` (`#1..#N` / group domino wave), `contrast_surge`, `police_laser`, `lightning_storm`, `hyper_strobe`, `concert_drop`, `cyberpunk_overdrive`.
+  - *Seasonal Holidays:* `christmas_magic`, `valentine_passion` (`lub-dub` heartbeat), `saint_jean` (pure Bleu Fleurdelisé & Blanc Pur), `halloween_haunt`.
+  - *Deep High-Contrast Hypnosis:* `hypnotic_abyss`, `pendulum_trance`, `aurora_breath` (0.1 Hz), `cinema_ambient`.
+  - All legacy effect IDs remain supported via `canonical_effect()`; added `violet_white`, `christmas`, `valentine`, `saint_jean`, `halloween` palettes.
+- **Spatial modes & LumenStudio UI:** `ordered`, `uniform`, `groups`, `ha_areas`; `#1..#N` ordering, custom groups, and `group_order` in LumenStudio `Order & Groups` tab (admin-only WS `ai_music_lights/set_light_layout`, live apply without WS reload) and HA OptionsFlow Step 2 (`light_layout`). 3-category Effects UI; `Effect Contrast` `0–200%`.
 
 ## 4. Verification & Pending Actions
 
-- **Offline verification (`PASS` — Step 4):** `82/82` Python `unittest` (incl. `0/40/21` vs `0/40/22` regression, `0.75 Hz` thermal cool-down, all 16 curated shows & holiday auto-classification), `6/6` JS `node --test`, `node --check` (3 JS files), `git diff --check`, secret scan clean.
+- **Offline verification (`PASS`):** `84/84` Python `unittest` (incl. `TestV371MatterNodeDeviceAddressFix` for `MatterNodeDevice` `unique_id` + multi-node `105`/`124` device binding), `6/6` JS `node --test`, `node --check` (3 JS files), `git diff --check`, secret scan clean.
 - **Live target (`UNKNOWN` — next steps):**
-  1. Push `main` and deploy `v3.7.0` from `crostini-brya` via `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` + browser `Ctrl+Shift+R`.
-  2. Power-cycle the 5 offline Tapo wall switches **one switch at a time (15 s apart)** to bring bulbs back online cleanly and verify whether Google Home 2026 stays up (isolating electrical transient vs simultaneous mDNS burst).
-  3. After 30+ min of active shows (`Néon Mauve & Blanc`, `Vague Domino`, `Noël`, `Saint-Jean-Baptiste`, `Abysse Hypnotique`), re-run `bash ~/IA-DATA/ha-ai-lights/diag-lumenforge-logs.sh` to confirm `max_paths=1` detection, zero timeouts, zero reboots, and zero offline bulbs.
-  4. Remove orphaned node `105` (`NoSharedTrustRoots`) in HA Matter.
+  1. Push `main` and deploy `v3.7.1` from `crostini-brya` via `git -C ~/IA-DATA/ha-ai-lights push origin main && ~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` + browser `Ctrl+Shift+R`.
+  2. Verify entryway ceiling `#1` (live Node `124`) animates immediately in sync with the other 7 bulbs and produces zero `Operation aborted` warnings.
+  3. Optionally remove orphaned disabled Node `105` (`NoSharedTrustRoots`) in HA Matter UI.
