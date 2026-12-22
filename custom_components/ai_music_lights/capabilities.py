@@ -196,10 +196,19 @@ def build_service_payload(
     if not color_changed and not brightness_changed:
         return None
 
-    # For MaxPathsPerInvoke=1 bulbs (and Universal Mode), never fire ColorControl + LevelControl
-    # back-to-back 3-6 ms apart on an already-on bulb; interleave one cluster per paced tick.
-    if single_cluster_only and not waking_up and color_changed and brightness_changed:
-        if prefer_color_next:
+    # For MaxPathsPerInvoke=1 bulbs (and Universal Mode), NEVER fire ColorControl + LevelControl
+    # back-to-back 3-6 ms apart — not even on wake-up, recovery, or effect switch!
+    # Smart punch priority:
+    # - On wake-up/turn-on: send brightness first (MoveToLevelWithOnOff turns on at target level).
+    # - While dark (<= 10% -> <= 10%): pre-stage color in the dark so the next beat explodes in 1 cmd.
+    # - Otherwise alternate fairly via prefer_color_next (1 cluster per paced tick).
+    if single_cluster_only and color_changed and brightness_changed:
+        prev_b = prev_state.brightness_pct if (prev_state is not None and prev_state.brightness_pct is not None) else None
+        if waking_up:
+            color_changed = False
+        elif is_fast_effect and prev_b is not None and prev_b <= 10 and b_target <= 10:
+            brightness_changed = False
+        elif prefer_color_next:
             brightness_changed = False
         else:
             color_changed = False
@@ -216,8 +225,8 @@ def build_service_payload(
     # of ColorControl or LevelControl was omitted on an already-on color bulb.
     split_saved = (not waking_up) and (color_info is not None) and (color_changed != brightness_changed)
     new_state = SentLightState(
-        color_sig=color_sig if color_changed else (prev_state.color_sig if prev_state else color_sig),
-        brightness_pct=b_target if brightness_changed else (prev_state.brightness_pct if prev_state else b_target),
+        color_sig=color_sig if color_changed else (prev_state.color_sig if prev_state else None),
+        brightness_pct=b_target if brightness_changed else (prev_state.brightness_pct if prev_state else None),
         is_on=True,
     )
     return ("turn_on", payload, new_state, split_saved)

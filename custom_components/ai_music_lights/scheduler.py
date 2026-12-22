@@ -34,13 +34,22 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 
 
 class GlobalTokenBucket:
-    """Async token bucket protecting the Matter bridge (matter-js) from traffic bursts."""
+    """Async token bucket protecting the Matter bridge (matter-js) and 2.4 GHz radio from bursts."""
 
-    def __init__(self, rate_per_sec: float = 28.0, burst: float | None = None) -> None:
+    def __init__(
+        self,
+        rate_per_sec: float = 28.0,
+        burst: float | None = None,
+        *,
+        min_spacing_sec: float = 0.0,
+    ) -> None:
         self._rate = max(4.0, float(rate_per_sec))
-        self._capacity = float(burst if burst is not None else max(2.0, min(4.0, self._rate * 0.2)))
+        self._effective_rate = self._rate
+        self._capacity = float(burst if burst is not None else max(1.5, min(2.0, self._rate * 0.12)))
         self._tokens = self._capacity
         self._last_refill = time.monotonic()
+        self._min_spacing_sec = max(0.0, float(min_spacing_sec))
+        self._last_grant_ts = 0.0
         self._lock = asyncio.Lock()
 
     @property
@@ -48,13 +57,22 @@ class GlobalTokenBucket:
         return self._rate
 
     @property
+    def effective_rate_per_sec(self) -> float:
+        return self._effective_rate
+
+    @property
     def burst_capacity(self) -> float:
         return self._capacity
 
     def set_rate(self, rate_per_sec: float) -> None:
         self._rate = max(4.0, float(rate_per_sec))
-        self._capacity = max(2.0, min(4.0, self._rate * 0.2))
+        self._effective_rate = min(self._effective_rate, self._rate) if self._effective_rate > 0 else self._rate
+        self._capacity = max(1.5, min(2.0, self._rate * 0.12))
         self._tokens = min(self._tokens, self._capacity)
+
+    def set_effective_cap(self, max_rate_per_sec: float) -> None:
+        """Apply a hardware-safe radio ceiling without mutating the user's configured budget."""
+        self._effective_rate = max(2.0, min(self._rate, float(max_rate_per_sec)))
 
     def refund(self, tokens: float = 1.0) -> None:
         """Return a reservation that never resulted in a dispatch."""
@@ -69,14 +87,21 @@ class GlobalTokenBucket:
             wait_sec = 0.0
             async with self._lock:
                 now = time.monotonic()
+                rate = max(2.0, min(self._rate, self._effective_rate))
                 elapsed = max(0.0, now - self._last_refill)
-                self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+                self._tokens = min(self._capacity, self._tokens + elapsed * rate)
                 self._last_refill = now
-                if self._tokens >= tokens:
+                spacing_wait = (
+                    (self._last_grant_ts + self._min_spacing_sec) - now
+                    if self._min_spacing_sec > 0.0 and self._last_grant_ts > 0.0
+                    else 0.0
+                )
+                if self._tokens >= tokens and spacing_wait <= 0.0005:
                     self._tokens -= tokens
+                    self._last_grant_ts = now
                     return
-                needed = tokens - self._tokens
-                wait_sec = needed / self._rate
+                token_wait = ((tokens - self._tokens) / rate) if self._tokens < tokens else 0.0
+                wait_sec = max(token_wait, spacing_wait)
             await asyncio.sleep(min(0.25, max(0.005, wait_sec)))
 
 
@@ -153,10 +178,13 @@ class BulbStats:
 
     entity_id: str
     ema_latency_sec: float = 0.055
-    aimd_rate_hz: float = 2.0
-    min_rate_hz: float = 0.5
-    max_rate_hz: float = 2.5
+    baseline_latency_sec: float = 0.080
+    aimd_rate_hz: float = 1.25
+    min_rate_hz: float = 0.45
+    max_rate_hz: float = 1.6
     next_allowed_ts: float = 0.0
+    warmup_until: float = 0.0
+    was_unavailable: bool = False
     last_channel: str = ""
     level_call_ms: float | None = None
     color_call_ms: float | None = None
@@ -180,6 +208,10 @@ class BulbStats:
     def is_circuit_open(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
         return t < self.circuit_open_until
+
+    def is_warming_up(self, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        return t < self.warmup_until
 
     def lead_time_sec(self) -> float:
         """Predictive beat-anticipation lead time capped safely at 90 ms."""
@@ -209,19 +241,27 @@ class BulbStats:
         alpha = 0.30
         self.ema_latency_sec = (1.0 - alpha) * self.ema_latency_sec + alpha * dt_sec
 
-        # Per-operation congestion threshold (320 ms/op: healthy 250 ms Universal stays smooth, 350+ ms Tapo spikes back off).
+        # Baseline-relative + absolute congestion detection (220 ms/op or 2.2x normal RTT)
+        # slows a stressed Tapo MCU BEFORE lwIP/RTOS queues overflow and trigger a watchdog reboot.
         per_op_dt = dt_sec / float(ops)
-        congestion_threshold = 0.32
-        if per_op_dt > congestion_threshold:
-            self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.70)
+        relative_threshold = max(0.16, self.baseline_latency_sec * 2.2)
+        congestion = per_op_dt > 0.22 or (
+            len(self.latency_samples_ms) >= 4 and per_op_dt > relative_threshold
+        )
+        if congestion:
+            self.aimd_rate_hz = max(self.min_rate_hz, self.aimd_rate_hz * 0.65)
         else:
-            self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.15)
+            self.baseline_latency_sec = max(
+                0.035,
+                min(0.16, 0.85 * self.baseline_latency_sec + 0.15 * per_op_dt),
+            )
+            self.aimd_rate_hz = min(self.max_rate_hz, self.aimd_rate_hz + 0.08)
         anchor = started_at if started_at is not None else max(0.0, now - dt_sec)
-        # Mandatory post-ACK breathing room lets Wi-Fi Matter bulbs finish DataReport + StatusResponse.
+        # Mandatory post-ACK breathing room (300 ms) lets Wi-Fi Matter bulbs finish DataReport + StatusResponse.
         gap = (
             max(0.0, float(post_ack_gap_sec))
             if post_ack_gap_sec is not None
-            else (0.15 if ops == 1 else 0.25)
+            else (0.30 if ops == 1 else 0.40)
         )
         self.next_allowed_ts = max(now + gap, anchor + self.min_interval_sec() * ops)
 
@@ -234,7 +274,8 @@ class BulbStats:
         """Reset delta cache and ramp rate conservatively when a bulb goes unavailable."""
         self.last_sent = None
         self.last_channel = ""
-        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.2))
+        self.was_unavailable = True
+        self.aimd_rate_hz = min(self.aimd_rate_hz, max(self.min_rate_hz, 1.0))
 
     def percentiles_ms(self) -> tuple[float, float, float, float]:
         if not self.latency_samples_ms:
@@ -261,28 +302,39 @@ class MatterHyperScheduler:
         get_state_fn: GetStateFn,
         *,
         budget_cmd_per_sec: float = 28.0,
-        circuit_breaker_sec: float = 45.0,
+        circuit_breaker_sec: float = 60.0,
         max_consecutive_errors: int = 2,
         call_timeout_sec: float = 5.0,
         default_fast_ttl_sec: float = 0.35,
         default_slow_ttl_sec: float = 1.5,
-        max_bulb_rate_hz: float = 2.5,
+        max_bulb_rate_hz: float = 1.6,
         post_ack_gap_sec: float | None = None,
         error_backoff_sec: float | None = None,
         timeout_trips_breaker: bool = True,
+        recovery_warmup_sec: float = 15.0,
+        min_global_spacing_sec: float | None = None,
         is_native_batched_fn: Callable[[str], bool] | None = None,
         guard: PhotosensitiveGuard | None = None,
     ) -> None:
         self._entity_ids = list(dict.fromkeys(entity_ids))
         self._call_light = call_light_fn
         self._get_state = get_state_fn
-        self._bucket = GlobalTokenBucket(rate_per_sec=budget_cmd_per_sec)
+        self._max_bulb_rate_hz = max(1.0, float(max_bulb_rate_hz))
+        default_spacing = 0.035 if self._max_bulb_rate_hz <= 4.0 else 0.0
+        self._min_global_spacing_sec = (
+            max(0.0, float(min_global_spacing_sec))
+            if min_global_spacing_sec is not None
+            else default_spacing
+        )
+        self._bucket = GlobalTokenBucket(
+            rate_per_sec=budget_cmd_per_sec,
+            min_spacing_sec=self._min_global_spacing_sec,
+        )
         self._circuit_breaker_sec = max(0.5, float(circuit_breaker_sec))
         self._max_errors = max(1, int(max_consecutive_errors))
         self._call_timeout_sec = max(0.02, float(call_timeout_sec))
         self._fast_ttl_sec = max(0.05, float(default_fast_ttl_sec))
         self._slow_ttl_sec = max(0.2, float(default_slow_ttl_sec))
-        self._max_bulb_rate_hz = max(1.0, float(max_bulb_rate_hz))
         self._post_ack_gap_sec = post_ack_gap_sec
         self._error_backoff_sec = (
             max(0.0, float(error_backoff_sec))
@@ -290,10 +342,11 @@ class MatterHyperScheduler:
             else min(8.0, max(0.05, self._circuit_breaker_sec * 0.2))
         )
         self._timeout_trips_breaker = bool(timeout_trips_breaker)
+        self._recovery_warmup_sec = max(0.0, float(recovery_warmup_sec))
         self._is_native_batched = is_native_batched_fn
         self._guard = guard if guard is not None else PhotosensitiveGuard(enabled=False)
 
-        init_rate = min(self._max_bulb_rate_hz, 2.0 if self._max_bulb_rate_hz <= 6.0 else self._max_bulb_rate_hz)
+        init_rate = min(self._max_bulb_rate_hz, 1.25 if self._max_bulb_rate_hz <= 4.0 else self._max_bulb_rate_hz)
         self._mailboxes: dict[str, _LatestMailbox] = {
             eid: _LatestMailbox() for eid in self._entity_ids
         }
@@ -331,6 +384,26 @@ class MatterHyperScheduler:
 
     def set_budget(self, cmd_per_sec: float) -> None:
         self._bucket.set_rate(cmd_per_sec)
+        self._refresh_effective_radio_cap()
+
+    def _refresh_effective_radio_cap(self) -> None:
+        """Bound aggregate Matter bridge rate to what currently online bulbs can safely digest."""
+        if self._max_bulb_rate_hz > 4.0:
+            self._bucket.set_effective_cap(self._bucket.rate_per_sec)
+            return
+        now = time.monotonic()
+        healthy_online = sum(
+            1 for st in self._stats.values()
+            if st.available and not st.is_circuit_open(now) and not st.is_warming_up(now)
+        )
+        safe_cap = max(4.0, float(max(1, healthy_online)) * self._max_bulb_rate_hz * 1.15)
+        self._bucket.set_effective_cap(safe_cap)
+
+    def update_entity_order(self, ordered_entity_ids: list[str]) -> None:
+        """Update display/telemetry order for already-configured entities without restarting workers."""
+        valid = [eid for eid in dict.fromkeys(ordered_entity_ids) if eid in self._stats]
+        missing = [eid for eid in self._entity_ids if eid not in valid]
+        self._entity_ids = valid + missing
 
     def update_room_hz(self, hz: float) -> None:
         """Record choreography calculation tick rate (distinct from actual Matter TX rate)."""
@@ -341,8 +414,18 @@ class MatterHyperScheduler:
         cap = inspect_light_capability(entity_id, state_obj)
         st = self._stats.get(entity_id)
         if st is not None:
+            now = time.monotonic()
             st.preferred_mode = cap.preferred_mode
-            st.available = cap.available
+            if not cap.available:
+                st.available = False
+                st.reset_for_recovery()
+            else:
+                if st.was_unavailable and self._recovery_warmup_sec > 0.0:
+                    # Give freshly rebooted/reconnected Matter bulbs time to finish interview & subscriptions.
+                    st.warmup_until = max(st.warmup_until, now + self._recovery_warmup_sec)
+                st.was_unavailable = False
+                st.available = True
+            self._refresh_effective_radio_cap()
         return cap
 
     def get_lead_time_sec(self, entity_id: str) -> float:
@@ -380,6 +463,10 @@ class MatterHyperScheduler:
         troubled = 0
         for st in self._stats.values():
             if not st.available:
+                continue
+            # Ignore long-term switched-off bulbs (e.g. bathroom wall switch off, >=5 errors in 240..300s sleep)
+            # so they never degrade the rest of the house.
+            if st.consecutive_errors >= 5 and st.is_circuit_open(now):
                 continue
             total_online += 1
             samples.extend(st.latency_samples_ms)
@@ -508,12 +595,15 @@ class MatterHyperScheduler:
                 trace.record("queue_unavailable", frame=trace_frame)
             return False
         st = self._stats[entity_id]
-        if st.is_circuit_open(now):
+        t = time.monotonic() if now is None else float(now)
+        if st.is_circuit_open(t):
             if trace is not None:
                 trace.record("circuit_open", frame=trace_frame)
             return False
-
-        t = time.monotonic() if now is None else float(now)
+        if st.is_warming_up(t):
+            if trace is not None:
+                trace.record("recovery_warmup", frame=trace_frame)
+            return False
         ttl = (
             max(0.05, float(max_age_sec))
             if max_age_sec is not None
@@ -559,7 +649,7 @@ class MatterHyperScheduler:
                     if mb.clear():
                         st.dropped_stale_generation += 1
                     continue
-                if st.is_circuit_open(now):
+                if st.is_circuit_open(now) or st.is_warming_up(now):
                     mb.pop_latest()
                     continue
                 if peeked.generation != self._generation or peeked.session_id != self._session_id:
@@ -580,7 +670,11 @@ class MatterHyperScheduler:
                 if not self.get_capability(entity_id).available:
                     if peeked.trace is not None:
                         peeked.trace.record("bulb_unavailable", frame=peeked.trace_frame)
-                    st.reset_for_recovery()
+                    mb.clear()
+                    continue
+                if st.is_warming_up(time.monotonic()):
+                    if peeked.trace is not None:
+                        peeked.trace.record("recovery_warmup", frame=peeked.trace_frame)
                     mb.clear()
                     continue
 
@@ -597,7 +691,7 @@ class MatterHyperScheduler:
                     st.dropped_stale_generation += 1
                     self._bucket.refund()
                     continue
-                if st.is_circuit_open(now):
+                if st.is_circuit_open(now) or st.is_warming_up(now):
                     self._bucket.refund()
                     continue
                 if cmd.generation != self._generation or cmd.session_id != self._session_id:
@@ -776,10 +870,13 @@ class MatterHyperScheduler:
             await self.async_pause_and_drain()
 
             last_probe_at: dict[str, float] = {}
+            probe_sem = asyncio.Semaphore(2)
+            min_probe_gap = 0.45 if self._max_bulb_rate_hz <= 4.0 else 0.0
 
             async def _bounded_call(eid: str, payload: dict[str, Any]) -> float:
-                if self._guard.enabled and eid in last_probe_at:
-                    await asyncio.sleep(max(0.0, last_probe_at[eid] + 0.4 - time.monotonic()))
+                gap = max(0.4 if self._guard.enabled else 0.0, min_probe_gap)
+                if gap > 0.0 and eid in last_probe_at:
+                    await asyncio.sleep(max(0.0, last_probe_at[eid] + gap - time.monotonic()))
                 await self._bucket.acquire(1.0)
                 if generation != self._generation or (should_abort_fn and should_abort_fn()):
                     raise asyncio.CancelledError
@@ -799,79 +896,71 @@ class MatterHyperScheduler:
                         self._inflight.pop(eid, None)
 
             async def _probe_one(eid: str) -> None:
-                if should_abort_fn and should_abort_fn():
-                    return
-                cap = self.get_capability(eid)
-                if not cap.available or cap.is_onoff_only:
-                    return
-                st = self._stats[eid]
-                try:
-                    baseline: dict[str, Any] = {"entity_id": eid, "brightness_pct": 75, "transition": 0}
-                    if cap.preferred_mode == "hs":
-                        baseline["hs_color"] = [200.0, 90.0]
-                    elif cap.preferred_mode == "rgb":
-                        baseline["rgb_color"] = [40, 180, 255]
-                    elif cap.preferred_mode == "xy":
-                        baseline["xy_color"] = [0.18, 0.25]
-                    elif cap.preferred_mode == "color_temp":
-                        baseline["color_temp_kelvin"] = max(cap.min_kelvin, min(cap.max_kelvin, 4000))
+                async with probe_sem:
+                    if should_abort_fn and should_abort_fn():
+                        return
+                    cap = self.get_capability(eid)
+                    if not cap.available or cap.is_onoff_only:
+                        return
+                    st = self._stats[eid]
+                    try:
+                        # Single-cluster brightness baseline (never dual-cluster double-tap on Tapo).
+                        await _bounded_call(eid, {"entity_id": eid, "brightness_pct": 75, "transition": 0})
 
-                    await _bounded_call(eid, baseline)
+                        level_samples: list[float] = []
+                        for target_b in (88, 72):
+                            if should_abort_fn and should_abort_fn():
+                                return
+                            dt_sec = await _bounded_call(
+                                eid,
+                                {"entity_id": eid, "brightness_pct": target_b, "transition": 0},
+                            )
+                            level_samples.append(dt_sec * 1000.0)
+                            st.record_ack(dt_sec, time.monotonic())
+                        st.level_call_ms = round(sum(level_samples) / len(level_samples), 1)
 
-                    level_samples: list[float] = []
-                    for target_b in (88, 72):
-                        if should_abort_fn and should_abort_fn():
-                            return
-                        dt_sec = await _bounded_call(
-                            eid,
-                            {"entity_id": eid, "brightness_pct": target_b, "transition": 0},
-                        )
-                        level_samples.append(dt_sec * 1000.0)
-                        st.record_ack(dt_sec, time.monotonic())
-                    st.level_call_ms = round(sum(level_samples) / len(level_samples), 1)
+                        color_samples: list[float] = []
+                        color_payloads: list[dict[str, Any]] = []
+                        if cap.preferred_mode == "hs":
+                            color_payloads = [
+                                {"entity_id": eid, "hs_color": [320.0, 95.0], "transition": 0},
+                                {"entity_id": eid, "hs_color": [185.0, 95.0], "transition": 0},
+                            ]
+                        elif cap.preferred_mode == "rgb":
+                            color_payloads = [
+                                {"entity_id": eid, "rgb_color": [255, 30, 140], "transition": 0},
+                                {"entity_id": eid, "rgb_color": [0, 220, 255], "transition": 0},
+                            ]
+                        elif cap.preferred_mode == "xy":
+                            color_payloads = [
+                                {"entity_id": eid, "xy_color": [0.55, 0.25], "transition": 0},
+                                {"entity_id": eid, "xy_color": [0.17, 0.28], "transition": 0},
+                            ]
+                        elif cap.preferred_mode == "color_temp":
+                            color_payloads = [
+                                {"entity_id": eid, "color_temp_kelvin": max(cap.min_kelvin, min(cap.max_kelvin, 3000)), "transition": 0},
+                                {"entity_id": eid, "color_temp_kelvin": max(cap.min_kelvin, min(cap.max_kelvin, 5200)), "transition": 0},
+                            ]
 
-                    color_samples: list[float] = []
-                    color_payloads: list[dict[str, Any]] = []
-                    if cap.preferred_mode == "hs":
-                        color_payloads = [
-                            {"entity_id": eid, "hs_color": [320.0, 95.0], "transition": 0},
-                            {"entity_id": eid, "hs_color": [185.0, 95.0], "transition": 0},
-                        ]
-                    elif cap.preferred_mode == "rgb":
-                        color_payloads = [
-                            {"entity_id": eid, "rgb_color": [255, 30, 140], "transition": 0},
-                            {"entity_id": eid, "rgb_color": [0, 220, 255], "transition": 0},
-                        ]
-                    elif cap.preferred_mode == "xy":
-                        color_payloads = [
-                            {"entity_id": eid, "xy_color": [0.55, 0.25], "transition": 0},
-                            {"entity_id": eid, "xy_color": [0.17, 0.28], "transition": 0},
-                        ]
-                    elif cap.preferred_mode == "color_temp":
-                        color_payloads = [
-                            {"entity_id": eid, "color_temp_kelvin": max(cap.min_kelvin, min(cap.max_kelvin, 3000)), "transition": 0},
-                            {"entity_id": eid, "color_temp_kelvin": max(cap.min_kelvin, min(cap.max_kelvin, 5200)), "transition": 0},
-                        ]
+                        for cp in color_payloads:
+                            if should_abort_fn and should_abort_fn():
+                                return
+                            dt_sec = await _bounded_call(eid, cp)
+                            color_samples.append(dt_sec * 1000.0)
+                            st.record_ack(dt_sec, time.monotonic())
 
-                    for cp in color_payloads:
-                        if should_abort_fn and should_abort_fn():
-                            return
-                        dt_sec = await _bounded_call(eid, cp)
-                        color_samples.append(dt_sec * 1000.0)
-                        st.record_ack(dt_sec, time.monotonic())
+                        if color_samples:
+                            st.color_call_ms = round(sum(color_samples) / len(color_samples), 1)
 
-                    if color_samples:
-                        st.color_call_ms = round(sum(color_samples) / len(color_samples), 1)
-
-                    st.consecutive_errors = 0
-                    st.circuit_open_until = 0.0
-                    st.last_sent = None
-                except Exception as exc:
-                    _LOGGER.debug("Calibration skipped for %s: %s", eid, exc)
+                        st.consecutive_errors = 0
+                        st.circuit_open_until = 0.0
+                        st.last_sent = None
+                    except Exception as exc:
+                        _LOGGER.debug("Calibration skipped for %s: %s", eid, exc)
 
             await asyncio.wait_for(
                 asyncio.gather(*(_probe_one(eid) for eid in self._entity_ids), return_exceptions=True),
-                timeout=4.5,
+                timeout=12.0,
             )
             return self.get_telemetry()
         finally:
@@ -918,7 +1007,8 @@ class MatterHyperScheduler:
         guard_stats = self._guard.get_stats()
 
         bulbs = []
-        for st in self._stats.values():
+        for eid in self._entity_ids:
+            st = self._stats[eid]
             bp50, bp95, bp99, bjit = st.percentiles_ms()
             bulbs.append({
                 "entity_id": st.entity_id,
@@ -938,6 +1028,7 @@ class MatterHyperScheduler:
                 "dropped_stale_generation": st.dropped_stale_generation,
                 "dropped": st.dropped_superseded + st.dropped_expired + st.dropped_stale_generation,
                 "circuit_open": st.is_circuit_open(now),
+                "warming_up": st.is_warming_up(now),
                 # Legacy aliases preserved for backwards compatibility
                 "rtt_ms": bp50,
                 "level_ms": st.level_call_ms,
@@ -967,6 +1058,7 @@ class MatterHyperScheduler:
             "generation": self._generation,
             "session_id": self._session_id,
             "budget_cmd_s": round(self._bucket.rate_per_sec, 1),
+            "effective_budget_cmd_s": round(self._bucket.effective_rate_per_sec, 1),
             "bulbs": bulbs,
             # Legacy compatibility keys (clearly mapped to honest HA metrics)
             "avg_rtt_ms": p50_ms,

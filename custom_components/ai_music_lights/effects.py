@@ -224,6 +224,9 @@ def compute_choreography_tick(
     lead_times: dict[str, float] | None = None,
     clock_snap: ClockSnapshot | None = None,
     room_ids: dict[str, str] | None = None,
+    spatial_mode: str = "ha_areas",
+    light_groups: dict[str, str] | None = None,
+    group_order: list[str] | None = None,
 ) -> tuple[list[LightTarget], float, float]:
     """Compute per-bulb targets and optimal next sleep interval via LumenRender."""
     from .lumen_render import render_musical_scene
@@ -242,12 +245,15 @@ def compute_choreography_tick(
         min_bulb_interval=min_bulb_interval,
         lead_times=lead_times,
         room_ids=room_ids,
+        spatial_mode=spatial_mode,
+        light_groups=light_groups,
+        group_order=group_order,
     )
-    contrast = max(0.0, min(1.5, contrast_pct / 100.0))
+    contrast = max(0.0, min(2.0, contrast_pct / 100.0))
     if contrast == 1.0 or (audio is not None and audio.is_silent):
         return targets, interval, hz
     ceiling = max(10, min(100, round(intensity_pct)))
-    midpoint = ceiling / 2
+    midpoint = ceiling / 2.0
     return [
         replace(target, brightness_pct=max(1, min(ceiling, round(
             midpoint + (target.brightness_pct - midpoint) * contrast

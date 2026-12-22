@@ -6,6 +6,7 @@
         "description": "Configure your Matter lights, media sources, optional security alert preemption entities, and zero-cloud choreography engine.",
         "data": {
           "light_entities": "Matter Light Entities",
+          "spatial_mode": "Spatial Mode (ordered = wave / uniform = all identical / groups = custom groups / ha_areas = HA areas)",
           "media_entities": "Media Players & Sensors",
           "preempt_entities": "Security Alert Preemption Entities (optional)",
           "matter_budget": "Global Matter Bridge Budget (cmd/s)",
@@ -39,6 +40,8 @@
         "title": "LumenForge Options",
         "data": {
           "light_entities": "Matter Light Entities",
+          "spatial_mode": "Spatial Mode (ordered = wave / uniform = all identical / groups = custom groups / ha_areas = HA areas)",
+          "configure_light_layout": "Configure light numbering, wave order, and custom groups (Step 2)",
           "media_entities": "Media Players & Sensors",
           "preempt_entities": "Security Alert Preemption Entities (optional)",
           "matter_budget": "Global Matter Bridge Budget (cmd/s)",
@@ -55,6 +58,13 @@
           "perf_profile": "Performance Profile (eco / balanced / quality / adaptive)",
           "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
           "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
+        }
+      },
+      "light_layout": {
+        "title": "Light Numbering, Wave Order & Groups",
+        "description": "Assign a sequence number (1, 2, 3...) for wave choreography and give lights the same group name so they animate in lockstep.",
+        "data": {
+          "group_order_text": "Group wave order (comma-separated group names, optional)"
         }
       }
     },

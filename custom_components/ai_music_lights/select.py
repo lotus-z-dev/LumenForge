@@ -9,7 +9,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for_entry
-from .const import DOMAIN, PALETTE_OPTIONS, PERF_PROFILES, SHOW_EFFECTS, SIGNAL_STATE_UPDATE
+from .const import DOMAIN, PALETTE_OPTIONS, PERF_PROFILES, SHOW_EFFECTS, SIGNAL_STATE_UPDATE, SPATIAL_MODES
 
 
 async def async_setup_entry(
@@ -22,6 +22,7 @@ async def async_setup_entry(
     async_add_entities([
         AiMusicLightsEffectSelect(runtime, entry.entry_id),
         AiMusicLightsPaletteSelect(runtime, entry.entry_id),
+        AiMusicLightsSpatialModeSelect(runtime, entry.entry_id),
         AiMusicLightsPerfProfileSelect(runtime, entry.entry_id),
     ])
 
@@ -78,6 +79,23 @@ class AiMusicLightsPaletteSelect(_BaseSelect):
     async def async_select_option(self, option: str) -> None:
         await async_require_control_admin(self.hass, self._context)
         self._runtime.set_palette_name(option)
+
+
+class AiMusicLightsSpatialModeSelect(_BaseSelect):
+    """Spatial choreography distribution selector (ordered / uniform / groups / ha_areas)."""
+
+    _attr_name = "Spatial Mode"
+    _attr_unique_id = "ai_music_lights_spatial_mode_select"
+    _attr_icon = "mdi:wave"
+    _attr_options = list(SPATIAL_MODES)
+
+    @property
+    def current_option(self) -> str:
+        return self._runtime.spatial_mode
+
+    async def async_select_option(self, option: str) -> None:
+        await async_require_control_admin(self.hass, self._context)
+        self._runtime.set_spatial_mode(option)
 
 
 class AiMusicLightsPerfProfileSelect(_BaseSelect):

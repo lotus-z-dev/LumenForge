@@ -1,35 +1,34 @@
-# LumenForge — Handoff (`CONTEXTE.md`, 2026-12-21)
+# LumenForge — Handoff (`CONTEXTE.md`, 2026-12-22)
 
-Full history archived at `IA-DATA/.contexte-archives/ha-ai-lights/CONTEXTE_2026-12-21.md`. No secrets here.
+Full history archived at `IA-DATA/.contexte-archives/ha-ai-lights/CONTEXTE_2026-12-21.md`. Zero secrets.
 
-- **Repo:** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`), branch `main`, working version `3.5.2` (uncommitted local fix over `v3.5.1` `a39e8d5`).
-- **Rollback tag & archive (`0600` on `crostini-brya`):** `backup/v2.0.0-pre-nextgen` (`1c5ede1`), `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`). Checkpoints `phase1..phase10`, `v3.0.0..v3.2.0` preserved in Git.
+## 1. Repo & Rollback
 
-## Root causes proven on live `nixcenter` + `matter-js` (`v3.5.0` & `v3.5.1`, 2026-12-21)
+- **Repo:** `~/IA-DATA/ha-ai-lights` (`git@github.com:lotus-z-dev/LumenForge.git`), branch `main`, version `3.6.0`.
+- **Rollback (`0600` on `crostini-brya`):** tag `backup/v2.0.0-pre-nextgen` (`1c5ede1`), archive `~/IA-DATA/staging/lumenforge-backup-v2.0.0-1c5ede1.tar.gz` (SHA-256 `ef8ad3dc4211b740ccab4d8eeb153616cf3d8b7c3f0f5556b7b91a3a3aa3da8d`). Checkpoints `phase1..10`, `v3.0.0..v3.5.2` in Git.
+- **Untracked local diagnostics (DO NOT commit):** `diag-matter-node107.sh`, `diag-lumenforge-logs.sh`.
 
-- **Round 1 (`v3.5.0` -> `v3.5.1` `a39e8d5`):** Tapo fw `1.3.0` bulbs watchdog-rebooted (`uptime_s = 17..51 s`) when `matter_budget = 15` concentrated onto 3 surviving bulbs (`71` invokes in `19 s` on node `110`) with no per-bulb cap (`25 Hz`), `1.2 s / 2.5 s` timeouts vs `38.3 s` MRP retries, and `15 s` breaker.
-- **Round 2 (`v3.5.1` live `matterjs-server` logs -> `v3.5.2`):**
-  - Tapo fw `1.3.0` bulbs omit `BasicInformation.MaxPathsPerInvoke` (`0/40/21`, defaults to `1`); every 300 s `batched_device_commands` with 2 commands failed with `ServerError.invalidArguments`, tripping the 45 s breaker and forcing Universal Mode fallback.
-  - In Universal Mode, HA sent `colorControl` then `3–6 ms` later `levelControl` (or `onOff.on`), colliding with Tapo subscription `DataReport` ACKs (`Subscription lost`, `Node @1:6c availability changed to false`).
-  - `5 s` timeout + `8 s` backoff (`13 s`) still fired inside `matterjs-server`'s `38.8 s` MRP window (`WARN Duplicate command detected` on `@1:6b`).
-  - Legacy node `105` (`@1:69`) fails every 5 min with `[channel-status-response] (Failure (1) / NoSharedTrustRoots (1))` — orphaned commissioning needing removal/re-pairing in HA Matter.
+## 2. Matter / Tapo Stability (Empirical Root Causes & `v3.6.0` Fixes)
 
-## Current code state (`v3.5.2`, local PASS — deploy pending)
+- **Live audit (`v3.5.2` on `nixcenter`, 2026-12-21/22):** HA `2026.12.2` + `matterjs-server` `1.6.1` (`matter.js/0.18.1`, Schema `15`, Wi-Fi `Matterine`), 8 active Tapo `Smart Multicolor Bulb` fw `1.3.0` (`MaxPathsPerInvoke=1`, `LevelControl` fmap `3`, `ColorControl` fmap `25`) + 1 disabled orphaned node `105` (`NoSharedTrustRoots`).
+  - All 5 non-bathroom bulbs (`106`, `107`, `108`, `110`, `124`) went `available=False` with `uptime_s=11..12 s` / `reboots=6..167` (`98` HA breaker logs).
+  - **4 proven root causes fixed in `v3.6.0`:**
+    1. **Switched-off bathroom bulbs killed shared WS:** 3 per-node `TimeoutError`s disconnected `MatterNativeBridge` for the whole house (`matter_native.py` no longer disconnects WS on per-node timeouts).
+    2. **5-min Native/Universal thrash (`Operation aborted` on node `124`):** `MaxPathsPerInvoke=1` nodes stay on Matter Native across `TimeoutError` / transient `Operation aborted` (rested by `60 s..300 s` per-bulb breaker, never bounced to Universal).
+    3. **Wakeup/reconfigure double-tap bypass:** `single_cluster_only` is now strictly enforced even on `waking_up=True` (startup/recovery/effect change), plus dark-trough color pre-staging (`<= 10%`) and spaced single-cluster calibration.
+    4. **MCU & 2.4 GHz radio saturation (`matter_budget = 30`):** tightened Tapo envelope to `1.6 Hz` max (`1.25 Hz` start), `300 ms` post-ACK gap (subscription `DataReport` + `StatusResponse`), early baseline-relative AIMD (`220 ms` or `2.2x` baseline), `60 s` breaker, `15 s` post-reconnection warmup (`unavailable -> available`), `35 ms` global spacing, burst `1.8`, and dynamic `effective_budget_cmd_s` radio cap.
 
-- **Matter `MaxPathsPerInvoke=1` & zero double-tap hardening (`v3.5.2`):**
-  - `matter_native.py`: parses `0/40/21` (`MaxPathsPerInvoke`, default `1`), gates `batched_device_commands` via `supports_batching_for(entity_id)`, sends single native `device_command`s for `MaxPathsPerInvoke=1` bulbs (with `250 ms` gap on 2-cmd wake-up), and auto-downgrades `MaxPathsPerInvoke` rejections without tripping the 45 s breaker.
-  - `capabilities.py` & `scheduler.py`: `single_cluster_only` fair alternating interleaving (`brightness` <-> `color`, 1 cluster per paced tick on steady-state `MaxPathsPerInvoke=1` / Universal bulbs — eliminates 100% of `3–6 ms` double-taps), `timeout_trips_breaker=True` (immediate `45 s` breaker on 1st `TimeoutError`, eliminating `Duplicate command`), per-bulb ceiling `2.5 Hz` (start `2.0 Hz`, `150 ms` post-ACK gap, `320 ms/op` AIMD congestion threshold).
-  - `__init__.py`: wires `supports_batching_for(eid)` into scheduler and `HardwareProfileRegistry`, keeps `LumenAdaptiveGovernor` live scaling and `v3.5.1` token-bucket burst/debit protections intact.
-- **Local verification (`PASS`):** `75/75` Python `unittest`, `6/6` JS `node --test`, `node --check` (3 JS files), `git diff --check`. Live hardware validation of `v3.5.2`: `UNKNOWN`.
-- **Untracked local helper (DO NOT commit to public repo):** `crostini-brya:~/IA-DATA/ha-ai-lights/diag-matter-node107.sh`.
+## 3. Spatial Layout, Groups & High-Punch Effects (`v3.6.0`)
 
-## Live `nixcenter` Matter baseline (read-only audit)
+- **Spatial modes (`select.ai_music_lights_spatial_mode` + service + LumenStudio):** `ordered` (`#1..#N` sequential waves), `uniform` (all lights identical), `groups` (lockstep per custom group, waves across `group_order`), and `ha_areas` (legacy HA areas).
+- **Numbering, reordering & groups:** persisted in `entry.options` (`light_order`, `light_groups`, `group_order`) via both LumenStudio's new `Order & Groups` tab (admin-only WS `ai_music_lights/set_light_layout`, live apply without WS reload) and HA OptionsFlow Step 2 (`light_layout`). Strict configured-entity allowlist; stripped from anonymized diagnostics.
+- **High-punch dimmer effects:** added `wave_cascade` ("Domino Wave") and `contrast_surge` ("Contrast Surge"); deepened dimmer troughs (`1%–4%`) and widened `Effect Contrast` to `0–200%` across fast and spatial effects (`22` show effects total).
 
-- HA `2026.12.2` (rootless Podman), `matterjs-server` `1.6.1` (`matter.js/0.18.1`, Schema `15`, Wi-Fi `Matterine`, Thread off).
-- Tapo `Smart Multicolor Bulb` fw `1.3.0`: `MaxPathsPerInvoke=1`, `LevelControl` FeatureMap `3`, `ColorControl` FeatureMap `25` (HS/XY/CT, no `EnhancedHue`), `Groups`/`GroupKeyManagement` Yes, `ScenesManagement`/`Groupcast` No.
+## 4. Verification & Pending Actions
 
-## Next steps
-
-1. Commit `v3.5.2` (code + tests + `CONTEXTE.md`, excluding `diag-matter-node107.sh`), push `main`, and deploy via `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` + `Ctrl+Shift+R`.
-2. Verify live `matterjs-server` logs: zero `batched_device_commands` errors, zero `3–6 ms` double-taps, zero `Duplicate command`, zero `Subscription lost`.
-3. Clean up orphaned node `105` (`NoSharedTrustRoots`) in HA Matter / LumenForge options.
+- **Offline verification (`PASS`):** `80/80` Python `unittest`, `6/6` JS `node --test`, `node --check` (3 JS files), `git diff --check`.
+- **Live target (`UNKNOWN` — next steps):**
+  1. Push `main` and deploy `v3.6.0` from `crostini-brya` via `~/IA-DATA/ha-ai-lights/deploy-to-nixcenter.sh` + browser `Ctrl+Shift+R`.
+  2. Power-cycle the 5 wedged non-bathroom Tapo bulbs (`106`, `107`, `108`, `110`, `124`) at the wall switch/breaker so fw `1.3.0` rejoins `matterjs-server`.
+  3. Set preferred light order `#1..#N` and groups in LumenStudio (`Ordre & Groupes`) or HA Settings -> Configure, test `Vague Domino` / `Choc Contraste` / `Toutes pareilles`, and verify zero timeouts/reboots in `home-assistant.log`.
+  4. Remove orphaned node `105` (`NoSharedTrustRoots`) in HA Matter.

@@ -484,6 +484,10 @@ class MatterRejectedError(RuntimeError):
         self.is_batch_unsupported = (
             "maxpathsperinvoke" in raw_low or "at most 1 per invoke" in raw_low
         )
+        self.is_transient_node_error = any(
+            marker in raw_low
+            for marker in ("operation aborted", "peer-ack-missing", "channel is closed", "timed out")
+        )
         safe_details = raw_clean[:100].strip()
         if any(word in raw_low for word in ("token", "secret", "password", "key", "auth")):
             safe_details = ""
@@ -522,6 +526,7 @@ class MatterNativeBridge:
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._consecutive_timeouts = 0
+        self.node_timeouts_count = 0
         self._reconnect_backoff_sec = 15.0
         self._reconnect_not_before = 0.0
 
@@ -812,6 +817,17 @@ class MatterNativeBridge:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                if msg.get("event") == "node_updated":
+                    data = msg.get("data")
+                    if isinstance(data, dict) and data.get("node_id") is not None and "available" in data:
+                        try:
+                            upd_nid = int(data["node_id"])
+                            upd_avail = bool(data["available"])
+                            for eid, tgt in list(self._targets.items()):
+                                if tgt.node_id == upd_nid and tgt.available != upd_avail:
+                                    self._targets[eid] = replace(tgt, available=upd_avail)
+                        except (TypeError, ValueError):
+                            pass
                 mid = msg.get("message_id")
                 if isinstance(mid, str):
                     fut = self._pending.get(mid)
@@ -854,11 +870,10 @@ class MatterNativeBridge:
             try:
                 msg = await asyncio.wait_for(fut, timeout=max(0.0, deadline - time.monotonic()))
             except asyncio.TimeoutError:
+                # Never tear down the shared WS connection because individual bulbs
+                # (e.g. switched-off bathroom lights) failed to ACK over UDP/Wi-Fi.
                 self._consecutive_timeouts += 1
-                if self._consecutive_timeouts >= 3 and writer is self._writer:
-                    self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
-                    self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
-                    await self.async_disconnect(expected_writer=writer)
+                self.node_timeouts_count += 1
                 raise
 
             self._consecutive_timeouts = 0
@@ -911,7 +926,14 @@ class MatterNativeBridge:
                 raise asyncio.TimeoutError
             try:
                 msg = await self._async_rpc(payload, timeout_sec=remaining)
-            except (TimeoutError, ConnectionError):
+            except TimeoutError:
+                # For MaxPathsPerInvoke=1 nodes (e.g. Tapo fw 1.3.0), keep Matter Native
+                # active and let the per-bulb circuit breaker rest the node instead of
+                # bouncing it into HA Universal Mode (which hits the same matter-js server).
+                if target.max_paths_per_invoke >= 2:
+                    self._native_retry_after[entity_id] = time.monotonic() + 300.0
+                raise
+            except ConnectionError:
                 self._native_retry_after[entity_id] = time.monotonic() + 300.0
                 raise
             if "error_code" in msg:
@@ -919,9 +941,9 @@ class MatterNativeBridge:
                 if err.is_batch_unsupported:
                     # Permanently downgrade this node to single invokes without banning native mode.
                     self.downgrade_batching(entity_id)
-                else:
-                    # Let subsequent cues use Home Assistant. This invoke may
-                    # have reached the lamp, so never replay it on another path.
+                elif not (err.is_transient_node_error and target.max_paths_per_invoke <= 1):
+                    # Let subsequent cues use Home Assistant on schema/command errors,
+                    # without thrashing transient node aborts into a 5-minute fallback loop.
                     self._native_retry_after[entity_id] = time.monotonic() + 300.0
                 raise err
             result = msg.get("result")
@@ -985,6 +1007,7 @@ class MatterNativeBridge:
             "single_invokes_sent": self.single_invokes_sent,
             "batch_packets_saved": self.batch_packets_saved,
             "fallback_to_universal_count": self.fallback_to_universal_count,
+            "node_timeouts_count": self.node_timeouts_count,
             "pongs_sent": self.pongs_sent,
             "disconnect_count": self.disconnect_count,
         }

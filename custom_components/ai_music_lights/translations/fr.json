@@ -6,6 +6,7 @@
         "description": "Configurez vos lumières Matter, sources média, entités de préemption sécurité et le moteur local zéro cloud.",
         "data": {
           "light_entities": "Lumières Matter",
+          "spatial_mode": "Mode spatial (ordered = vague / uniform = toutes pareilles / groups = groupes / ha_areas = pièces HA)",
           "media_entities": "Lecteurs média et capteurs",
           "preempt_entities": "Entités de préemption alerte sécurité (optionnel)",
           "matter_budget": "Budget global Matter (cmd/s)",
@@ -39,6 +40,8 @@
         "title": "Options LumenForge",
         "data": {
           "light_entities": "Lumières Matter",
+          "spatial_mode": "Mode spatial (ordered = vague / uniform = toutes pareilles / groups = groupes / ha_areas = pièces HA)",
+          "configure_light_layout": "Configurer la numérotation, l'ordre des vagues et les groupes de lumières (étape 2)",
           "media_entities": "Lecteurs média et capteurs",
           "preempt_entities": "Entités de préemption alerte sécurité (optionnel)",
           "matter_budget": "Budget global Matter (cmd/s)",
@@ -55,6 +58,13 @@
           "perf_profile": "Profil de performance (eco / balanced / quality / adaptive)",
           "transport_mode": "Mode de transport Matter (auto / universal / matter_native / research)",
           "matter_ws_url": "URL WebSocket optionnelle du serveur Matter local (ws://...)"
+        }
+      },
+      "light_layout": {
+        "title": "Numérotation, ordre des vagues et groupes de lumières",
+        "description": "Numérotez vos lumières (1, 2, 3...) pour l'ordre des vagues et assignez un nom de groupe identique aux ampoules qui doivent changer ensemble.",
+        "data": {
+          "group_order_text": "Ordre des groupes pour les vagues (noms séparés par virgules, optionnel)"
         }
       }
     },

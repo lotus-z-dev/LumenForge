@@ -330,6 +330,42 @@ def ws_export_diagnostics(
     connection.send_result(msg["id"], runtime.get_anonymized_diagnostics())
 
 
+_ws_async_response = getattr(websocket_api, "async_response", lambda fn: fn)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_light_layout",
+        vol.Optional("light_order"): [str],
+        vol.Optional("light_groups"): {str: str},
+        vol.Optional("group_order"): [str],
+        vol.Optional("spatial_mode"): str,
+    }
+)
+@_ws_async_response
+async def ws_set_light_layout(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Update and persist light numbering/order, custom groups, and spatial mode (admin only)."""
+    runtime = hass.data.get(DOMAIN, {}).get("runtime")
+    if runtime is None:
+        connection.send_error(msg["id"], "not_ready", "AI Music Lights runtime not active")
+        return
+    try:
+        layout = await runtime.async_update_light_layout(
+            light_order=msg.get("light_order"),
+            light_groups=msg.get("light_groups"),
+            group_order=msg.get("group_order"),
+            spatial_mode=msg.get("spatial_mode"),
+        )
+        connection.send_result(msg["id"], layout)
+    except ValueError as exc:
+        connection.send_error(msg["id"], "invalid_layout", str(exc))
+
+
 def async_register_ws_commands(hass: HomeAssistant) -> None:
     """Register WebSocket commands once per Home Assistant instance."""
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -338,4 +374,5 @@ def async_register_ws_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_audio_frame)
     websocket_api.async_register_command(hass, ws_telemetry)
     websocket_api.async_register_command(hass, ws_export_diagnostics)
+    websocket_api.async_register_command(hass, ws_set_light_layout)
     domain_data["ws_registered"] = True

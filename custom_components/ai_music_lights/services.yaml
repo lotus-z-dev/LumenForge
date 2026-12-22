@@ -25,6 +25,8 @@ set_effect:
         select:
           options:
             - ai_director
+            - wave_cascade
+            - contrast_surge
             - hyper_strobe
             - spatial_strobe
             - police_laser
@@ -44,6 +46,21 @@ set_effect:
             - respiratory_pacer
             - theta_ganzfeld
             - cinema_ambient
+
+set_spatial_mode:
+  name: Set AI Music Lights Spatial Mode
+  description: Switch light distribution between configured wave order, uniform (all identical), custom groups, or HA areas.
+  fields:
+    spatial_mode:
+      name: Spatial Mode
+      required: true
+      selector:
+        select:
+          options:
+            - ordered
+            - uniform
+            - groups
+            - ha_areas
 
 trace_effect:
   name: Trace a lighting effect

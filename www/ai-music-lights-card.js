@@ -9,10 +9,12 @@
  * - Keyboard navigation (tablist), dark mode, EN/FR i18n, and prefers-reduced-motion support.
  */
 
-const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.5.2";
+const WORKLET_URL = "/local/lumen-dsp-worklet.js?v=3.6.0";
 
 const EFFECTS = [
   { id: "ai_director", label: "Auto", label_fr: "Auto" },
+  { id: "wave_cascade", label: "Domino Wave", label_fr: "Vague Domino" },
+  { id: "contrast_surge", label: "Contrast Surge", label_fr: "Choc Contraste" },
   { id: "hyper_strobe", label: "Hyper Strobe", label_fr: "Hyper Stroboscope" },
   { id: "spatial_strobe", label: "Spatial Strobe", label_fr: "Stroboscope Spatial" },
   { id: "police_laser", label: "Laser Double-Flash", label_fr: "Laser Club (Double Flash)" },
@@ -32,6 +34,13 @@ const EFFECTS = [
   { id: "respiratory_pacer", label: "Cardiac Coherence 0.1Hz", label_fr: "Cohérence cardiaque 0.1 Hz" },
   { id: "theta_ganzfeld", label: "Theta Optical Beat", label_fr: "Ondes Thêta (Battement)" },
   { id: "cinema_ambient", label: "Cinema", label_fr: "Cinéma" },
+];
+
+const SPATIAL_MODES = [
+  { id: "ordered", label: "Order / Wave", label_fr: "Ordre / Vague" },
+  { id: "uniform", label: "All Identical", label_fr: "Toutes pareilles" },
+  { id: "groups", label: "Light Groups", label_fr: "Groupes" },
+  { id: "ha_areas", label: "HA Areas", label_fr: "Pièces HA" },
 ];
 
 const PALETTES = [
@@ -55,9 +64,18 @@ const I18N = {
     title: "LumenStudio — LumenForge",
     subtitle_idle: "Ready and idle (zero wasted packets)",
     tab_simple: "Effects",
+    tab_layout: "Order & Groups",
     tab_advanced: "Advanced",
     tab_lab: "Laboratory",
     tab_wizard: "Setup Wizard",
+    sec_spatial: "Spatial Mode (Wave / Uniform / Groups)",
+    sec_layout_order: "Numbered Light Order & Custom Groups",
+    layout_hint: "Use ▲/▼ to number lights (#1 -> #N) for wave choreography. Give lights the same Group name (e.g. Salon, Cuisine) so they change together in Groups mode.",
+    sec_group_order: "Group Wave Order",
+    btn_save_layout: "Save Order & Groups",
+    btn_reload_layout: "Reload",
+    layout_saved: "Order and groups saved live!",
+    group_placeholder: "Group (optional)",
     btn_start: "Enable LumenForge",
     btn_stop_show: "Stop LumenForge",
     btn_show: "Live Show",
@@ -92,9 +110,18 @@ const I18N = {
     title: "LumenStudio — LumenForge",
     subtitle_idle: "Prêt au repos (zéro trafic inutile)",
     tab_simple: "Effets",
+    tab_layout: "Ordre & Groupes",
     tab_advanced: "Avancé",
     tab_lab: "Laboratoire",
     tab_wizard: "Assistant",
+    sec_spatial: "Mode Spatial (Vague / Pareilles / Groupes)",
+    sec_layout_order: "Numérotation, Ordre des Vagues et Groupes",
+    layout_hint: "Utilisez ▲/▼ pour numéroter vos lumières (#1 -> #N) pour les effets de vague. Donnez le même nom de groupe (ex. Salon, Cuisine) aux ampoules qui doivent changer ensemble.",
+    sec_group_order: "Ordre des Groupes (Vague)",
+    btn_save_layout: "Enregistrer l'ordre et les groupes",
+    btn_reload_layout: "Recharger",
+    layout_saved: "Ordre et groupes enregistrés en direct !",
+    group_placeholder: "Groupe (optionnel)",
     btn_start: "Activer LumenForge",
     btn_stop_show: "Arrêter LumenForge",
     btn_show: "Spectacle Live",
@@ -229,6 +256,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
     calibrate_button: overrides.calibrate_button || null,
     effect_select: overrides.effect_select || null,
     palette_select: overrides.palette_select || null,
+    spatial_mode_select: overrides.spatial_mode_select || null,
     perf_profile_select: overrides.perf_profile_select || null,
     intensity_number: overrides.intensity_number || null,
     contrast_number: overrides.contrast_number || null,
@@ -262,6 +290,7 @@ export function discoverLumenForgeEntities(states, overrides = {}) {
     } else if (low.startsWith("select.")) {
       if (low.includes("effect")) resolved.effect_select = resolved.effect_select || eid;
       else if (low.includes("palette")) resolved.palette_select = resolved.palette_select || eid;
+      else if (low.includes("spatial")) resolved.spatial_mode_select = resolved.spatial_mode_select || eid;
       else if (low.includes("profile") || low.includes("perf")) {
         resolved.perf_profile_select = resolved.perf_profile_select || eid;
       }
@@ -300,6 +329,9 @@ export class AiMusicLightsCard extends BaseElement {
     this._wizardIdx = 0;
     this._lang = typeof navigator !== "undefined" && String(navigator.language || "").startsWith("fr") ? "fr" : "en";
     this._lastTelemetry = null;
+    this._layoutDraft = null;
+    this._layoutDirty = false;
+    this._layoutStatus = "";
 
     // Local Web Audio DSP state
     this._audioCtx = null;
@@ -409,6 +441,7 @@ export class AiMusicLightsCard extends BaseElement {
       btn.setAttribute("aria-selected", sel ? "true" : "false");
     }
     if (tier === "wizard") this._renderWizard();
+    if (tier === "layout") this._renderLayoutEditor();
   }
 
   _renderWizard() {
@@ -438,11 +471,18 @@ export class AiMusicLightsCard extends BaseElement {
     this._els.btnMicAudio.textContent = tr.btn_mic_audio;
     this._els.btnStopAudio.textContent = tr.btn_stop_audio;
     this._els.tierTabs.simple.textContent = tr.tab_simple;
+    this._els.tierTabs.layout.textContent = tr.tab_layout;
     this._els.tierTabs.advanced.textContent = tr.tab_advanced;
     this._els.tierTabs.lab.textContent = tr.tab_lab;
     this._els.tierTabs.wizard.textContent = tr.tab_wizard;
     this._els.lblMood.textContent = tr.sec_mood;
     this._els.lblPalette.textContent = tr.sec_palette;
+    this._els.lblSpatial.textContent = tr.sec_spatial;
+    this._els.lblLayoutOrder.textContent = tr.sec_layout_order;
+    this._els.layoutHint.textContent = tr.layout_hint;
+    this._els.lblGroupOrder.textContent = tr.sec_group_order;
+    this._els.btnSaveLayout.textContent = tr.btn_save_layout;
+    this._els.btnReloadLayout.textContent = tr.btn_reload_layout;
     this._els.lblAnimation.textContent = tr.sec_animation;
     for (const [slider, label] of [
       [this._els.slIntensity, tr.effect_brightness],
@@ -468,7 +508,12 @@ export class AiMusicLightsCard extends BaseElement {
       const b = this._els.effectBtns[eff.id];
       if (b) b.textContent = this._lang === "fr" ? eff.label_fr : eff.label;
     }
+    for (const sm of SPATIAL_MODES) {
+      const b = this._els.spatialBtns[sm.id];
+      if (b) b.textContent = this._lang === "fr" ? sm.label_fr : sm.label;
+    }
     this._renderWizard();
+    if (this._activeTier === "layout") this._renderLayoutEditor();
   }
 
   _buildDom() {
@@ -521,6 +566,18 @@ export class AiMusicLightsCard extends BaseElement {
       canvas { width: 100%; height: 54px; border-radius: 10px; background: rgba(0,0,0,0.28); display: block; margin-bottom: 10px; }
       .sec-lbl { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.72; margin: 8px 0 6px; }
       .card-box { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
+      .layout-row { display: grid; grid-template-columns: 36px 14px 1fr 122px 66px; align-items: center; gap: 6px; padding: 6px 4px; border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 0.81rem; }
+      .layout-row:last-child { border-bottom: none; }
+      .pos-badge { display: inline-flex; align-items: center; justify-content: center; background: rgba(56,189,248,0.18); color: #7dd3fc; border-radius: 6px; padding: 2px 6px; font-weight: 700; font-size: 0.76rem; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+      .dot.ok { background: #22c55e; }
+      .dot.warn { background: #f59e0b; }
+      .dot.off { background: #64748b; }
+      .grp-input { width: 100%; box-sizing: border-box; background: rgba(255,255,255,0.07); color: inherit; border: 1px solid rgba(255,255,255,0.18); border-radius: 7px; padding: 4px 7px; font-size: 0.78rem; }
+      .mini-btns { display: flex; gap: 4px; }
+      .mini-btn { padding: 3px 7px; font-size: 0.74rem; border-radius: 6px; }
+      .grp-chip { display: inline-flex; align-items: center; gap: 5px; background: rgba(168,85,247,0.18); border: 1px solid rgba(168,85,247,0.45); border-radius: 999px; padding: 4px 9px; font-size: 0.77rem; font-weight: 600; }
+      .banner.ok { display: block; background: rgba(34, 197, 94, 0.16); border: 1px solid #22c55e; color: #bbf7d0; }
       .wiz-title { font-weight: 700; font-size: 0.92rem; margin-bottom: 4px; }
       pre.telem { margin: 0; font-size: 0.72rem; line-height: 1.35; white-space: pre-wrap; max-height: 220px; overflow: auto; opacity: 0.9; }
       @media (prefers-reduced-motion: reduce) {
@@ -564,6 +621,7 @@ export class AiMusicLightsCard extends BaseElement {
     tabRow.setAttribute("role", "tablist");
     const tierOrder = [
       ["simple", tr.tab_simple],
+      ["layout", tr.tab_layout],
       ["advanced", tr.tab_advanced],
       ["lab", tr.tab_lab],
       ["wizard", tr.tab_wizard],
@@ -646,15 +704,66 @@ export class AiMusicLightsCard extends BaseElement {
     }
     pSimple.appendChild(palRow);
 
+    this._els.lblSpatial = this._el("div", "sec-lbl", tr.sec_spatial);
+    pSimple.appendChild(this._els.lblSpatial);
+    const spRow = this._el("div", "row");
+    this._els.spatialBtns = {};
+    for (const sm of SPATIAL_MODES) {
+      const b = this._el("button", "", this._lang === "fr" ? sm.label_fr : sm.label);
+      b.addEventListener("click", () => {
+        if (this._entities.spatial_mode_select) {
+          this._callEntityService("select", "select_option", this._entities.spatial_mode_select, "Spatial Mode", { option: sm.id });
+        } else if (this._hass) {
+          this._hass.callService("ai_music_lights", "set_spatial_mode", { spatial_mode: sm.id }).catch(() => {});
+        }
+      });
+      this._els.spatialBtns[sm.id] = b;
+      spRow.appendChild(b);
+    }
+    pSimple.appendChild(spRow);
+
     this._els.lblAnimation = this._el("div", "sec-lbl", tr.sec_animation);
     pSimple.appendChild(this._els.lblAnimation);
     const sSliders = this._el("div", "sliders");
     this._els.slIntensity = this._makeSlider(sSliders, tr.effect_brightness, 10, 100, 5, "%", () => this._entities.intensity_number, "Brightness");
     this._els.slSpeed = this._makeSlider(sSliders, tr.effect_speed, 0.5, 2.5, 0.1, "x", () => this._entities.speed_number, "Speed");
-    this._els.slContrast = this._makeSlider(sSliders, tr.effect_contrast, 0, 150, 5, "%", () => this._entities.contrast_number, "Brightness Contrast");
+    this._els.slContrast = this._makeSlider(sSliders, tr.effect_contrast, 0, 200, 5, "%", () => this._entities.contrast_number, "Brightness Contrast");
     this._els.slContrast.input.disabled = true;
     pSimple.appendChild(sSliders);
     card.appendChild(pSimple);
+
+    // Order & Groups Panel
+    const pLayout = this._el("div", "");
+    pLayout.hidden = true;
+    this._els.lblLayoutOrder = this._el("div", "sec-lbl", tr.sec_layout_order);
+    this._els.layoutHint = this._el("div", "sub", tr.layout_hint);
+    this._els.layoutHint.style.marginBottom = "8px";
+    this._els.layoutListBox = this._el("div", "card-box");
+    this._els.lblGroupOrder = this._el("div", "sec-lbl", tr.sec_group_order);
+    this._els.groupOrderRow = this._el("div", "row");
+    this._els.layoutStatusBanner = this._el("div", "banner", "");
+    const layoutBtns = this._el("div", "row");
+    this._els.btnSaveLayout = this._el("button", "active", tr.btn_save_layout);
+    this._els.btnSaveLayout.addEventListener("click", () => this._saveLayoutDraft());
+    this._els.btnReloadLayout = this._el("button", "", tr.btn_reload_layout);
+    this._els.btnReloadLayout.addEventListener("click", () => {
+      this._layoutDirty = false;
+      this._layoutDraft = null;
+      this._layoutStatus = "";
+      this._syncLayoutDraftFromTelemetry();
+      this._renderLayoutEditor();
+    });
+    layoutBtns.append(this._els.btnSaveLayout, this._els.btnReloadLayout);
+    pLayout.append(
+      this._els.lblLayoutOrder,
+      this._els.layoutHint,
+      this._els.layoutListBox,
+      this._els.lblGroupOrder,
+      this._els.groupOrderRow,
+      this._els.layoutStatusBanner,
+      layoutBtns
+    );
+    card.appendChild(pLayout);
 
     // Tier 2: Advanced Panel
     const pAdv = this._el("div", "");
@@ -741,7 +850,7 @@ export class AiMusicLightsCard extends BaseElement {
     pWiz.append(this._els.lblWizard, wizBox, wizNav);
     card.appendChild(pWiz);
 
-    this._els.panels = { simple: pSimple, advanced: pAdv, lab: pLab, wizard: pWiz };
+    this._els.panels = { simple: pSimple, layout: pLayout, advanced: pAdv, lab: pLab, wizard: pWiz };
     this._renderWizard();
     root.appendChild(card);
   }
@@ -881,6 +990,11 @@ export class AiMusicLightsCard extends BaseElement {
     const pal = this._entities.palette_select ? s[this._entities.palette_select]?.state : null;
     for (const [id, btn] of Object.entries(this._els.paletteBtns)) btn.classList.toggle("active", id === pal);
 
+    const sp = this._entities.spatial_mode_select
+      ? s[this._entities.spatial_mode_select]?.state
+      : this._lastTelemetry?.spatial_mode || null;
+    for (const [id, btn] of Object.entries(this._els.spatialBtns || {})) btn.classList.toggle("active", id === sp);
+
     const prof = this._entities.perf_profile_select ? s[this._entities.perf_profile_select]?.state : null;
     for (const [id, btn] of Object.entries(this._els.profileBtns)) btn.classList.toggle("active", id === prof);
 
@@ -931,12 +1045,20 @@ export class AiMusicLightsCard extends BaseElement {
           const tr = getLocalizedStrings(this._lang);
           const rooms = t.ha_room_count === undefined ? "" :
             `${tr.rooms} ${t.ha_room_count} | ${tr.unassigned_lights} ${t.unassigned_light_count} | `;
+          const safeCap = t.effective_budget_cmd_s !== undefined ? ` | Safe cap: ${t.effective_budget_cmd_s} cmd/s` : "";
           this._els.roomPreview.textContent =
-            `${rooms}Lights: ${t.online_lights ?? 0}/${t.total_lights ?? 0} | Transport: ${t.matter_native?.mode_active || "universal"} | Suppress: ${t.render_optimizer?.suppression_pct ?? 0}%`;
+            `${rooms}Lights: ${t.online_lights ?? 0}/${t.total_lights ?? 0} | Mode: ${t.spatial_mode || "ordered"} | Transport: ${t.matter_native?.mode_active || "universal"}${safeCap} | Suppress: ${t.render_optimizer?.suppression_pct ?? 0}%`;
+          if (!this._layoutDirty) {
+            this._syncLayoutDraftFromTelemetry();
+            if (this._activeTier === "layout") this._renderLayoutEditor();
+          }
           if (this._activeTier === "lab") {
             this._els.labPre.textContent = JSON.stringify(
               {
                 effect: t.effect,
+                spatial_mode: t.spatial_mode,
+                budget_cmd_s: t.budget_cmd_s,
+                effective_budget_cmd_s: t.effective_budget_cmd_s,
                 bpm: t.bpm,
                 clock: t.clock,
                 render_optimizer: t.render_optimizer,
@@ -959,6 +1081,183 @@ export class AiMusicLightsCard extends BaseElement {
         this._telemetryPending = false;
       }
     }, 1500);
+  }
+
+  _syncLayoutDraftFromTelemetry() {
+    const layout = this._lastTelemetry?.light_layout;
+    if (!layout || !Array.isArray(layout.lights)) return;
+    this._layoutDraft = {
+      lights: layout.lights.map((item) => ({
+        entity_id: String(item.entity_id || ""),
+        name: String(item.name || item.entity_id || ""),
+        group: String(item.group || ""),
+        available: Boolean(item.available),
+        circuit_open: Boolean(item.circuit_open),
+        warming_up: Boolean(item.warming_up),
+      })),
+      group_order: Array.isArray(layout.group_order) ? [...layout.group_order] : [],
+    };
+  }
+
+  _recomputeDraftGroupOrder() {
+    if (!this._layoutDraft) return;
+    const active = [];
+    for (const item of this._layoutDraft.lights) {
+      const g = String(item.group || "").trim();
+      if (g && !active.includes(g)) active.push(g);
+    }
+    const nextOrder = this._layoutDraft.group_order.filter((g) => active.includes(g));
+    for (const g of active) {
+      if (!nextOrder.includes(g)) nextOrder.push(g);
+    }
+    this._layoutDraft.group_order = nextOrder;
+  }
+
+  _renderLayoutEditor() {
+    if (!this._built || !this._els.layoutListBox) return;
+    const tr = getLocalizedStrings(this._lang);
+    const box = this._els.layoutListBox;
+    while (box.firstChild) box.removeChild(box.firstChild);
+
+    if (!this._layoutDraft) this._syncLayoutDraftFromTelemetry();
+    const draft = this._layoutDraft;
+    if (!draft || draft.lights.length === 0) {
+      box.appendChild(this._el("div", "sub", "Waiting for light list from Home Assistant..."));
+      return;
+    }
+
+    draft.lights.forEach((item, idx) => {
+      const row = this._el("div", "layout-row");
+      const badge = this._el("span", "pos-badge", `#${idx + 1}`);
+      const dotClass = !item.available ? "dot off" : (item.circuit_open || item.warming_up ? "dot warn" : "dot ok");
+      const dot = this._el("span", dotClass);
+      dot.title = !item.available ? "Offline" : item.warming_up ? "Warmup (15s)" : item.circuit_open ? "Circuit breaker" : "Online";
+      const nameLbl = this._el("span", "", item.name);
+      nameLbl.style.overflow = "hidden";
+      nameLbl.style.textOverflow = "ellipsis";
+      nameLbl.style.whiteSpace = "nowrap";
+      nameLbl.title = item.entity_id;
+
+      const grpInput = document.createElement("input");
+      grpInput.type = "text";
+      grpInput.className = "grp-input";
+      grpInput.maxLength = 32;
+      grpInput.placeholder = tr.group_placeholder;
+      grpInput.value = item.group || "";
+      grpInput.setAttribute("aria-label", `${item.name} group`);
+      grpInput.addEventListener("input", () => {
+        item.group = grpInput.value;
+        this._layoutDirty = true;
+        this._recomputeDraftGroupOrder();
+        this._renderGroupOrderChips();
+      });
+
+      const moveBox = this._el("div", "mini-btns");
+      const upBtn = this._el("button", "mini-btn", "▲");
+      upBtn.disabled = idx === 0;
+      upBtn.setAttribute("aria-label", `Move ${item.name} up`);
+      upBtn.addEventListener("click", () => {
+        if (idx <= 0) return;
+        const tmp = draft.lights[idx - 1];
+        draft.lights[idx - 1] = draft.lights[idx];
+        draft.lights[idx] = tmp;
+        this._layoutDirty = true;
+        this._renderLayoutEditor();
+      });
+      const dnBtn = this._el("button", "mini-btn", "▼");
+      dnBtn.disabled = idx === draft.lights.length - 1;
+      dnBtn.setAttribute("aria-label", `Move ${item.name} down`);
+      dnBtn.addEventListener("click", () => {
+        if (idx >= draft.lights.length - 1) return;
+        const tmp = draft.lights[idx + 1];
+        draft.lights[idx + 1] = draft.lights[idx];
+        draft.lights[idx] = tmp;
+        this._layoutDirty = true;
+        this._renderLayoutEditor();
+      });
+      moveBox.append(upBtn, dnBtn);
+      row.append(badge, dot, nameLbl, grpInput, moveBox);
+      box.appendChild(row);
+    });
+
+    this._recomputeDraftGroupOrder();
+    this._renderGroupOrderChips();
+    if (this._layoutStatus) {
+      this._els.layoutStatusBanner.textContent = this._layoutStatus;
+      this._els.layoutStatusBanner.className = "banner ok";
+    } else {
+      this._els.layoutStatusBanner.textContent = "";
+      this._els.layoutStatusBanner.className = "banner";
+    }
+  }
+
+  _renderGroupOrderChips() {
+    const row = this._els.groupOrderRow;
+    if (!row || !this._layoutDraft) return;
+    while (row.firstChild) row.removeChild(row.firstChild);
+    const groups = this._layoutDraft.group_order || [];
+    if (groups.length === 0) {
+      row.appendChild(this._el("span", "sub", "—"));
+      return;
+    }
+    groups.forEach((grp, idx) => {
+      const chip = this._el("span", "grp-chip");
+      const leftBtn = this._el("button", "mini-btn", "◀");
+      leftBtn.disabled = idx === 0;
+      leftBtn.addEventListener("click", () => {
+        if (idx <= 0) return;
+        const tmp = groups[idx - 1];
+        groups[idx - 1] = groups[idx];
+        groups[idx] = tmp;
+        this._layoutDirty = true;
+        this._renderGroupOrderChips();
+      });
+      const rightBtn = this._el("button", "mini-btn", "▶");
+      rightBtn.disabled = idx === groups.length - 1;
+      rightBtn.addEventListener("click", () => {
+        if (idx >= groups.length - 1) return;
+        const tmp = groups[idx + 1];
+        groups[idx + 1] = groups[idx];
+        groups[idx] = tmp;
+        this._layoutDirty = true;
+        this._renderGroupOrderChips();
+      });
+      const lbl = this._el("span", "", `${idx + 1}. ${grp}`);
+      chip.append(leftBtn, lbl, rightBtn);
+      row.appendChild(chip);
+    });
+  }
+
+  async _saveLayoutDraft() {
+    if (!this._hass?.connection || !this._layoutDraft) {
+      this._setError("Problem: HA WebSocket offline. Cause: connection closed. Fix: reload the dashboard as admin.");
+      return;
+    }
+    const tr = getLocalizedStrings(this._lang);
+    const lightOrder = this._layoutDraft.lights.map((item) => item.entity_id);
+    const lightGroups = {};
+    for (const item of this._layoutDraft.lights) {
+      const g = String(item.group || "").trim();
+      if (g) lightGroups[item.entity_id] = g;
+    }
+    this._recomputeDraftGroupOrder();
+    try {
+      const updated = await this._hass.connection.sendMessagePromise({
+        type: "ai_music_lights/set_light_layout",
+        light_order: lightOrder,
+        light_groups: lightGroups,
+        group_order: this._layoutDraft.group_order,
+      });
+      this._layoutDirty = false;
+      if (this._lastTelemetry) this._lastTelemetry.light_layout = updated;
+      this._syncLayoutDraftFromTelemetry();
+      this._layoutStatus = tr.layout_saved;
+      this._setError("");
+      this._renderLayoutEditor();
+    } catch (err) {
+      const detail = err?.message || String(err || "unknown");
+      this._setError(`Problem: Failed to save layout (${detail}). Cause: admin role or validation error. Fix: sign in as HA admin.`);
+    }
   }
 
   _stopTelemetryPoll() {

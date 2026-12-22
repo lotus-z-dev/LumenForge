@@ -1,5 +1,23 @@
 # Changelog
 
+## `v3.6.0`
+
+- **Bulletproof Tapo/Matter Anti-Overload:**
+  - Isolate per-bulb UDP/Wi-Fi timeouts (such as switched-off wall-switch lights): never disconnect the shared `MatterNativeBridge` WebSocket on per-node timeouts, and never bounce `MaxPathsPerInvoke=1` nodes into a 5-minute Universal Mode fallback loop on `TimeoutError` or `Operation aborted`.
+  - Enforce strict `single_cluster_only` on `MaxPathsPerInvoke=1` / Universal bulbs even on wake-up, recovery, and effect/palette switch (eliminating 100% of 3–6 ms dual-cluster double-taps), with smart pre-staged color updates while dark (`<= 10%`).
+  - Tighten per-bulb Tapo-safe envelope (`1.6 Hz` max / `1.25 Hz` start, `300 ms` post-ACK breathing room for subscription `DataReport` + `StatusResponse`, early baseline-relative AIMD at `220 ms` or `2.2x` baseline, `60 s` circuit breaker, `15 s` post-reconnection warmup after `unavailable -> available`, `35 ms` global inter-dispatch spacing, and automatic effective radio ceiling protecting `matter_budget = 30..80`).
+  - Space calibration probes safely (`single_cluster_only`, max 2 concurrent bulbs, `>= 0.45 s` gap).
+- **Spatial Modes, Numbered Wave Order & Custom Light Groups:**
+  - Add `Spatial Mode` selector (`ordered` / `uniform` / `groups` / `ha_areas`) in Home Assistant, `ai_music_lights.set_spatial_mode`, and LumenStudio quick buttons.
+  - Add live numbering (`#1..#N`), `▲`/`▼` reordering, custom light groups, and `◀`/`▶` group wave order in LumenStudio's new `Order & Groups` tab (persisted via admin-only `ai_music_lights/set_light_layout` without triggering a Matter WS reload) and in HA OptionsFlow Step 2 (`light_layout`).
+- **High-Punch, High-Contrast Dimmer Effects:**
+  - Add `wave_cascade` ("Domino Wave" / "Vague Domino") and `contrast_surge` ("Contrast Surge" / "Choc Contraste").
+  - Deepen dimmer floors (`1%–4%`) and widen the `Effect Contrast` slider to `0–200%` across strobe, drop, relay, tide, cyberpunk, inferno, and counterpoint effects.
+
+## `v3.5.1` – `v3.5.2`
+
+- Respect Matter `BasicInformation.MaxPathsPerInvoke` (`0/40/21`, defaulting to `1`), gate `batched_device_commands`, interleave single-cluster ticks, align circuit breaker beyond `38.8 s` MRP retries, cap per-bulb rate, and wire `LumenAdaptiveGovernor`.
+
 ## `v3.5.0`
 
 - Disable `PhotosensitiveGuard` by default for both new and upgraded entries (available as an opt-in switch under Advanced), and remove hidden strobe throttling and automatic strobe-to-ambient downgrades.

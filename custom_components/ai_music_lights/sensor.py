@@ -58,6 +58,7 @@ class AiMusicLightsStatusSensor(SensorEntity):
         return {
             "effect": snap["effect"],
             "palette": snap["palette"],
+            "spatial_mode": snap.get("spatial_mode", "ordered"),
             "mood": snap["mood"],
             "ai_backend": snap["ai_backend"],
             "audio_source": snap["audio_source"],

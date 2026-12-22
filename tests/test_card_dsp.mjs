@@ -66,6 +66,7 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
     "button.lumenforge_calibrate": { state: "unknown", attributes: {} },
     "select.lumenforge_effect": { state: "spatial_strobe", attributes: {} },
     "select.lumenforge_palette": { state: "aurora", attributes: {} },
+    "select.lumenforge_spatial_mode": { state: "ordered", attributes: {} },
     "number.lumenforge_intensity": { state: "90", attributes: {} },
     "number.lumenforge_effect_contrast": { state: "105", attributes: {} },
     "number.lumenforge_speed": { state: "1.2", attributes: {} },
@@ -85,6 +86,7 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
   assert.equal(found.calibrate_button, "button.lumenforge_calibrate");
   assert.equal(found.effect_select, "select.lumenforge_effect");
   assert.equal(found.palette_select, "select.lumenforge_palette");
+  assert.equal(found.spatial_mode_select, "select.lumenforge_spatial_mode");
   assert.equal(found.intensity_number, "number.lumenforge_intensity");
   assert.equal(found.speed_number, "number.lumenforge_speed");
   assert.equal(found.budget_number, "number.lumenforge_matter_budget");
@@ -100,9 +102,12 @@ test("LumenStudio i18n, 11-step setup wizard, and anonymized export blob", () =>
   const en = getLocalizedStrings("en");
   const fr = getLocalizedStrings("fr");
   assert.equal(en.tab_simple, "Effects");
+  assert.equal(en.tab_layout, "Order & Groups");
   assert.equal(fr.tab_simple, "Effets");
+  assert.equal(fr.tab_layout, "Ordre & Groupes");
   assert.equal(fr.effect_contrast, "Contraste lumineux");
   assert.equal(fr.tab_advanced, "Avancé");
+  assert.ok(fr.btn_save_layout.includes("Enregistrer"));
 
   const stepsEn = buildSetupWizardSteps("en", { lightCount: 8, audioSource: "tab", transportMode: "matter_native" });
   const stepsFr = buildSetupWizardSteps("fr", { lightCount: 8, audioSource: "linux", transportMode: "universal" });

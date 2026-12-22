@@ -110,6 +110,7 @@ def _install_ha_stubs() -> None:
         ha_ws.ActiveConnection = object
         ha_ws.websocket_command = lambda schema: (lambda fn: fn)
         ha_ws.require_admin = lambda fn: fn
+        ha_ws.async_response = lambda fn: fn
         ha_ws.async_register_command = lambda hass, fn: None
         ha_ev.async_track_state_change_event = lambda hass, eids, cb: (lambda: None)
         ha_sel.EntitySelector = lambda cfg=None: cfg
@@ -2528,14 +2529,16 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
             lambda _: FakeState("on", {"supported_color_modes": ["hs"]}),
             budget_cmd_per_sec=15.0,
         )
-        # Circuit breaker (45s) strictly exceeds matterjs-server 38.3s MRP timeout.
-        self.assertEqual(sched._circuit_breaker_sec, 45.0)
+        # Circuit breaker (60s) strictly exceeds matterjs-server 38.8s MRP timeout + recovery margin.
+        self.assertEqual(sched._circuit_breaker_sec, 60.0)
         self.assertEqual(sched._max_errors, 2)
         self.assertEqual(sched._call_timeout_sec, 5.0)
         self.assertEqual(sched._error_backoff_sec, 8.0)
-        self.assertEqual(sched._max_bulb_rate_hz, 2.5)
+        self.assertEqual(sched._max_bulb_rate_hz, 1.6)
+        self.assertEqual(sched._recovery_warmup_sec, 15.0)
+        self.assertAlmostEqual(sched._min_global_spacing_sec, 0.035, places=3)
         self.assertTrue(sched._timeout_trips_breaker)
-        self.assertAlmostEqual(sched._bucket.burst_capacity, 3.0, places=2)
+        self.assertAlmostEqual(sched._bucket.burst_capacity, 1.8, places=2)
 
         bridge = MatterNativeBridge(["light.tapo_1"])
         self.assertEqual(bridge._timeout_sec, 5.0)
@@ -2827,6 +2830,260 @@ class TestV352MaxPathsAndSingleClusterInterleaving(unittest.IsolatedAsyncioTestC
         # Both brightness-only and color-only ticks must appear (fair alternating interleaving).
         self.assertTrue(any("brightness_pct" in p and "hs_color" not in p for p in steady))
         self.assertTrue(any("hs_color" in p and "brightness_pct" not in p for p in steady))
+
+
+class TestV360AntiOverloadOrderingGroupsAndPunch(unittest.IsolatedAsyncioTestCase):
+    async def test_per_bulb_timeouts_and_operation_aborted_never_kill_ws_or_thrash_tapo(self) -> None:
+        from ai_music_lights.matter_native import MatterRejectedError
+
+        bulbs = ["light.bath_1", "light.bath_2", "light.bath_3", "light.living_lamp", "light.entry_lamp"]
+        bridge = MatterNativeBridge(bulbs, ws_url="ws://10.50.41.165:5580/ws", mode="auto", timeout_sec=0.05)
+        bridge.register_targets([
+            MatterNodeTarget(entity_id=eid, node_id=100 + i, max_paths_per_invoke=1)
+            for i, eid in enumerate(bulbs)
+        ])
+        bridge._connected = True
+        bridge._server_schema_version = 15
+        bridge._writer = mock.Mock()
+        bridge._writer.is_closing = lambda: False
+        bridge._reader = mock.Mock()
+
+        # 3 switched-off bathroom bulbs time out via _async_rpc: WS MUST stay connected!
+        with mock.patch.object(bridge, "_send_raw_frame", new_callable=mock.AsyncMock):
+            for bath in ("light.bath_1", "light.bath_2", "light.bath_3"):
+                with self.assertRaises(TimeoutError):
+                    await bridge.async_send_commands(bath, [build_level_command(80, 0.0)])
+        self.assertTrue(bridge._connected)
+        self.assertEqual(bridge.disconnect_count, 0)
+        self.assertGreaterEqual(bridge.node_timeouts_count, 3)
+        # Tapo MaxPathsPerInvoke=1 bulbs stay eligible for Matter Native (breaker rests them, no Universal thrash).
+        self.assertTrue(bridge.is_native_ready_for("light.living_lamp"))
+        self.assertTrue(bridge.is_native_ready_for("light.bath_1"))
+
+        # Transient "Operation aborted" on Tapo MaxPathsPerInvoke=1 trips breaker immediately without 300s Universal ban.
+        with mock.patch.object(
+            bridge, "_async_rpc", new_callable=mock.AsyncMock,
+            return_value={"error_code": 0, "details": "Operation aborted"},
+        ):
+            with self.assertRaises(MatterRejectedError) as ctx:
+                await bridge.async_send_commands("light.entry_lamp", [build_level_command(90, 0.0)])
+        self.assertTrue(ctx.exception.is_transient_node_error)
+        self.assertTrue(ctx.exception.trip_breaker_immediately)
+        self.assertTrue(bridge.is_native_ready_for("light.entry_lamp"))
+
+    def test_single_cluster_never_double_taps_even_on_wakeup_and_prestages_color_while_dark(self) -> None:
+        from ai_music_lights.capabilities import LightCapability, SentLightState, build_service_payload
+
+        cap = LightCapability(
+            entity_id="light.tapo_1", available=True, preferred_mode="hs",
+            min_kelvin=2500, max_kelvin=6500, is_onoff_only=False, supports_color=True, supports_brightness=True,
+        )
+        # Wakeup (prev_state=None): MUST emit ONLY brightness_pct (never both hs_color + brightness_pct)!
+        r0 = build_service_payload(cap, (320.0, 100.0), 100, 0.0, None, is_fast_effect=True, single_cluster_only=True)
+        assert r0 is not None
+        _, p0, st0, _ = r0
+        self.assertIn("brightness_pct", p0)
+        self.assertNotIn("hs_color", p0)
+        self.assertIsNone(st0.color_sig)
+
+        # Next tick with same brightness: sends the pending color cleanly.
+        r1 = build_service_payload(cap, (320.0, 100.0), 100, 0.0, st0, is_fast_effect=True, single_cluster_only=True)
+        assert r1 is not None
+        _, p1, st1, _ = r1
+        self.assertIn("hs_color", p1)
+        self.assertNotIn("brightness_pct", p1)
+
+        # While dark (2% -> 4%) and hue changes: pre-stages color while dark even if prefer_color_next=False!
+        dark_st = SentLightState(("hs", 160, 50), 2, True)
+        r_dark = build_service_payload(
+            cap, (180.0, 100.0), 4, 0.0, dark_st,
+            is_fast_effect=True, single_cluster_only=True, prefer_color_next=False,
+        )
+        assert r_dark is not None
+        _, p_dark, _, _ = r_dark
+        self.assertIn("hs_color", p_dark)
+        self.assertNotIn("brightness_pct", p_dark)
+
+    async def test_recovery_warmup_and_effective_budget_cap_protect_budget_30(self) -> None:
+        states = {f"light.t{i}": FakeState("on", {"supported_color_modes": ["hs"]}) for i in range(5)}
+        calls: list[str] = []
+
+        async def _rec(svc: str, payload: dict) -> None:
+            calls.append(payload["entity_id"])
+
+        sched = MatterHyperScheduler(
+            list(states.keys()), _rec, lambda eid: states.get(eid),
+            budget_cmd_per_sec=30.0, recovery_warmup_sec=15.0,
+        )
+        for eid in states:
+            sched.get_capability(eid)
+        telem = sched.get_telemetry()
+        self.assertEqual(telem["budget_cmd_s"], 30.0)
+        # 5 Tapo bulbs at 1.6 Hz * 1.15 = 9.2 cmd/s safe cap, even though user slider is 30!
+        self.assertLessEqual(telem["effective_budget_cmd_s"], 10.0)
+
+        # Transition t0 unavailable -> available triggers 15s warmup grace period
+        states["light.t0"] = FakeState("unavailable", {"supported_color_modes": ["hs"]})
+        sched.get_capability("light.t0")
+        states["light.t0"] = FakeState("on", {"supported_color_modes": ["hs"]})
+        sched.get_capability("light.t0")
+        self.assertTrue(sched._stats["light.t0"].is_warming_up())
+        self.assertFalse(sched.enqueue_frame("light.t0", (180.0, 100.0), 100, 0.0, is_fast_effect=True))
+        self.assertTrue(sched.enqueue_frame("light.t1", (180.0, 100.0), 100, 0.0, is_fast_effect=True))
+
+    def test_spatial_modes_uniform_ordered_wave_and_custom_groups(self) -> None:
+        lights = ["light.l1", "light.l2", "light.l3", "light.l4", "light.l5"]
+        plan = classify_track_deterministic("Club Anthem", "DJ", "music", lights)
+
+        # 1. Uniform ("Toutes pareilles"): EVERY light has identical color, brightness & transition!
+        for eff in ("wave_cascade", "contrast_surge", "hyper_strobe", "spatial_strobe", "police_laser", "drum_section", "room_relay"):
+            u_targets, _, _ = compute_choreography_tick(
+                lights, eff, "club_neon", plan, None,
+                step_idx=0, elapsed_sec=0.25, intensity_pct=100.0, spatial_mode="uniform",
+            )
+            self.assertEqual(len(u_targets), 5)
+            self.assertEqual(len({(t.hs_color, t.brightness_pct, t.transition_sec) for t in u_targets}), 1, f"Uniform diverged on {eff}")
+
+        # 2. Ordered Wave ("Ordre / Vague"): wave_cascade sweeps strictly #1 -> #2 -> #3 -> #4 -> #5
+        peaks = []
+        for s in range(5):
+            w_targets, _, _ = compute_choreography_tick(
+                lights, "wave_cascade", "cyberpunk", plan, None,
+                step_idx=s, elapsed_sec=s * 0.25 + 0.01, intensity_pct=100.0, spatial_mode="ordered",
+            )
+            self.assertEqual(max(t.brightness_pct for t in w_targets), 100)
+            self.assertEqual(min(t.brightness_pct for t in w_targets), 2)
+            peak_idx = max(range(len(w_targets)), key=lambda idx: w_targets[idx].brightness_pct)
+            peaks.append(peak_idx)
+        self.assertEqual(peaks, [0, 1, 2, 3, 4])
+
+        # 3. Custom Groups ("Groupes"): members of each group stay identical, wave moves G1 -> G2 -> G3!
+        groups = {
+            "light.l1": "Salon", "light.l2": "Salon",
+            "light.l3": "Cuisine", "light.l4": "Cuisine",
+            "light.l5": "Entree",
+        }
+        group_order = ["Entree", "Cuisine", "Salon"]
+        active_group_seq = []
+        for s in range(3):
+            g_targets, _, _ = compute_choreography_tick(
+                lights, "wave_cascade", "club_neon", plan, None,
+                step_idx=s, elapsed_sec=s * 0.25 + 0.01, intensity_pct=100.0,
+                spatial_mode="groups", light_groups=groups, group_order=group_order,
+            )
+            by_eid = {t.entity_id: t for t in g_targets}
+            # Lockstep within Salon and within Cuisine
+            self.assertEqual(by_eid["light.l1"].brightness_pct, by_eid["light.l2"].brightness_pct)
+            self.assertEqual(by_eid["light.l1"].hs_color, by_eid["light.l2"].hs_color)
+            self.assertEqual(by_eid["light.l3"].brightness_pct, by_eid["light.l4"].brightness_pct)
+            self.assertEqual(by_eid["light.l3"].hs_color, by_eid["light.l4"].hs_color)
+            if by_eid["light.l5"].brightness_pct == 100:
+                active_group_seq.append("Entree")
+            elif by_eid["light.l3"].brightness_pct == 100:
+                active_group_seq.append("Cuisine")
+            elif by_eid["light.l1"].brightness_pct == 100:
+                active_group_seq.append("Salon")
+        self.assertEqual(active_group_seq, ["Entree", "Cuisine", "Salon"])
+
+        # 4. Contrast Surge: high 100% <-> 2% contrast & ~180 deg opponent hues
+        cs_targets, _, _ = compute_choreography_tick(
+            lights, "contrast_surge", "optical_opponent", plan, None,
+            step_idx=1, elapsed_sec=0.5, intensity_pct=100.0, spatial_mode="ordered",
+        )
+        self.assertEqual(cs_targets[0].brightness_pct, 2)
+        self.assertEqual(cs_targets[1].brightness_pct, 100)
+        hue_gap = abs((cs_targets[0].hs_color[0] - cs_targets[1].hs_color[0] + 180.0) % 360.0 - 180.0)
+        self.assertGreaterEqual(hue_gap, 140.0)
+
+    async def test_ws_set_light_layout_and_options_flow_validation_and_anonymization(self) -> None:
+        from ai_music_lights.audio_ws import ws_set_light_layout
+        from ai_music_lights.config_flow import AiMusicLightsOptionsFlow
+        from ai_music_lights.select import AiMusicLightsSpatialModeSelect
+
+        hass = FakeHass()
+        lights = ["light.a", "light.b", "light.c"]
+        for i, eid in enumerate(lights):
+            hass.states_map[eid] = FakeState("on", {"supported_color_modes": ["hs"], "friendly_name": f"Lamp {i + 1}"})
+        updated_entries: list[dict] = []
+        hass.config_entries = types.SimpleNamespace(
+            async_update_entry=lambda entry, options=None: updated_entries.append(dict(options or {}))
+        )
+        entry = types.SimpleNamespace(
+            entry_id="layout_test",
+            data={"light_entities": lights, "transport_mode": "universal"},
+            options={},
+        )
+        rt = AiMusicLightsRuntime(hass, entry)
+        hass.data = {"ai_music_lights": {"runtime": rt}}
+
+        sel = AiMusicLightsSpatialModeSelect(rt, "layout_test")
+        self.assertEqual(sel.current_option, "ordered")
+        rt.set_spatial_mode("uniform")
+        self.assertEqual(sel.current_option, "uniform")
+
+        results: list[tuple] = []
+        errors: list[tuple] = []
+        conn = types.SimpleNamespace(
+            user=types.SimpleNamespace(id="admin1", is_admin=True, is_active=True),
+            send_result=lambda mid, res: results.append((mid, res)),
+            send_error=lambda mid, code, msg: errors.append((mid, code, msg)),
+        )
+
+        # Reject unconfigured entity injection!
+        await ws_set_light_layout(hass, conn, {
+            "id": 1, "type": "ai_music_lights/set_light_layout",
+            "light_order": ["light.evil_injected"],
+        })
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][1], "invalid_layout")
+
+        # Valid reorder + custom groups persists without reload disruption
+        await ws_set_light_layout(hass, conn, {
+            "id": 2, "type": "ai_music_lights/set_light_layout",
+            "light_order": ["light.c", "light.a", "light.b"],
+            "light_groups": {"light.c": "Entree", "light.a": "Salon", "light.b": "Salon"},
+            "group_order": ["Entree", "Salon"],
+            "spatial_mode": "groups",
+        })
+        self.assertEqual(len(results), 1)
+        self.assertEqual(rt.light_entities, ["light.c", "light.a", "light.b"])
+        self.assertEqual(rt.light_groups, {"light.c": "Entree", "light.a": "Salon", "light.b": "Salon"})
+        self.assertEqual(rt.group_order, ["Entree", "Salon"])
+        self.assertEqual(rt.spatial_mode, "groups")
+        self.assertEqual(len(updated_entries), 1)
+        self.assertTrue(rt._ignore_next_reload)
+
+        # Anonymized export must never leak personal light names or custom group names
+        anon_str = json.dumps(rt.get_anonymized_diagnostics())
+        self.assertNotIn("light.c", anon_str)
+        self.assertNotIn("Entree", anon_str)
+
+        # OptionsFlow Step 2 numbering & groups
+        flow = AiMusicLightsOptionsFlow()
+        flow.hass = hass
+        flow.config_entry = entry
+        flow.async_show_form = lambda **kw: kw
+        flow.async_create_entry = lambda **kw: kw
+        step2 = await flow.async_step_init({
+            "light_entities": lights,
+            "media_entities": [],
+            "spatial_mode": "ordered",
+            "configure_light_layout": True,
+        })
+        self.assertEqual(step2["step_id"], "light_layout")
+        pos_c_key = next(pk for eid, pk, _ in flow._layout_fields if eid == "light.c")
+        grp_a_key = next(gk for eid, _, gk in flow._layout_fields if eid == "light.a")
+        pos_a_key = next(pk for eid, pk, _ in flow._layout_fields if eid == "light.a")
+        pos_b_key = next(pk for eid, pk, _ in flow._layout_fields if eid == "light.b")
+        done = await flow.async_step_light_layout({
+            pos_c_key: 1,
+            pos_a_key: 2,
+            pos_b_key: 3,
+            grp_a_key: "Salon",
+            "group_order_text": "Salon",
+        })
+        self.assertEqual(done["data"]["light_order"], ["light.c", "light.a", "light.b"])
+        self.assertEqual(done["data"]["light_groups"], {"light.a": "Salon"})
 
 
 if __name__ == "__main__":

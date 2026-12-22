@@ -4,8 +4,8 @@ from __future__ import annotations
 
 DOMAIN = "ai_music_lights"
 BRAND_NAME = "LumenForge"
-VERSION = "3.5.2"
-FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.5.2"
+VERSION = "3.6.0"
+FRONTEND_CARD_URL = "/local/ai-music-lights-card.js?v=3.6.0"
 
 SIGNAL_STATE_UPDATE = "ai_music_lights_state_update"
 SCENE_SNAPSHOT_ID = "ai_music_lights_before_session"
@@ -17,6 +17,8 @@ DEFAULT_PREEMPT_ENTITIES: tuple[str, ...] = ()
 
 SHOW_EFFECTS: tuple[str, ...] = (
     "ai_director",
+    "wave_cascade",
+    "contrast_surge",
     "hyper_strobe",
     "spatial_strobe",
     "police_laser",
@@ -113,6 +115,15 @@ CONF_TRANSPORT_MODE = "transport_mode"
 CONF_MATTER_WS_URL = "matter_ws_url"
 CONF_PERF_PROFILE = "perf_profile"
 CONF_PHOTOSENSITIVE_GUARD = "photosensitive_guard"
+CONF_SPATIAL_MODE = "spatial_mode"
+CONF_LIGHT_ORDER = "light_order"
+CONF_LIGHT_GROUPS = "light_groups"
+CONF_GROUP_ORDER = "group_order"
+
+SPATIAL_MODES: tuple[str, ...] = ("ordered", "uniform", "groups", "ha_areas")
+DEFAULT_SPATIAL_MODE = "ordered"
+MAX_CONTRAST_PCT = 200.0
+DEFAULT_CONTRAST_PCT = 100.0
 
 MIN_SYNC_OFFSET_MS = -250
 MAX_SYNC_OFFSET_MS = 250

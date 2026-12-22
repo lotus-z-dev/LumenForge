@@ -12,6 +12,7 @@ from . import AiMusicLightsRuntime, async_require_control_admin, device_info_for
 from .const import (
     DEFAULT_SYNC_OFFSET_MS,
     DOMAIN,
+    MAX_CONTRAST_PCT,
     MAX_MATTER_BUDGET,
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
@@ -84,7 +85,7 @@ class AiMusicLightsContrastNumber(_BaseNumber):
     _attr_unique_id = "ai_music_lights_effect_contrast"
     _attr_icon = "mdi:contrast-circle"
     _attr_native_min_value = 0.0
-    _attr_native_max_value = 150.0
+    _attr_native_max_value = float(MAX_CONTRAST_PCT)
     _attr_native_step = 5.0
     _attr_native_unit_of_measurement = "%"
 

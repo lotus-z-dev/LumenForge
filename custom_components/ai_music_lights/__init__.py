@@ -28,6 +28,9 @@ from .const import (
     CONF_ALLOW_HARD_BLACKOUT,
     CONF_AUDIO_ALLOWED_USERS,
     CONF_CINEMA_AUTO,
+    CONF_GROUP_ORDER,
+    CONF_LIGHT_GROUPS,
+    CONF_LIGHT_ORDER,
     CONF_LIGHTS,
     CONF_MATTER_BUDGET,
     CONF_MATTER_WS_URL,
@@ -40,9 +43,11 @@ from .const import (
     CONF_PREEMPT_ENTITIES,
     CONF_RESTORE_SCENE,
     CONF_SECURITY_GUARD,
+    CONF_SPATIAL_MODE,
     CONF_SYNC_OFFSET_MS,
     CONF_TRANSPORT_MODE,
     DEFAULT_AUDIO_ALLOWED_USERS,
+    DEFAULT_CONTRAST_PCT,
     DEFAULT_LIGHTS,
     DEFAULT_MATTER_BUDGET,
     DEFAULT_MATTER_WS_URL,
@@ -53,11 +58,13 @@ from .const import (
     DEFAULT_PERF_PROFILE,
     DEFAULT_PHOTOSENSITIVE_GUARD,
     DEFAULT_PREEMPT_ENTITIES,
+    DEFAULT_SPATIAL_MODE,
     DEFAULT_SYNC_OFFSET_MS,
     DEFAULT_TRANSPORT_MODE,
     DOMAIN,
     EFFECTS,
     FRONTEND_CARD_URL,
+    MAX_CONTRAST_PCT,
     MAX_MATTER_BUDGET,
     MAX_SYNC_OFFSET_MS,
     MIN_MATTER_BUDGET,
@@ -65,6 +72,7 @@ from .const import (
     PALETTE_OPTIONS,
     PERF_PROFILES,
     SIGNAL_STATE_UPDATE,
+    SPATIAL_MODES,
     VERSION,
     canonical_effect,
 )
@@ -114,6 +122,64 @@ def _parse_allowed_users(raw: Any) -> set[str]:
     return set()
 
 
+def _clean_group_name(raw: Any) -> str:
+    cleaned = "".join(ch for ch in str(raw or "") if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return cleaned[:32]
+
+
+def normalize_light_order(configured_lights: list[str], raw_order: Any) -> list[str]:
+    """Return configured lights ordered by raw_order, rejecting any unconfigured entity ID."""
+    base = list(dict.fromkeys(str(e).strip() for e in configured_lights if str(e).strip()))
+    allowed = set(base)
+    ordered: list[str] = []
+    if isinstance(raw_order, (list, tuple)):
+        for item in raw_order:
+            eid = str(item or "").strip()
+            if eid in allowed and eid not in ordered:
+                ordered.append(eid)
+    for eid in base:
+        if eid not in ordered:
+            ordered.append(eid)
+    return ordered
+
+
+def normalize_light_groups(configured_lights: list[str], raw_groups: Any) -> dict[str, str]:
+    """Normalize per-light group assignments strictly scoped to configured lights."""
+    allowed = set(configured_lights)
+    out: dict[str, str] = {}
+    if isinstance(raw_groups, dict):
+        for k, v in raw_groups.items():
+            eid = str(k or "").strip()
+            if eid not in allowed:
+                continue
+            grp = _clean_group_name(v)
+            if grp:
+                out[eid] = grp
+    return out
+
+
+def normalize_group_order(
+    ordered_lights: list[str], light_groups: dict[str, str], raw_group_order: Any
+) -> list[str]:
+    """Normalize ordered list of active group names."""
+    active: list[str] = []
+    for eid in ordered_lights:
+        grp = light_groups.get(eid)
+        if grp and grp not in active:
+            active.append(grp)
+    active_set = set(active)
+    ordered: list[str] = []
+    if isinstance(raw_group_order, (list, tuple)):
+        for item in raw_group_order:
+            grp = _clean_group_name(item)
+            if grp in active_set and grp not in ordered:
+                ordered.append(grp)
+    for grp in active:
+        if grp not in ordered:
+            ordered.append(grp)
+    return ordered
+
+
 def device_info_for_entry(entry_id: str) -> DeviceInfo:
     """Return shared Home Assistant DeviceInfo for all LumenForge entities."""
     return DeviceInfo(
@@ -133,7 +199,17 @@ class AiMusicLightsRuntime:
         self.entry = entry
         cfg = {**entry.data, **entry.options}
 
-        self.light_entities: list[str] = list(cfg.get(CONF_LIGHTS) or DEFAULT_LIGHTS)
+        raw_lights = list(cfg.get(CONF_LIGHTS) or DEFAULT_LIGHTS)
+        self.light_entities: list[str] = normalize_light_order(raw_lights, cfg.get(CONF_LIGHT_ORDER))
+        self.light_order: list[str] = list(self.light_entities)
+        self.light_groups: dict[str, str] = normalize_light_groups(self.light_entities, cfg.get(CONF_LIGHT_GROUPS))
+        self.group_order: list[str] = normalize_group_order(
+            self.light_entities, self.light_groups, cfg.get(CONF_GROUP_ORDER)
+        )
+        raw_spatial = str(cfg.get(CONF_SPATIAL_MODE, DEFAULT_SPATIAL_MODE)).strip().lower()
+        self.spatial_mode: str = raw_spatial if raw_spatial in SPATIAL_MODES else DEFAULT_SPATIAL_MODE
+        self._ignore_next_reload = False
+
         self.media_entities: list[str] = list(cfg.get(CONF_MEDIA_ENTITIES) or DEFAULT_MEDIA_ENTITIES)
         self.preempt_entities: list[str] = list(cfg.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES)
         self.allow_hard_blackout = bool(cfg.get(CONF_ALLOW_HARD_BLACKOUT, False))
@@ -147,7 +223,7 @@ class AiMusicLightsRuntime:
         self.effect_mode = "ai_director"
         self.palette_name = "ai_auto"
         self.intensity_pct = 95.0
-        self.contrast_pct = 100.0
+        self.contrast_pct = float(DEFAULT_CONTRAST_PCT)
         self.speed_mult = 1.0
         self.matter_budget = float(
             max(MIN_MATTER_BUDGET, min(MAX_MATTER_BUDGET, int(cfg.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET))))
@@ -309,7 +385,9 @@ class AiMusicLightsRuntime:
             self.force_show,
             self.effect_mode,
             self.palette_name,
+            self.spatial_mode,
             self.intensity_pct,
+            self.contrast_pct,
             self.speed_mult,
             self.matter_budget,
             self.sync_offset_ms,
@@ -691,9 +769,123 @@ class AiMusicLightsRuntime:
         val = float(pct)
         if not math.isfinite(val):
             return
-        self.contrast_pct = max(0.0, min(150.0, val))
+        self.contrast_pct = max(0.0, min(float(MAX_CONTRAST_PCT), val))
         self._wakeup.set()
         self._notify_ui(force=True)
+
+    def set_spatial_mode(self, mode: str) -> None:
+        clean = str(mode or "").strip().lower()
+        if clean in SPATIAL_MODES:
+            self.spatial_mode = clean
+            self.predictor.reset()
+            self.scheduler.flush_for_reconfigure()
+            self._wakeup.set()
+            self._notify_ui(force=True)
+
+    async def async_update_light_layout(
+        self,
+        *,
+        light_order: list[str] | None = None,
+        light_groups: dict[str, str] | None = None,
+        group_order: list[str] | None = None,
+        spatial_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate, apply live, and persist light numbering/order, custom groups, and spatial mode."""
+        allowed = frozenset(self.light_entities)
+        if light_order is not None:
+            if not isinstance(light_order, list):
+                raise ValueError("light_order must be a list of configured entity IDs")
+            for item in light_order:
+                if str(item or "").strip() not in allowed:
+                    raise ValueError(f"Unconfigured light entity in light_order: {item}")
+            new_order = normalize_light_order(self.light_entities, light_order)
+        else:
+            new_order = list(self.light_entities)
+
+        if light_groups is not None:
+            if not isinstance(light_groups, dict):
+                raise ValueError("light_groups must be a mapping of entity_id to group name")
+            for k in light_groups:
+                if str(k or "").strip() not in allowed:
+                    raise ValueError(f"Unconfigured light entity in light_groups: {k}")
+            new_groups = normalize_light_groups(new_order, light_groups)
+            if len(set(new_groups.values())) > 16:
+                raise ValueError("At most 16 distinct light groups are supported")
+        else:
+            new_groups = dict(self.light_groups)
+
+        new_group_order = normalize_group_order(
+            new_order,
+            new_groups,
+            group_order if group_order is not None else self.group_order,
+        )
+
+        new_spatial = self.spatial_mode
+        if spatial_mode is not None:
+            cand = str(spatial_mode or "").strip().lower()
+            if cand not in SPATIAL_MODES:
+                raise ValueError(f"Invalid spatial_mode: {spatial_mode}")
+            new_spatial = cand
+
+        self.light_entities = new_order
+        self.light_order = list(new_order)
+        self.light_groups = new_groups
+        self.group_order = new_group_order
+        self.spatial_mode = new_spatial
+
+        self.scheduler.update_entity_order(self.light_entities)
+        self.director.update_lights(self.light_entities)
+        self.predictor.reset()
+        self.scheduler.flush_for_reconfigure()
+
+        # Persist in ConfigEntry options without triggering a disruptive Matter WS reload.
+        entries_api = getattr(self.hass, "config_entries", None)
+        if entries_api is not None and hasattr(entries_api, "async_update_entry"):
+            merged_options = {
+                **dict(getattr(self.entry, "data", {}) or {}),
+                **dict(getattr(self.entry, "options", {}) or {}),
+                CONF_LIGHTS: list(self.light_entities),
+                CONF_LIGHT_ORDER: list(self.light_order),
+                CONF_LIGHT_GROUPS: dict(self.light_groups),
+                CONF_GROUP_ORDER: list(self.group_order),
+                CONF_SPATIAL_MODE: self.spatial_mode,
+            }
+            self._ignore_next_reload = True
+            try:
+                entries_api.async_update_entry(self.entry, options=merged_options)
+            except Exception:
+                self._ignore_next_reload = False
+                raise
+
+        self._wakeup.set()
+        self._notify_ui(force=True)
+        return self.get_light_layout_snapshot()
+
+    def get_light_layout_snapshot(self) -> dict[str, Any]:
+        """Return ordered, numbered light layout with friendly names, groups, and live health."""
+        sched_bulbs = {b["entity_id"]: b for b in self.scheduler.get_telemetry().get("bulbs", [])}
+        items = []
+        for idx, eid in enumerate(self.light_entities, start=1):
+            st_obj = self.hass.states.get(eid)
+            attrs = getattr(st_obj, "attributes", None) or {}
+            friendly = str(attrs.get("friendly_name") or eid)
+            bs = sched_bulbs.get(eid, {})
+            items.append({
+                "position": idx,
+                "entity_id": eid,
+                "name": friendly[:64],
+                "group": self.light_groups.get(eid, ""),
+                "available": bool(bs.get("available", getattr(st_obj, "state", "unavailable") not in ("unavailable", "unknown"))),
+                "circuit_open": bool(bs.get("circuit_open", False)),
+                "warming_up": bool(bs.get("warming_up", False)),
+            })
+        return {
+            "spatial_mode": self.spatial_mode,
+            "light_order": list(self.light_entities),
+            "light_groups": dict(self.light_groups),
+            "group_order": list(self.group_order),
+            "lights": items,
+        }
 
     def set_speed(self, speed: float) -> None:
         val = float(speed)
@@ -926,6 +1118,9 @@ class AiMusicLightsRuntime:
                     lead_times=lead_times,
                     clock_snap=clock_snap,
                     room_ids=self._room_ids,
+                    spatial_mode=self.spatial_mode,
+                    light_groups=self.light_groups,
+                    group_order=self.group_order,
                 )
                 if adaptive_dec.tick_scale < 1.0:
                     sleep_sec = min(2.0, sleep_sec / max(0.35, adaptive_dec.tick_scale))
@@ -1041,7 +1236,10 @@ class AiMusicLightsRuntime:
             "force_show": self.force_show,
             "effect": self.effect_mode,
             "palette": self.palette_name,
+            "spatial_mode": self.spatial_mode,
+            "light_layout": self.get_light_layout_snapshot(),
             "intensity_pct": self.intensity_pct,
+            "contrast_pct": self.contrast_pct,
             "speed_mult": self.speed_mult,
             "perf_profile": self.perf_profile,
             "sync_offset_ms": self.sync_offset_ms,
@@ -1160,10 +1358,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             rt = await _require_admin_or_system(hass, call)
             await rt.async_discover_matter_targets()
 
+        async def _svc_set_spatial_mode(call: ServiceCall) -> None:
+            rt = await _require_admin_or_system(hass, call)
+            mode = str(call.data.get("spatial_mode", "")).strip().lower()
+            if mode not in SPATIAL_MODES:
+                raise HomeAssistantError(f"Invalid spatial mode: {mode}")
+            rt.set_spatial_mode(mode)
+
         hass.services.async_register(DOMAIN, "enable", _svc_enable)
         hass.services.async_register(DOMAIN, "disable", _svc_disable)
         hass.services.async_register(DOMAIN, "calibrate_lights", _svc_calibrate)
         hass.services.async_register(DOMAIN, "refresh_matter_nodes", _svc_refresh_matter)
+        hass.services.async_register(
+            DOMAIN,
+            "set_spatial_mode",
+            _svc_set_spatial_mode,
+            schema=vol.Schema({vol.Required("spatial_mode"): vol.In(SPATIAL_MODES)}),
+        )
         hass.services.async_register(
             DOMAIN,
             "set_effect",
@@ -1209,6 +1420,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    runtime: AiMusicLightsRuntime | None = hass.data.get(DOMAIN, {}).get("runtime")
+    if runtime is not None and getattr(runtime, "_ignore_next_reload", False):
+        runtime._ignore_next_reload = False
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
