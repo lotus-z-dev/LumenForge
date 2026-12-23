@@ -243,9 +243,10 @@ class AiMusicLightsRuntime:
         if self.perf_profile not in PERF_PROFILES:
             self.perf_profile = DEFAULT_PERF_PROFILE
         self.adaptive = LumenAdaptiveGovernor(profile=self.perf_profile)
+        self._matter_ws_url = str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL) or "").strip()
         self.matter_bridge = MatterNativeBridge(
             self.light_entities,
-            ws_url=str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL)),
+            ws_url=self._matter_ws_url,
             mode=str(cfg.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)),
         )
         self.group_manager = MatterGroupManager(server_supports_groupcast_invoke=False)
@@ -568,7 +569,7 @@ class AiMusicLightsRuntime:
         if self.matter_bridge.mode_requested == "universal":
             return {"status": "skipped_universal_mode", "mapped": 0}
 
-        if not self.matter_bridge.get_telemetry().get("connected"):
+        if not self._matter_ws_url and not self.matter_bridge.get_telemetry().get("connected"):
             auto_url = discover_matter_ws_url_from_hass(self.hass)
             if auto_url:
                 self.matter_bridge.set_ws_url(auto_url)

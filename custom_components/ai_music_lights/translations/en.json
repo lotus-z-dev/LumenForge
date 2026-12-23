@@ -18,17 +18,17 @@
           "sync_offset_ms": "Music Sync Timing (negative = lights earlier, positive = lights later)",
           "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated Home Assistant user IDs)",
           "ollama_enabled": "Enable optional local Ollama AI palette director",
-          "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
+          "ollama_url": "Local Ollama URL (HTTPS required for the container host)",
           "ollama_model": "Preferred Local Ollama Model",
           "perf_profile": "Performance Profile (eco / balanced / quality / adaptive)",
           "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
-          "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
+          "matter_ws_url": "Optional local Matter server URL (WSS required outside loopback)"
         }
       }
     },
     "error": {
-      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host (127.0.0.1, localhost, host.containers.internal).",
-      "invalid_matter_ws_url": "Matter server WebSocket URL must use ws(s):// pointing to a local or private LAN host only."
+      "invalid_local_ollama_url": "Use an allowed port and a loopback address or HTTPS to host.containers.internal.",
+      "invalid_matter_ws_url": "Use WSS to a local or private Matter server. Plain WS is allowed only on loopback."
     },
     "abort": {
       "already_configured": "LumenForge is already configured."
@@ -53,11 +53,11 @@
           "sync_offset_ms": "Music Sync Timing (negative = lights earlier, positive = lights later)",
           "audio_allowed_users": "Non-admin Audio Stream Users (comma-separated Home Assistant user IDs)",
           "ollama_enabled": "Enable optional local Ollama AI palette director",
-          "ollama_url": "Local Ollama URL (loopback/local host + safe port only)",
+          "ollama_url": "Local Ollama URL (HTTPS required for the container host)",
           "ollama_model": "Preferred Local Ollama Model",
           "perf_profile": "Performance Profile (eco / balanced / quality / adaptive)",
           "transport_mode": "Matter Transport Mode (auto / universal / matter_native / research)",
-          "matter_ws_url": "Optional local Matter Server WebSocket URL (ws://...)"
+          "matter_ws_url": "Optional local Matter server URL (WSS required outside loopback)"
         }
       },
       "light_layout": {
@@ -69,8 +69,8 @@
       }
     },
     "error": {
-      "invalid_local_ollama_url": "Ollama URL must target a loopback or local container host.",
-      "invalid_matter_ws_url": "Matter server WebSocket URL must target a local or private LAN host only."
+      "invalid_local_ollama_url": "Use an allowed port and a loopback address or HTTPS to host.containers.internal.",
+      "invalid_matter_ws_url": "Use WSS to a local or private Matter server. Plain WS is allowed only on loopback."
     }
   }
 }

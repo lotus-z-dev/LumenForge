@@ -225,7 +225,7 @@ def parse_matter_node_attributes(
 
 
 def discover_matter_ws_url_from_hass(hass: Any) -> str:
-    """Safely inspect Home Assistant's Matter config entry for a local/private WS URL."""
+    """Find a Home Assistant Matter endpoint that satisfies the transport policy."""
     entries_api = getattr(hass, "config_entries", None)
     if entries_api is None or not hasattr(entries_api, "async_entries"):
         return ""
@@ -243,7 +243,7 @@ def discover_matter_ws_url_from_hass(hass: Any) -> str:
 
 
 def is_safe_matter_server_url(url: str) -> bool:
-    """Validate that a Matter server URL is ws(s):// targeting only local/private hosts."""
+    """Allow local Matter endpoints, with plaintext restricted to loopback."""
     if not isinstance(url, str):
         return False
     raw = url.strip()
@@ -277,15 +277,17 @@ def is_safe_matter_server_url(url: str) -> bool:
         # Never allow link-local cloud metadata (169.254.0.0/16) or public Internet IPs
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
             return False
-        return ip.is_loopback or ip.is_private
+        return ip.is_loopback or (parsed.scheme == "wss" and ip.is_private)
     except ValueError:
+        if parsed.scheme == "ws":
+            return host == "localhost"
         if host in _ALLOWED_LOCAL_NAMES:
             return True
         return any(host.endswith(suf) for suf in _LOCAL_SUFFIXES)
 
 
 async def async_verify_matter_host_resolution(url: str) -> str | None:
-    """Resolve host via DNS and return verified private/loopback IP string, else None (anti-DNS-rebinding)."""
+    """Return a pinned IP only if every resolved address satisfies the transport policy."""
     if not is_safe_matter_server_url(url):
         return None
     parsed = urlparse(url.strip())
@@ -306,7 +308,7 @@ async def async_verify_matter_host_resolution(url: str) -> str | None:
             return None
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
             return None
-        if not (ip.is_loopback or ip.is_private):
+        if not (ip.is_loopback or (parsed.scheme == "wss" and ip.is_private)):
             return None
         if chosen is None:
             chosen = str(ip)
@@ -639,7 +641,7 @@ class MatterNativeBridge:
         return t >= self._reconnect_not_before
 
     async def async_connect(self) -> bool:
-        """Connect over pure-stdlib WS to a DNS-verified local/private matterjs-server URL."""
+        """Connect to a verified Matter endpoint, with TLS required outside loopback."""
         async with self._connect_lock:
             if self._mode_requested == "universal":
                 return False
@@ -661,7 +663,7 @@ class MatterNativeBridge:
         if ws_url != self._ws_url or self._mode_requested == "universal":
             return False
         if not verified_ip:
-            self.last_error = "Matter WS URL missing, invalid, or resolved outside local/private ranges."
+            self.last_error = "Missing or unverified Matter endpoint. Use wss:// outside loopback."
             self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
             self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
             return False

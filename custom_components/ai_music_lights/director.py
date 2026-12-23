@@ -39,7 +39,8 @@ from .effects import (
 
 _LOGGER = logging.getLogger(__name__)
 
-_ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "host.containers.internal"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CONTAINER_HOST = "host.containers.internal"
 # Reject privileged ports and well-known local service ports (HA, Forgejo, SearXNG, MCP, etc.).
 _BLOCKED_LOCAL_PORTS = frozenset({
     22, 25, 53, 80, 443, 3000, 3443, 5432, 6379, 7443, 8000,
@@ -50,7 +51,7 @@ _STRIP_DELIM_RE = re.compile(r"[`\"'<>{}\[\]|\\]")
 
 
 def is_safe_local_ollama_url(url: str) -> bool:
-    """Validate that an Ollama URL strictly targets an allowed local host and safe port."""
+    """Validate the local Ollama endpoint and require TLS outside loopback."""
     if not isinstance(url, str):
         return False
     raw = url.strip()
@@ -69,7 +70,7 @@ def is_safe_local_ollama_url(url: str) -> bool:
     if parsed.path not in ("", "/"):
         return False
     host = (parsed.hostname or "").lower()
-    if host not in _ALLOWED_LOCAL_HOSTS:
+    if host not in _LOOPBACK_HOSTS and (host != _CONTAINER_HOST or parsed.scheme != "https"):
         return False
     try:
         port = parsed.port
@@ -86,6 +87,7 @@ async def _async_verified_endpoint(url: str) -> tuple[str, str, str] | None:
         return None
     parsed = urlparse(url.strip())
     host = (parsed.hostname or "").lower()
+    allow_private = host == _CONTAINER_HOST and parsed.scheme == "https"
     try:
         infos = await asyncio.wait_for(
             asyncio.to_thread(socket.getaddrinfo, host, parsed.port, 0, socket.SOCK_STREAM),
@@ -102,7 +104,7 @@ async def _async_verified_endpoint(url: str) -> tuple[str, str, str] | None:
             return None
         if ip.is_multicast or ip.is_unspecified or ip.is_link_local:
             return None
-        if not (ip.is_loopback or (host == "host.containers.internal" and ip.is_private)):
+        if not (ip.is_loopback or (allow_private and ip.is_private)):
             return None
         addresses.append(str(ip))
     if not addresses:
@@ -187,7 +189,7 @@ class AiLightingDirector:
         self._ollama_url = (
             ollama_url.strip().rstrip("/")
             if is_safe_local_ollama_url(ollama_url)
-            else "http://127.0.0.1:11434"
+            else ""
         )
         self._preferred_model = preferred_model.strip()
         self._entity_ids = list(entity_ids)
@@ -215,7 +217,7 @@ class AiLightingDirector:
 
     async def _async_request_options(self, host_header: str, tls_hostname: str) -> dict[str, Any]:
         options: dict[str, Any] = {"headers": {"Host": host_header}, "allow_redirects": False}
-        if self._ollama_url.startswith("https:"):
+        if urlparse(self._ollama_url).scheme == "https":
             # Keep pooled TLS connections scoped to the director's configured hostname.
             if self._ssl_context is None:
                 self._ssl_context = await asyncio.to_thread(ssl.create_default_context)

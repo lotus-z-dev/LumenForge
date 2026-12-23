@@ -262,6 +262,7 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         ollama_enabled = bool(raw.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
         ollama_url = str(raw.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
         if not is_safe_local_ollama_url(ollama_url):
+            ollama_enabled = False
             ollama_url = DEFAULT_OLLAMA_URL
         raw_lights = list(raw.get(CONF_LIGHTS) or DEFAULT_LIGHTS)
         ordered_lights = _normalize_order_list(raw_lights, raw.get(CONF_LIGHT_ORDER))
