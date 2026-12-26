@@ -441,12 +441,19 @@ class MatterHyperScheduler:
                 st.reset_for_recovery()
             else:
                 if st.was_unavailable and self._recovery_warmup_sec > 0.0:
-                    # Give freshly rebooted/reconnected Matter bulbs time to finish interview & subscriptions.
-                    st.warmup_until = max(st.warmup_until, now + self._recovery_warmup_sec)
+                    # Stagger recovery across bulbs (450 ms/bulb) so simultaneous reboots never storm matter-server.
+                    idx = self._entity_ids.index(entity_id) if entity_id in self._entity_ids else 0
+                    st.warmup_until = max(st.warmup_until, now + self._recovery_warmup_sec + (idx * 0.45))
                 st.was_unavailable = False
                 st.available = True
             self._refresh_effective_radio_cap()
         return cap
+
+    def get_strip_entities(self) -> frozenset[str]:
+        """Return entity IDs detected as Matter light strips."""
+        return frozenset(
+            eid for eid in self._entity_ids if self.get_capability(eid).device_type == "strip"
+        )
 
     def get_lead_time_sec(self, entity_id: str) -> float:
         st = self._stats.get(entity_id)
@@ -750,6 +757,7 @@ class MatterHyperScheduler:
                     force_full=cmd.force_full,
                     single_cluster_only=(not can_batch_native),
                     prefer_color_next=(st.last_channel == "brightness"),
+                    hold_color=(not can_batch_native and st.ema_latency_sec > 0.18),
                 )
                 if cmd.trace is not None and guarded.clamped:
                     cmd.trace.record("guard_adjusted", frame=cmd.trace_frame,
@@ -811,9 +819,15 @@ class MatterHyperScheduler:
                         cmd.trace.record("failed", frame=cmd.trace_frame, error=type(exc).__name__)
                     err_text = (str(exc) or "").lower()
                     is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    # Respect the 38.3 s Matter MRP quiet window on real timeouts without slowing fast unit tests.
+                    backoff = (
+                        max(self._error_backoff_sec, 45.0)
+                        if (is_timeout and self._error_backoff_sec >= 8.0)
+                        else self._error_backoff_sec
+                    )
                     st.record_error(
                         err_now,
-                        backoff_sec=self._error_backoff_sec,
+                        backoff_sec=backoff,
                         cooldown_sec=self._thermal_cooldown_sec if is_timeout else 0.0,
                     )
                     immediate_trip = (

@@ -72,11 +72,17 @@ export class LumenDspEngine {
     numMelBands = 24,
     superfluxLag = 2,
   } = {}) {
-    this.sampleRate = Math.max(8000, Math.round(sampleRate));
-    this.fftSize = 1 << Math.max(8, Math.round(Math.log2(fftSize)));
-    this.hopSize = Math.max(128, Math.min(this.fftSize, Math.round(hopSize)));
-    this.numMelBands = Math.max(8, Math.round(numMelBands));
-    this.superfluxLag = Math.max(1, Math.round(superfluxLag));
+    const safeSr = Number.isFinite(sampleRate) ? sampleRate : 44100;
+    const safeFft = Number.isFinite(fftSize) ? fftSize : 1024;
+    const safeHop = Number.isFinite(hopSize) ? hopSize : 512;
+    const safeBands = Number.isFinite(numMelBands) ? numMelBands : 24;
+    const safeLag = Number.isFinite(superfluxLag) ? superfluxLag : 2;
+    this.sampleRate = Math.max(8000, Math.min(384000, Math.round(safeSr)));
+    const fftPow = Math.max(8, Math.min(13, Math.round(Math.log2(Math.max(256, Math.min(8192, safeFft))))));
+    this.fftSize = 1 << fftPow;
+    this.hopSize = Math.max(128, Math.min(this.fftSize, Math.round(safeHop)));
+    this.numMelBands = Math.max(8, Math.min(128, Math.round(safeBands)));
+    this.superfluxLag = Math.max(1, Math.min(16, Math.round(safeLag)));
 
     this.frameRate = this.sampleRate / this.hopSize;
     this.halfBins = this.fftSize >> 1;
@@ -195,7 +201,9 @@ export class LumenDspEngine {
     const win = this._window;
     for (let i = 0; i < n; i++) {
       const idx = bitRev[i];
-      re[i] = (idx < frame.length ? frame[idx] : 0) * win[idx];
+      const raw = idx < frame.length ? frame[idx] : 0;
+      const safe = Number.isFinite(raw) ? Math.max(-1.0, Math.min(1.0, raw)) : 0;
+      re[i] = safe * win[idx];
       im[i] = 0;
     }
 
@@ -302,10 +310,13 @@ export class LumenDspEngine {
     let sq = 0;
     const n = this.fftSize;
     for (let i = 0; i < n; i++) {
-      const x = i < frame.length ? frame[i] : 0;
+      const raw = i < frame.length ? frame[i] : 0;
+      const x = Number.isFinite(raw) ? Math.max(-1.0, Math.min(1.0, raw)) : 0;
       sq += x * x;
     }
     const rms = Math.sqrt(sq / n);
+    if (!Number.isFinite(this._noiseFloor)) this._noiseFloor = 0.002;
+    if (!Number.isFinite(this._bassEma)) this._bassEma = 0.0;
     if (rms < this._noiseFloor * 2.0) {
       this._noiseFloor = 0.98 * this._noiseFloor + 0.02 * rms;
     } else {
@@ -508,18 +519,53 @@ export class LumenDspEngine {
     };
   }
 
+  reset() {
+    this._ring.fill(0);
+    this._re.fill(0);
+    this._im.fill(0);
+    this._mag.fill(0);
+    this._fluxRing.fill(0);
+    this._onsetRing.fill(0);
+    this._onsetCentered.fill(0);
+    this._melShortEma.fill(0);
+    this._melLongEma.fill(0);
+    this._chromaEma.fill(0);
+    this._ringFilled = 0;
+    this._fluxCount = 0;
+    this._fluxWrite = 0;
+    this._onsetCount = 0;
+    this._onsetWrite = 0;
+    this._noiseFloor = 0.002;
+    this._bassEma = 0.0;
+    this._silentFrames = 0;
+    this._frameCount = 0;
+    this._simTimeSec = 0;
+    this._bpm = 120.0;
+    this._bpmConfidence = 0.0;
+    this._beatPhase = 0.0;
+    this._beatInBar = 0;
+    this._lastBeatTime = -10.0;
+  }
+
   processSamples(samples, timestampSec = null) {
     const out = [];
     let idx = 0;
     while (idx < samples.length) {
       const take = Math.min(this.hopSize, samples.length - idx);
       if (take >= this.fftSize) {
-        this._ring.set(samples.subarray ? samples.subarray(idx + take - this.fftSize, idx + take) : samples.slice(idx + take - this.fftSize, idx + take));
+        const startSrc = idx + take - this.fftSize;
+        for (let i = 0; i < this.fftSize; i++) {
+          const raw = samples[startSrc + i];
+          this._ring[i] = Number.isFinite(raw) ? Math.max(-1.0, Math.min(1.0, raw)) : 0;
+        }
         this._ringFilled = this.fftSize;
       } else {
         this._ring.copyWithin(0, take);
         const startDst = this.fftSize - take;
-        for (let i = 0; i < take; i++) this._ring[startDst + i] = samples[idx + i];
+        for (let i = 0; i < take; i++) {
+          const raw = samples[idx + i];
+          this._ring[startDst + i] = Number.isFinite(raw) ? Math.max(-1.0, Math.min(1.0, raw)) : 0;
+        }
         this._ringFilled = Math.min(this.fftSize, this._ringFilled + take);
       }
       idx += take;

@@ -1,13 +1,33 @@
-"""Event-driven multi-source media watcher (Android Companion + Cast + Projector/TV)."""
+"""Event-driven multi-source media watcher (Android Companion + Cast + Projector/TV).
+
+Sanitizes and bounds all untrusted media metadata at ingestion and matches Android
+Companion per-package title/artist strictly to the actively playing package.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+import unicodedata
 
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
+
+_MAX_TITLE_LEN = 80
+_MAX_ARTIST_LEN = 80
+_MAX_MEDIA_TYPE_LEN = 24
+
+
+def _clean_media_str(val: Any, max_len: int) -> str:
+    if not isinstance(val, str):
+        return ""
+    norm = unicodedata.normalize("NFKC", val)
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf", "Cs") else ch
+        for ch in norm
+    )
+    return " ".join(cleaned.split())[:max_len]
 
 
 @dataclass(frozen=True)
@@ -31,32 +51,47 @@ def inspect_media_entity(entity_id: str, state_obj: Any) -> MediaSnapshot:
     if state_str in ("unavailable", "unknown", "off", "idle", "paused", "stopped", "standby", "none", ""):
         return MediaSnapshot(False, "", "", "music", entity_id, False)
     attrs = getattr(state_obj, "attributes", None) or {}
+    if not isinstance(attrs, dict):
+        attrs = {}
     is_playing = state_str in ("playing", "active")
 
-    # Home Assistant Companion media_session sensors store playback in dynamic
-    # per-package attributes such as media_title_com.soundcloud.android.
-    title = str(attrs.get("media_title") or attrs.get("title") or "").strip()
-    artist = str(attrs.get("media_artist") or attrs.get("artist") or "").strip()
-    if not title:
+    # Find the actively playing Android Companion package suffix if present.
+    active_pkg = ""
+    if entity_id.startswith("sensor."):
         for k, v in attrs.items():
-            if str(k).startswith("media_title") and v:
-                title = str(v).strip()
-                break
-    if not artist:
-        for k, v in attrs.items():
-            if str(k).startswith("media_artist") and v:
-                artist = str(v).strip()
-                break
-
-    if not is_playing and entity_id.startswith("sensor."):
-        # Some Android versions set sensor state to package count or app name while
-        # playback_state_<pkg> == "Playing".
-        for k, v in attrs.items():
-            if str(k).startswith("playback_state") and str(v).strip().lower() in ("playing", "active"):
+            ks = str(k)
+            if ks.startswith("playback_state_") and isinstance(v, str) and v.strip().lower() in ("playing", "active"):
                 is_playing = True
+                active_pkg = ks[len("playback_state_"):]
                 break
+        if not is_playing:
+            for k, v in attrs.items():
+                ks = str(k)
+                if ks.startswith("playback_state") and isinstance(v, str) and v.strip().lower() in ("playing", "active"):
+                    is_playing = True
+                    break
 
-    media_type = str(attrs.get("media_content_type") or "music").strip().lower()
+    title = _clean_media_str(attrs.get("media_title") or attrs.get("title"), _MAX_TITLE_LEN)
+    artist = _clean_media_str(attrs.get("media_artist") or attrs.get("artist"), _MAX_ARTIST_LEN)
+
+    if active_pkg:
+        if not title:
+            title = _clean_media_str(attrs.get(f"media_title_{active_pkg}"), _MAX_TITLE_LEN)
+        if not artist:
+            artist = _clean_media_str(attrs.get(f"media_artist_{active_pkg}"), _MAX_ARTIST_LEN)
+    else:
+        if not title:
+            for k, v in attrs.items():
+                if str(k).startswith("media_title") and isinstance(v, str) and v.strip():
+                    title = _clean_media_str(v, _MAX_TITLE_LEN)
+                    break
+        if not artist:
+            for k, v in attrs.items():
+                if str(k).startswith("media_artist") and isinstance(v, str) and v.strip():
+                    artist = _clean_media_str(v, _MAX_ARTIST_LEN)
+                    break
+
+    media_type = _clean_media_str(attrs.get("media_content_type"), _MAX_MEDIA_TYPE_LEN).lower() or "music"
     is_cinema = is_playing and (
         media_type in ("movie", "tvshow", "video", "episode")
         or (
@@ -69,7 +104,7 @@ def inspect_media_entity(entity_id: str, state_obj: Any) -> MediaSnapshot:
         is_playing=is_playing,
         title=title,
         artist=artist,
-        media_type=media_type or "music",
+        media_type=media_type,
         source_entity=entity_id,
         is_cinema=is_cinema,
     )

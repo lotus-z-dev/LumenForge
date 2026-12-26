@@ -63,6 +63,14 @@ COLOR_FEAT_CT = 0x10
 TRANSPORT_MODES: tuple[str, ...] = ("auto", "universal", "matter_native", "research")
 _LOCAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
 _ALLOWED_LOCAL_NAMES = frozenset({"localhost", "matter-server", "matterjs-server", "host.containers.internal"})
+_BLOCKED_MATTER_PORTS = frozenset({
+    22, 25, 53, 80, 3000, 3443, 5432, 6379, 7443, 8000,
+    8099, 8123, 8765, 8888, 9090, 9443, 11434, 11443, 11444, 18789,
+})
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_HTTP_101_RE = re.compile(r"^HTTP/1\.1 101(?:\s|$)")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 _ENTITY_UID_RE = re.compile(r"^([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-(\d+)(?:-|$)")
 _ENTITY_UID_NAMED_RE = re.compile(
     r"^([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-[A-Za-z][A-Za-z0-9_]*(?:-(\d+))?(?:-|$)"
@@ -143,32 +151,36 @@ def parse_matter_node_attributes(
     """Parse a read-only matterjs-server get_nodes record into (MatterNodeTarget, transport)."""
     if not isinstance(node_dict, dict) or not entity_id:
         return None
-    try:
-        node_id = int(node_dict.get("node_id", 0) or 0)
-    except (TypeError, ValueError):
+    raw_nid = node_dict.get("node_id")
+    if type(raw_nid) is not int or raw_nid <= 0:
         return None
-    if node_id <= 0:
-        return None
+    node_id = raw_nid
 
     attrs = node_dict.get("attributes")
     if not isinstance(attrs, dict):
         return None
 
+    raw_avail = node_dict.get("available")
+    if raw_avail is not None and not isinstance(raw_avail, bool):
+        return None
+    is_available = raw_avail if isinstance(raw_avail, bool) else False
+
     raw_ep0 = attrs.get("0/29/1")
-    ep0_clusters = [int(c) for c in raw_ep0] if isinstance(raw_ep0, list) else []
+    ep0_clusters = [c for c in raw_ep0 if type(c) is int and 0 <= c <= 0xFFFF] if isinstance(raw_ep0, list) else []
 
     candidate_eps = sorted({
         int(k.split("/", 1)[0])
         for k in attrs
-        if isinstance(k, str) and k.endswith("/29/1") and k.split("/", 1)[0].isdigit()
+        if isinstance(k, str)
+        and k.endswith("/29/1")
+        and _ASCII_DIGITS_RE.match(k.split("/", 1)[0])
+        and 1 <= int(k.split("/", 1)[0]) <= 65534
     })
     chosen_ep = 1
-    if preferred_endpoint is not None and f"{preferred_endpoint}/29/1" in attrs:
+    if preferred_endpoint is not None and 1 <= preferred_endpoint <= 65534 and f"{preferred_endpoint}/29/1" in attrs:
         chosen_ep = int(preferred_endpoint)
     else:
         for ep in candidate_eps:
-            if ep < 1:
-                continue
             cl = attrs.get(f"{ep}/29/1")
             if isinstance(cl, list) and (
                 CLUSTER_LEVEL_CONTROL in cl or CLUSTER_COLOR_CONTROL in cl
@@ -180,7 +192,7 @@ def parse_matter_node_attributes(
                 chosen_ep = int(preferred_endpoint)
 
     raw_ep_cl = attrs.get(f"{chosen_ep}/29/1")
-    ep_clusters = [int(c) for c in raw_ep_cl] if isinstance(raw_ep_cl, list) else []
+    ep_clusters = [c for c in raw_ep_cl if type(c) is int and 0 <= c <= 0xFFFF] if isinstance(raw_ep_cl, list) else []
 
     lvl_raw = attrs.get(f"{chosen_ep}/{CLUSTER_LEVEL_CONTROL}/65532")
     if isinstance(lvl_raw, int) and not isinstance(lvl_raw, bool):
@@ -217,7 +229,7 @@ def parse_matter_node_attributes(
         software_version=_clean_text(attrs.get("0/40/10"), 32, "unknown"),
         clusters_ep0=tuple(ep0_clusters),
         clusters_ep1=tuple(ep_clusters),
-        available=bool(node_dict.get("available", True)),
+        available=is_available,
         max_paths_per_invoke=max_paths,
     )
     transport = detect_node_transport(attrs, ep0_clusters)
@@ -225,7 +237,7 @@ def parse_matter_node_attributes(
 
 
 def discover_matter_ws_url_from_hass(hass: Any) -> str:
-    """Safely inspect Home Assistant's Matter config entry for a local/private WS URL."""
+    """Find a Home Assistant Matter endpoint that satisfies the transport policy."""
     entries_api = getattr(hass, "config_entries", None)
     if entries_api is None or not hasattr(entries_api, "async_entries"):
         return ""
@@ -242,8 +254,24 @@ def discover_matter_ws_url_from_hass(hass: Any) -> str:
     return ""
 
 
+def _classify_matter_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, scheme: str) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_NET:
+            return False
+    # In Python 3.11, IPv6 ::1 reports is_reserved=True; check loopback explicitly first.
+    if ip.is_loopback:
+        return True
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return bool(scheme == "wss" and ip.is_private)
+
+
 def is_safe_matter_server_url(url: str) -> bool:
-    """Validate that a Matter server URL is ws(s):// targeting only local/private hosts."""
+    """Allow local Matter endpoints, with plaintext restricted to loopback."""
     if not isinstance(url, str):
         return False
     raw = url.strip()
@@ -269,23 +297,22 @@ def is_safe_matter_server_url(url: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    if port is not None and not (1024 <= port <= 65535 or port == 443):
+    if port is not None and (port in _BLOCKED_MATTER_PORTS or not (1024 <= port <= 65535 or port == 443)):
         return False
 
     try:
         ip = ipaddress.ip_address(host)
-        # Never allow link-local cloud metadata (169.254.0.0/16) or public Internet IPs
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return False
-        return ip.is_loopback or ip.is_private
+        return _classify_matter_ip(ip, parsed.scheme)
     except ValueError:
+        if parsed.scheme == "ws":
+            return host == "localhost"
         if host in _ALLOWED_LOCAL_NAMES:
             return True
         return any(host.endswith(suf) for suf in _LOCAL_SUFFIXES)
 
 
 async def async_verify_matter_host_resolution(url: str) -> str | None:
-    """Resolve host via DNS and return verified private/loopback IP string, else None (anti-DNS-rebinding)."""
+    """Return a pinned IP only if every resolved address satisfies the transport policy."""
     if not is_safe_matter_server_url(url):
         return None
     parsed = urlparse(url.strip())
@@ -304,9 +331,7 @@ async def async_verify_matter_host_resolution(url: str) -> str | None:
             ip = ipaddress.ip_address(addr_raw)
         except ValueError:
             return None
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return None
-        if not (ip.is_loopback or ip.is_private):
+        if not _classify_matter_ip(ip, parsed.scheme):
             return None
         if chosen is None:
             chosen = str(ip)
@@ -339,7 +364,8 @@ def build_level_command(
 ) -> dict[str, Any]:
     """Build a Matter LevelControl (0x0008) MoveToLevel(WithOnOff) command payload."""
     b_clamped = max(1, min(100, int(round(brightness_pct))))
-    level = max(1, min(254, int(round((b_clamped / 100.0) * 254.0))))
+    # Send Matter level=1 (raw 1/254) at 1% for a 3x dimmer dark floor without triggering Tapo turn_off fade.
+    level = 1 if b_clamped <= 1 else max(1, min(254, int(round((b_clamped / 100.0) * 254.0))))
     trans_ds = max(0, min(65534, math.floor(max(0.0, float(transition_sec)) * 10.0 + 0.5)))
     return {
         "cluster_id": CLUSTER_LEVEL_CONTROL,
@@ -449,8 +475,14 @@ def build_ws_invoke_payload(
     if not commands:
         raise ValueError("At least one Matter command is required")
     for cmd in commands:
-        cid = int(cmd["cluster_id"])
-        if cmd["command_name"] not in _ALLOWED_LIGHTING_COMMANDS.get(cid, ()):
+        if not isinstance(cmd, dict):
+            raise ValueError("Each Matter command must be a mapping")
+        cid = cmd.get("cluster_id")
+        cname = cmd.get("command_name")
+        cpayload = cmd.get("payload")
+        if type(cid) is not int or not isinstance(cname, str) or not isinstance(cpayload, dict):
+            raise ValueError("Invalid Matter command schema")
+        if cname not in _ALLOWED_LIGHTING_COMMANDS.get(cid, ()):
             raise PermissionError("Matter command is outside the lighting allowlist")
 
     if len(commands) > 1 and supports_batching:
@@ -462,8 +494,8 @@ def build_ws_invoke_payload(
                 "commands": [
                     {
                         "endpoint_id": target.endpoint_id,
-                        "cluster_id": int(c["cluster_id"]),
-                        "command_name": str(c["command_name"]),
+                        "cluster_id": c["cluster_id"],
+                        "command_name": c["command_name"],
                         "payload": dict(c["payload"]),
                     }
                     for c in commands
@@ -478,8 +510,8 @@ def build_ws_invoke_payload(
         "args": {
             "node_id": target.node_id,
             "endpoint_id": target.endpoint_id,
-            "cluster_id": int(first["cluster_id"]),
-            "command_name": str(first["command_name"]),
+            "cluster_id": first["cluster_id"],
+            "command_name": first["command_name"],
             "payload": dict(first["payload"]),
         },
     }
@@ -499,7 +531,7 @@ class MatterRejectedError(RuntimeError):
     """Raised when matterjs-server returns an explicit error_code for a lighting command."""
 
     def __init__(self, error_code: Any, details: str = "") -> None:
-        self.error_code = error_code
+        self.error_code = error_code if type(error_code) is int else -1
         raw_clean = re.sub(r"[^A-Za-z0-9 _.:/\[\]\-()]", "", _clean_text(details, 180, "")).strip()
         raw_low = raw_clean.lower()
         self.is_batch_unsupported = (
@@ -509,13 +541,21 @@ class MatterRejectedError(RuntimeError):
             marker in raw_low
             for marker in ("operation aborted", "peer-ack-missing", "channel is closed", "timed out")
         )
-        safe_details = raw_clean[:100].strip()
-        if any(word in raw_low for word in ("token", "secret", "password", "key", "auth")):
-            safe_details = ""
-        self.details = safe_details
+        if self.is_batch_unsupported:
+            safe_code = "batch_unsupported"
+        elif "peer-ack-missing" in raw_low:
+            safe_code = "peer_ack_missing"
+        elif "operation aborted" in raw_low:
+            safe_code = "operation_aborted"
+        elif "channel is closed" in raw_low:
+            safe_code = "channel_closed"
+        elif "timed out" in raw_low:
+            safe_code = "timed_out"
+        else:
+            safe_code = "rejected"
+        self.details = safe_code
         self.trip_breaker_immediately = not self.is_batch_unsupported
-        suffix = f" (code={error_code}: {safe_details})" if safe_details else f" (code={error_code})"
-        super().__init__(f"Matter server rejected the lighting command{suffix}")
+        super().__init__(f"Matter server rejected the lighting command (code={self.error_code}: {safe_code})")
 
 
 class MatterNativeBridge:
@@ -625,9 +665,11 @@ class MatterNativeBridge:
     def is_native_ready_for(self, entity_id: str) -> bool:
         if self._mode_requested == "universal":
             return False
+        tgt = self.get_target(entity_id)
         return (
             self._connected
-            and self.get_target(entity_id) is not None
+            and tgt is not None
+            and tgt.available is True
             and time.monotonic() >= self._native_retry_after.get(entity_id, 0.0)
         )
 
@@ -639,7 +681,7 @@ class MatterNativeBridge:
         return t >= self._reconnect_not_before
 
     async def async_connect(self) -> bool:
-        """Connect over pure-stdlib WS to a DNS-verified local/private matterjs-server URL."""
+        """Connect to a verified Matter endpoint, with TLS required outside loopback."""
         async with self._connect_lock:
             if self._mode_requested == "universal":
                 return False
@@ -661,7 +703,7 @@ class MatterNativeBridge:
         if ws_url != self._ws_url or self._mode_requested == "universal":
             return False
         if not verified_ip:
-            self.last_error = "Matter WS URL missing, invalid, or resolved outside local/private ranges."
+            self.last_error = "Missing or unverified Matter endpoint. Use wss:// outside loopback."
             self._reconnect_not_before = time.monotonic() + self._reconnect_backoff_sec
             self._reconnect_backoff_sec = min(300.0, self._reconnect_backoff_sec * 2.0)
             return False
@@ -673,7 +715,12 @@ class MatterNativeBridge:
         path = parsed.path or "/ws"
 
         try:
-            ssl_ctx = await asyncio.to_thread(ssl.create_default_context) if use_tls else None
+            ssl_ctx = None
+            if use_tls:
+                ssl_ctx = await asyncio.to_thread(ssl.create_default_context)
+                ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ssl_ctx.check_hostname = True
+                ssl_ctx.verify_mode = ssl.CERT_REQUIRED
             tls_options = {"server_hostname": host} if use_tls else {}
             host_header = f"[{host}]" if ":" in host else host
             self._reader, self._writer = await asyncio.wait_for(
@@ -693,8 +740,10 @@ class MatterNativeBridge:
             await asyncio.wait_for(self._writer.drain(), timeout=self._timeout_sec)
 
             raw_hdr = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), timeout=self._timeout_sec)
+            if len(raw_hdr) > 8192:
+                raise RuntimeError("Matter WS handshake headers exceeded 8 KiB cap")
             hdr_lines = raw_hdr.decode("latin-1").split("\r\n")
-            if not hdr_lines or " 101 " not in hdr_lines[0]:
+            if not hdr_lines or not _HTTP_101_RE.match(hdr_lines[0]):
                 raise RuntimeError("Matter WS HTTP upgrade rejected")
             expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
             hdr_map = {
@@ -797,6 +846,9 @@ class MatterNativeBridge:
             raise ConnectionError("Matter WS reader is closed")
         message = bytearray()
         fragmented = False
+        fragments = 0
+        control_frames = 0
+        ping_ts: list[float] = []
         while True:
             b1, b2 = await reader.readexactly(2)
             fin, opcode = bool(b1 & 0x80), b1 & 0x0F
@@ -815,13 +867,29 @@ class MatterNativeBridge:
             if opcode == 8:
                 raise EOFError("Matter WS closed")
             if opcode == 9:
+                control_frames += 1
+                if control_frames > 8:
+                    raise ConnectionError("Too many interleaved control frames")
+                now = time.monotonic()
+                ping_ts = [ts for ts in ping_ts if (now - ts) < 1.0]
+                ping_ts.append(now)
+                if len(ping_ts) > 5:
+                    raise ConnectionError("Matter WS ping flood detected")
                 await self._send_raw_frame(0x0A, data, writer=writer)
                 self.pongs_sent += 1
                 continue
             if opcode == 10:
+                control_frames += 1
+                if control_frames > 8:
+                    raise ConnectionError("Too many interleaved control frames")
                 continue
             if opcode != (0 if fragmented else 1):
                 raise ConnectionError("Invalid Matter WS text fragmentation")
+            if opcode == 0 and length == 0 and not fin:
+                raise ConnectionError("Empty non-final continuation frame rejected")
+            fragments += 1
+            if fragments > 64:
+                raise ConnectionError("Matter WS message exceeded 64 fragment cap")
             message.extend(data)
             if fin:
                 return message.decode("utf-8")
@@ -840,15 +908,13 @@ class MatterNativeBridge:
                     continue
                 if msg.get("event") == "node_updated":
                     data = msg.get("data")
-                    if isinstance(data, dict) and data.get("node_id") is not None and "available" in data:
-                        try:
-                            upd_nid = int(data["node_id"])
-                            upd_avail = bool(data["available"])
+                    if isinstance(data, dict) and type(data.get("node_id")) is int and type(data.get("available")) is bool:
+                        upd_nid = data["node_id"]
+                        upd_avail = data["available"]
+                        if upd_nid > 0:
                             for eid, tgt in list(self._targets.items()):
                                 if tgt.node_id == upd_nid and tgt.available != upd_avail:
                                     self._targets[eid] = replace(tgt, available=upd_avail)
-                        except (TypeError, ValueError):
-                            pass
                 mid = msg.get("message_id")
                 if isinstance(mid, str):
                     fut = self._pending.get(mid)
@@ -917,6 +983,8 @@ class MatterNativeBridge:
         target = self.get_target(entity_id)
         if target is None:
             raise PermissionError(f"Entity {entity_id} is not allowlisted for Matter Native dispatch")
+        if target.available is not True:
+            raise ConnectionError(f"Target node for {entity_id} is currently unavailable")
         if not self._connected or self._writer is None or self._reader is None:
             self.fallback_to_universal_count += 1
             raise ConnectionError("Matter Native WebSocket is not connected")
@@ -969,11 +1037,12 @@ class MatterNativeBridge:
                 raise err
             result = msg.get("result")
             if isinstance(result, list):
-                statuses = [
-                    item["status"]
-                    for item in result
-                    if isinstance(item, dict) and type(item.get("status")) is int
-                ]
+                statuses: list[int] = []
+                for item in result:
+                    if not isinstance(item, dict) or type(item.get("status")) is not int:
+                        self._native_retry_after[entity_id] = time.monotonic() + 300.0
+                        raise MatterBatchStatusError([-1])
+                    statuses.append(item["status"])
                 if any(st != 0 for st in statuses):
                     self._native_retry_after[entity_id] = time.monotonic() + 300.0
                     raise MatterBatchStatusError(statuses)
@@ -984,11 +1053,16 @@ class MatterNativeBridge:
                 self.single_invokes_sent += 1
         return msg
 
-    async def async_stop_all_transitions(self) -> int:
-        """Send StopWithOnOff to all connected native targets in parallel (bounded 0.6s)."""
+    async def async_stop_all_transitions(self, target_entities: set[str] | None = None) -> int:
+        """Send StopWithOnOff to connected available native targets in parallel (bounded 0.6s)."""
         if not self._connected or not self._targets:
             return 0
-        eids = list(self._targets)
+        eids = [
+            eid for eid, tgt in self._targets.items()
+            if tgt.available is True and (target_entities is None or eid in target_entities)
+        ]
+        if not eids:
+            return 0
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(

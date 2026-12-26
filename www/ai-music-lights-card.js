@@ -252,34 +252,82 @@ export function computeSpectrumFeatures(bins, prevSpectrum, sampleRate, fftSize)
   return { bass, mid, high, energy, flux };
 }
 
+const VALID_ENTITY_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/;
+const VALID_LIGHT_RE = /^light\.[a-z0-9_]+$/;
+const EXPECTED_DOMAINS = Object.freeze({
+  master_switch: "switch",
+  live_show_switch: "switch",
+  guard_switch: "switch",
+  calibrate_button: "button",
+  effect_select: "select",
+  palette_select: "select",
+  spatial_mode_select: "select",
+  perf_profile_select: "select",
+  intensity_number: "number",
+  contrast_number: "number",
+  speed_number: "number",
+  budget_number: "number",
+  sync_offset_number: "number",
+  status_sensor: "sensor",
+});
+
+function getOwnState(states, entityId) {
+  if (!states || typeof entityId !== "string" || !VALID_ENTITY_RE.test(entityId)) return undefined;
+  return Object.prototype.hasOwnProperty.call(states, entityId) ? states[entityId] : undefined;
+}
+
+function isLumenForgeEntityId(eid) {
+  if (typeof eid !== "string" || !VALID_ENTITY_RE.test(eid)) return false;
+  const obj = eid.slice(eid.indexOf(".") + 1).toLowerCase();
+  return obj.startsWith("ai_music_lights") || obj.startsWith("lumenforge") || obj.includes("ai_music_lights") || obj.includes("lumenforge");
+}
+
+function clampFinite(val, lo, hi, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function sanitizeLabel(raw, maxLen = 32) {
+  if (typeof raw !== "string") return "";
+  let out = "";
+  for (let i = 0; i < raw.length && out.length < maxLen; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 32 && code !== 127) out += raw[i];
+  }
+  return out.trim();
+}
+
+function generateSessionId() {
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return `card_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+  return `card_${Date.now().toString(16)}_${Math.floor(performance.now() * 1000).toString(16)}`;
+}
+
 export function discoverLumenForgeEntities(states, overrides = {}) {
-  const resolved = {
-    master_switch: overrides.master_switch || null,
-    live_show_switch: overrides.live_show_switch || null,
-    guard_switch: overrides.guard_switch || null,
-    calibrate_button: overrides.calibrate_button || null,
-    effect_select: overrides.effect_select || null,
-    palette_select: overrides.palette_select || null,
-    spatial_mode_select: overrides.spatial_mode_select || null,
-    perf_profile_select: overrides.perf_profile_select || null,
-    intensity_number: overrides.intensity_number || null,
-    contrast_number: overrides.contrast_number || null,
-    speed_number: overrides.speed_number || null,
-    budget_number: overrides.budget_number || null,
-    sync_offset_number: overrides.sync_offset_number || null,
-    status_sensor: overrides.status_sensor || null,
-  };
+  const safeStates = states && typeof states === "object" ? states : {};
+  const safeOverrides = overrides && typeof overrides === "object" ? overrides : {};
+  const resolved = {};
+  for (const [key, domain] of Object.entries(EXPECTED_DOMAINS)) {
+    const cand = Object.prototype.hasOwnProperty.call(safeOverrides, key) ? safeOverrides[key] : null;
+    if (
+      typeof cand === "string" &&
+      VALID_ENTITY_RE.test(cand) &&
+      cand.startsWith(`${domain}.`) &&
+      isLumenForgeEntityId(cand) &&
+      getOwnState(safeStates, cand) !== undefined
+    ) {
+      resolved[key] = cand;
+    } else {
+      resolved[key] = null;
+    }
+  }
 
-  const entries = Object.entries(states || {});
-  const isCandidate = (eid, st) => {
-    const low = eid.toLowerCase();
-    if (low.includes("ai_music_lights") || low.includes("lumenforge")) return true;
-    const attrs = st && st.attributes ? st.attributes : {};
-    return attrs.ai_backend !== undefined && attrs.security_preempted !== undefined;
-  };
-
-  for (const [eid, st] of entries) {
-    if (!isCandidate(eid, st)) continue;
+  for (const eid of Object.keys(safeStates)) {
+    if (!isLumenForgeEntityId(eid)) continue;
     const low = eid.toLowerCase();
     if (low.startsWith("switch.")) {
       if (low.includes("photosensitive_guard")) {
@@ -341,9 +389,13 @@ export class AiMusicLightsCard extends BaseElement {
     this._audioCtx = null;
     this._analyser = null;
     this._workletNode = null;
+    this._mediaSource = null;
     this._mediaStream = null;
     this._captureRequest = 0;
     this._audioSourceMode = "none";
+    this._audioInFlight = 0;
+    this._audioConsecutiveErrors = 0;
+    this._securityPreempted = false;
     this._dspTimer = null;
     this._prevSpectrum = null;
     this._fluxHistory = [];
@@ -353,7 +405,7 @@ export class AiMusicLightsCard extends BaseElement {
     this._beatInBar = 0;
     this._bpm = 124;
     this._frameSeq = 0;
-    this._sessionId = `card_${Math.random().toString(36).slice(2, 10)}`;
+    this._sessionId = generateSessionId();
     this._bands = { bass: 0, mid: 0, high: 0, energy: 0, beat: false };
 
     this._els = {};
@@ -394,12 +446,15 @@ export class AiMusicLightsCard extends BaseElement {
       this._handleVisibilityChange();
     };
     document.addEventListener("visibilitychange", this._visHandler);
+    this._pageHideHandler = () => this._stopAudioCapture();
+    window.addEventListener("pagehide", this._pageHideHandler);
     this._visHandler();
   }
 
   disconnectedCallback() {
     this.removeEventListener("contentvisibilityautostatechange", this._viewportHandler);
     if (this._visHandler) document.removeEventListener("visibilitychange", this._visHandler);
+    if (this._pageHideHandler) window.removeEventListener("pagehide", this._pageHideHandler);
     this._stopTelemetryPoll();
     this._stopCanvasLoop();
     this._stopAudioCapture();
@@ -726,7 +781,9 @@ export class AiMusicLightsCard extends BaseElement {
         if (this._entities.spatial_mode_select) {
           this._callEntityService("select", "select_option", this._entities.spatial_mode_select, "Spatial Mode", { option: sm.id });
         } else if (this._hass) {
-          this._hass.callService("ai_music_lights", "set_spatial_mode", { spatial_mode: sm.id }).catch(() => {});
+          this._hass.callService("ai_music_lights", "set_spatial_mode", { spatial_mode: sm.id }).catch((err) => {
+            this._setError(`Spatial mode failed: ${err?.message || "unknown error"}`);
+          });
         }
       });
       this._els.spatialBtns[sm.id] = b;
@@ -916,7 +973,10 @@ export class AiMusicLightsCard extends BaseElement {
     input.step = String(step);
     const valLbl = this._el("span", "", "--");
     input.addEventListener("change", () => {
-      this._callEntityService("number", "set_value", getEntityId(), friendlyName, { value: Number(input.value) });
+      const n = Number(input.value);
+      if (!Number.isFinite(n)) return;
+      const clamped = Math.max(min, Math.min(max, n));
+      this._callEntityService("number", "set_value", getEntityId(), friendlyName, { value: clamped });
     });
     input.addEventListener("input", () => {
       valLbl.textContent = `${input.value}${unit}`;
@@ -935,6 +995,10 @@ export class AiMusicLightsCard extends BaseElement {
       this._setError(`Problem: '${friendlyName}' entity missing. Cause: integration not configured. Fix: Settings -> Devices & Services -> LumenForge.`);
       return;
     }
+    if (typeof entityId !== "string" || !VALID_ENTITY_RE.test(entityId) || !entityId.startsWith(`${domain}.`) || !isLumenForgeEntityId(entityId)) {
+      this._setError(`Problem: Blocked invalid entity target for '${friendlyName}'.`);
+      return;
+    }
     try {
       await this._hass.callService(domain, service, { entity_id: entityId, ...extraData });
       this._setError("");
@@ -949,13 +1013,13 @@ export class AiMusicLightsCard extends BaseElement {
       this._callEntityService("switch", "toggle", entityId, friendlyName, {});
       return;
     }
-    const st = this._hass.states[entityId];
+    const st = getOwnState(this._hass.states, entityId);
     const svc = st && st.state === "on" ? "turn_off" : "turn_on";
     this._callEntityService("switch", svc, entityId, friendlyName, {});
   }
 
   _masterState() {
-    return this._hass?.states?.[this._entities.master_switch]?.state;
+    return getOwnState(this._hass?.states, this._entities.master_switch)?.state;
   }
 
   _syncMasterControl() {
@@ -988,55 +1052,69 @@ export class AiMusicLightsCard extends BaseElement {
       return;
     }
 
-    const showOn = Boolean(this._entities.live_show_switch && s[this._entities.live_show_switch]?.state === "on");
+    const isAdmin = this._hass?.user?.is_admin === true;
+    const showOn = Boolean(this._entities.live_show_switch && getOwnState(s, this._entities.live_show_switch)?.state === "on");
     this._els.btnShow.classList.toggle("active", showOn);
-    const guard = s[this._entities.guard_switch];
+    const guard = getOwnState(s, this._entities.guard_switch);
     this._els.btnGuard.hidden = !guard;
-    this._els.btnGuard.disabled = !guard || !["on", "off"].includes(guard.state) || this._hass.user?.is_admin === false;
+    this._els.btnGuard.disabled = !guard || !["on", "off"].includes(guard.state) || !isAdmin;
     this._els.btnGuard.classList.toggle("active", guard?.state === "on");
     this._els.btnGuard.setAttribute("aria-pressed", String(guard?.state === "on"));
 
-    const eff = this._entities.effect_select ? s[this._entities.effect_select]?.state : null;
+    const eff = this._entities.effect_select ? getOwnState(s, this._entities.effect_select)?.state : null;
     for (const [id, btn] of Object.entries(this._els.effectBtns)) btn.classList.toggle("active", id === eff);
 
-    const pal = this._entities.palette_select ? s[this._entities.palette_select]?.state : null;
+    const pal = this._entities.palette_select ? getOwnState(s, this._entities.palette_select)?.state : null;
     for (const [id, btn] of Object.entries(this._els.paletteBtns)) btn.classList.toggle("active", id === pal);
 
     const sp = this._entities.spatial_mode_select
-      ? s[this._entities.spatial_mode_select]?.state
+      ? getOwnState(s, this._entities.spatial_mode_select)?.state
       : this._lastTelemetry?.spatial_mode || null;
     for (const [id, btn] of Object.entries(this._els.spatialBtns || {})) btn.classList.toggle("active", id === sp);
 
-    const prof = this._entities.perf_profile_select ? s[this._entities.perf_profile_select]?.state : null;
+    const prof = this._entities.perf_profile_select ? getOwnState(s, this._entities.perf_profile_select)?.state : null;
     for (const [id, btn] of Object.entries(this._els.profileBtns)) btn.classList.toggle("active", id === prof);
 
-    if (this._entities.intensity_number) this._syncSlider(this._els.slIntensity, s[this._entities.intensity_number]?.state);
-    const contrastState = s[this._entities.contrast_number]?.state;
-    this._els.slContrast.input.disabled = this._hass.user?.is_admin === false
+    if (this._entities.intensity_number) this._syncSlider(this._els.slIntensity, getOwnState(s, this._entities.intensity_number)?.state);
+    const contrastState = getOwnState(s, this._entities.contrast_number)?.state;
+    this._els.slContrast.input.disabled = !isAdmin
       || contrastState == null || !Number.isFinite(Number(contrastState));
     if (!this._els.slContrast.input.disabled) this._syncSlider(this._els.slContrast, contrastState);
-    if (this._entities.speed_number) this._syncSlider(this._els.slSpeed, s[this._entities.speed_number]?.state);
-    if (this._entities.budget_number) this._syncSlider(this._els.slBudget, s[this._entities.budget_number]?.state);
-    if (this._entities.sync_offset_number) this._syncSlider(this._els.slSync, s[this._entities.sync_offset_number]?.state);
+    if (this._entities.speed_number) this._syncSlider(this._els.slSpeed, getOwnState(s, this._entities.speed_number)?.state);
+    if (this._entities.budget_number) this._syncSlider(this._els.slBudget, getOwnState(s, this._entities.budget_number)?.state);
+    if (this._entities.sync_offset_number) this._syncSlider(this._els.slSync, getOwnState(s, this._entities.sync_offset_number)?.state);
 
-    const status = this._entities.status_sensor ? s[this._entities.status_sensor] : null;
+    const status = this._entities.status_sensor ? getOwnState(s, this._entities.status_sensor) : null;
     if (status) {
       const a = status.attributes || {};
-      this._els.subtitle.textContent = `${status.state} | ${a.mood || "auto"} | ${a.ai_backend || "local"}`;
-      this._els.nixBanner.className = a.security_preempted ? "banner nixsoc" : "banner";
+      this._els.subtitle.textContent = `${status.state} | ${a.ai_mode || "local"} | ${a.audio_source || "none"}`;
+      const preempted = Boolean(a.security_preempted || this._lastTelemetry?.security_preempted);
+      this._applySecurityPreemption(preempted);
+    }
+  }
+
+  _applySecurityPreemption(preempted) {
+    this._securityPreempted = Boolean(preempted);
+    if (this._els.nixBanner) {
+      this._els.nixBanner.className = this._securityPreempted ? "banner nixsoc" : "banner";
+    }
+    if (this._els.btnTabAudio) this._els.btnTabAudio.disabled = this._securityPreempted;
+    if (this._els.btnMicAudio) this._els.btnMicAudio.disabled = this._securityPreempted;
+    if (this._securityPreempted && this._audioSourceMode !== "none") {
+      this._stopAudioCapture();
     }
   }
 
   _syncSlider(sl, rawVal) {
     if (rawVal === undefined || rawVal === "unknown" || rawVal === "unavailable") return;
-    if (document.activeElement !== sl.input) {
+    if (this.shadowRoot?.activeElement !== sl.input) {
       sl.input.value = String(rawVal);
       sl.valLbl.textContent = `${rawVal}${sl.unit}`;
     }
   }
 
   _startTelemetryPoll() {
-    if (this._telemetryTimer || this._hass?.user?.is_admin === false ||
+    if (this._telemetryTimer || this._hass?.user?.is_admin !== true ||
         (this._rejectedTelemetryConnection && this._rejectedTelemetryConnection === this._hass?.connection)) return;
     this._telemetryTimer = setInterval(async () => {
       const connection = this._hass?.connection;
@@ -1053,7 +1131,7 @@ export class AiMusicLightsCard extends BaseElement {
           this._els.mHz.textContent = `${t.actual_tx_rate_hz ?? 0} TX/s`;
           this._els.mDelta.textContent = `${t.delta_savings_pct ?? 0}%`;
           this._els.mBpm.textContent = t.bpm ? `${t.bpm} BPM` : "--";
-          this._els.nixBanner.className = t.security_preempted ? "banner nixsoc" : "banner";
+          this._applySecurityPreemption(Boolean(t.security_preempted));
           const tr = getLocalizedStrings(this._lang);
           const rooms = t.ha_room_count === undefined ? "" :
             `${tr.rooms} ${t.ha_room_count} | ${tr.unassigned_lights} ${t.unassigned_light_count} | `;
@@ -1095,21 +1173,37 @@ export class AiMusicLightsCard extends BaseElement {
     }, 1500);
   }
 
-  _syncLayoutDraftFromTelemetry() {
-    const layout = this._lastTelemetry?.light_layout;
-    if (!layout || !Array.isArray(layout.lights)) return;
-    this._layoutDraft = {
-      lights: layout.lights.map((item) => ({
-        entity_id: String(item.entity_id || ""),
-        name: String(item.name || item.entity_id || ""),
-        group: String(item.group || ""),
+  _sanitizeLayoutObject(layout) {
+    if (!layout || typeof layout !== "object" || !Array.isArray(layout.lights)) return null;
+    const lights = [];
+    for (const item of layout.lights.slice(0, 256)) {
+      if (!item || typeof item !== "object") continue;
+      const eid = typeof item.entity_id === "string" ? item.entity_id.trim() : "";
+      if (!VALID_LIGHT_RE.test(eid)) continue;
+      lights.push({
+        entity_id: eid,
+        name: sanitizeLabel(typeof item.name === "string" ? item.name : eid, 64) || eid,
+        group: sanitizeLabel(typeof item.group === "string" ? item.group : "", 32),
         available: Boolean(item.available),
         circuit_open: Boolean(item.circuit_open),
         warming_up: Boolean(item.warming_up),
         in_cooldown: Boolean(item.in_cooldown),
-      })),
-      group_order: Array.isArray(layout.group_order) ? [...layout.group_order] : [],
-    };
+      });
+    }
+    const groupOrder = Array.isArray(layout.group_order)
+      ? layout.group_order
+          .filter((g) => typeof g === "string")
+          .map((g) => sanitizeLabel(g, 32))
+          .filter(Boolean)
+          .slice(0, 16)
+      : [];
+    return { lights, group_order: groupOrder };
+  }
+
+  _syncLayoutDraftFromTelemetry() {
+    const clean = this._sanitizeLayoutObject(this._lastTelemetry?.light_layout);
+    if (!clean) return;
+    this._layoutDraft = clean;
   }
 
   _recomputeDraftGroupOrder() {
@@ -1255,11 +1349,22 @@ export class AiMusicLightsCard extends BaseElement {
       return;
     }
     const tr = getLocalizedStrings(this._lang);
-    const lightOrder = this._layoutDraft.lights.map((item) => item.entity_id);
-    const lightGroups = {};
-    for (const item of this._layoutDraft.lights) {
-      const g = String(item.group || "").trim();
-      if (g) lightGroups[item.entity_id] = g;
+    const lightOrder = [];
+    const lightGroups = Object.create(null);
+    const distinctGroups = new Set();
+    for (const item of this._layoutDraft.lights.slice(0, 64)) {
+      if (!VALID_LIGHT_RE.test(item.entity_id)) continue;
+      lightOrder.push(item.entity_id);
+      const g = sanitizeLabel(item.group, 32);
+      if (g) {
+        if (!distinctGroups.has(g) && distinctGroups.size >= 16) {
+          this._setError("Problem: At most 16 distinct light groups are allowed.");
+          return;
+        }
+        distinctGroups.add(g);
+        lightGroups[item.entity_id] = g;
+      }
+      item.group = g;
     }
     this._recomputeDraftGroupOrder();
     try {
@@ -1267,10 +1372,11 @@ export class AiMusicLightsCard extends BaseElement {
         type: "ai_music_lights/set_light_layout",
         light_order: lightOrder,
         light_groups: lightGroups,
-        group_order: this._layoutDraft.group_order,
+        group_order: this._layoutDraft.group_order.slice(0, 16),
       });
       this._layoutDirty = false;
-      if (this._lastTelemetry) this._lastTelemetry.light_layout = updated;
+      const validUpdated = this._sanitizeLayoutObject(updated);
+      if (this._lastTelemetry && validUpdated) this._lastTelemetry.light_layout = validUpdated;
       this._syncLayoutDraftFromTelemetry();
       this._layoutStatus = tr.layout_saved;
       this._setError("");
@@ -1289,7 +1395,13 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   async _startTabCapture() {
+    if (this._securityPreempted) {
+      this._setError("Security alert active: audio capture is disabled until cleared.");
+      return;
+    }
     this._stopAudioCapture();
+    this._sessionId = generateSessionId();
+    this._frameSeq = 0;
     const request = this._captureRequest;
     if (!navigator.mediaDevices?.getDisplayMedia) {
       this._setError("Problem: Tab capture unsupported here. Cause: mobile/WebView browser limitation. Fix: use desktop Chromium or linux_audio_bridge.py.");
@@ -1297,7 +1409,7 @@ export class AiMusicLightsCard extends BaseElement {
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
-      if (request !== this._captureRequest) {
+      if (request !== this._captureRequest || this._securityPreempted) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
@@ -1306,6 +1418,7 @@ export class AiMusicLightsCard extends BaseElement {
         stream.removeTrack(vt);
       }
       if (stream.getAudioTracks().length === 0) {
+        for (const track of stream.getTracks()) track.stop();
         this._setError("Problem: No audio track shared. Cause: 'Share audio' toggle was left off. Fix: retry and tick 'Also share tab/system audio'.");
         return;
       }
@@ -1319,7 +1432,13 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   async _startMicCapture() {
+    if (this._securityPreempted) {
+      this._setError("Security alert active: microphone capture is disabled until cleared.");
+      return;
+    }
     this._stopAudioCapture();
+    this._sessionId = generateSessionId();
+    this._frameSeq = 0;
     const request = this._captureRequest;
     if (!navigator.mediaDevices?.getUserMedia) {
       this._setError("Problem: Microphone API unavailable. Cause: insecure HTTP context. Fix: access Home Assistant over HTTPS or Tailscale.");
@@ -1329,7 +1448,7 @@ export class AiMusicLightsCard extends BaseElement {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
-      if (request !== this._captureRequest) {
+      if (request !== this._captureRequest || this._securityPreempted) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
@@ -1349,6 +1468,7 @@ export class AiMusicLightsCard extends BaseElement {
     const context = new AudioCtx();
     this._audioCtx = context;
     const src = context.createMediaStreamSource(stream);
+    this._mediaSource = src;
 
     this._els.btnStopAudio.style.display = "inline-block";
     this._els.btnTabAudio.classList.toggle("active", mode === "tab");
@@ -1366,8 +1486,20 @@ export class AiMusicLightsCard extends BaseElement {
         await context.audioWorklet.addModule(WORKLET_URL);
         if (this._audioCtx !== context) return;
         const worklet = new AudioWorkletNode(context, "lumen-dsp-worklet");
+        worklet.onprocessorerror = () => {
+          if (this._workletNode === worklet) {
+            this._stopAudioCapture();
+            this._setError("Problem: Audio DSP processor stopped unexpectedly. Capture terminated.");
+          }
+        };
         worklet.port.onmessage = (ev) => {
-          if (ev?.data && this._audioCtx === context) this._sendDspTelemetry(ev.data);
+          if (!ev?.data || this._audioCtx !== context) return;
+          if (ev.data.type === "processor_error") {
+            this._stopAudioCapture();
+            this._setError("Problem: Audio DSP processor encountered an error. Capture terminated.");
+            return;
+          }
+          this._sendDspTelemetry(ev.data);
         };
         src.connect(worklet);
         this._workletNode = worklet;
@@ -1395,9 +1527,17 @@ export class AiMusicLightsCard extends BaseElement {
       clearInterval(this._dspTimer);
       this._dspTimer = null;
     }
+    if (this._mediaSource) {
+      try {
+        this._mediaSource.disconnect();
+      } catch (_e) {}
+      this._mediaSource = null;
+    }
     if (this._workletNode) {
       try {
+        this._workletNode.port.postMessage({ type: "stop" });
         this._workletNode.port.onmessage = null;
+        this._workletNode.port.close();
         this._workletNode.disconnect();
       } catch (_e) {}
       this._workletNode = null;
@@ -1410,8 +1550,18 @@ export class AiMusicLightsCard extends BaseElement {
       this._audioCtx.close().catch(() => {});
       this._audioCtx = null;
     }
+    if (this._prevSpectrum) {
+      this._prevSpectrum.fill(0);
+      this._prevSpectrum = null;
+    }
     this._analyser = null;
-    this._prevSpectrum = null;
+    this._fluxHistory = [];
+    this._beatTimestamps = [];
+    this._lastBeatTime = 0;
+    this._beatInBar = 0;
+    this._bpm = 124;
+    this._audioInFlight = 0;
+    this._audioConsecutiveErrors = 0;
     this._audioSourceMode = "none";
     this._quietSince = null;
     this._bands = { bass: 0, mid: 0, high: 0, energy: 0, beat: false };
@@ -1424,51 +1574,67 @@ export class AiMusicLightsCard extends BaseElement {
   }
 
   _sendDspTelemetry(res) {
-    if (!this._hass?.connection || this._audioSourceMode === "none") return;
+    if (!this._hass?.connection || this._audioSourceMode === "none" || this._securityPreempted) return;
+    if (this._audioInFlight >= 2 && !res.beat && !res.downbeat) return;
     const now = performance.now();
-    this._bands = {
-      bass: res.bass ?? 0,
-      mid: res.mid ?? 0,
-      high: res.high ?? 0,
-      energy: res.energy ?? 0,
-      beat: Boolean(res.beat),
-    };
+    const bass = clampFinite(res.bass, 0, 1, 0);
+    const mid = clampFinite(res.mid, 0, 1, 0);
+    const high = clampFinite(res.high, 0, 1, 0);
+    const energy = clampFinite(res.energy, 0, 1, 0);
+    this._bands = { bass, mid, high, energy, beat: Boolean(res.beat) };
+
+    if (this._frameSeq >= 1_999_000_000) {
+      this._sessionId = generateSessionId();
+      this._frameSeq = 0;
+    }
     this._frameSeq += 1;
     const payload = {
       type: "ai_music_lights/audio_frame",
-      bass: Number((res.bass ?? 0).toFixed(3)),
-      mid: Number((res.mid ?? 0).toFixed(3)),
-      high: Number((res.high ?? 0).toFixed(3)),
-      energy: Number((res.energy ?? 0).toFixed(3)),
+      bass: Number(bass.toFixed(3)),
+      mid: Number(mid.toFixed(3)),
+      high: Number(high.toFixed(3)),
+      energy: Number(energy.toFixed(3)),
       beat: Boolean(res.beat),
-      bpm: Number(res.bpm ?? 122),
-      next_beat_ms: Math.round(res.next_beat_ms ?? 0),
+      bpm: Number(clampFinite(res.bpm, 40, 240, 122).toFixed(1)),
+      next_beat_ms: Math.round(clampFinite(res.next_beat_ms, 0, 2000, 0)),
       source: this._audioSourceMode,
-      source_ts_ms: Math.round(now),
+      source_ts_ms: Math.round(clampFinite(now, 0, 1e14, 0)),
       seq: this._frameSeq,
       session_id: this._sessionId,
-      confidence: Number((res.bpm_confidence ?? 0).toFixed(3)),
+      confidence: Number(clampFinite(res.bpm_confidence, 0, 1, 0).toFixed(3)),
     };
     if (res.beat_phase !== undefined) {
-      payload.beat_phase = Number(res.beat_phase);
+      payload.beat_phase = Number(clampFinite(res.beat_phase, 0, 1, 0).toFixed(4));
       payload.downbeat = Boolean(res.downbeat);
-      payload.beat_in_bar = Number(res.beat_in_bar ?? 0);
-      payload.onset_strength = Number(res.onset_strength ?? 0);
-      payload.spectral_centroid = Number(res.spectral_centroid ?? 0);
-      payload.spectral_rolloff = Number(res.spectral_rolloff ?? 0);
-      payload.harmonic_change = Number(res.harmonic_change ?? 0);
-      payload.dominant_chroma = Number(res.dominant_chroma ?? 0);
-      payload.section_change = Number(res.section_change ?? 0);
+      payload.beat_in_bar = Math.max(0, Math.min(3, Math.trunc(clampFinite(res.beat_in_bar, 0, 3, 0))));
+      payload.onset_strength = Number(clampFinite(res.onset_strength, 0, 1, 0).toFixed(3));
+      payload.spectral_centroid = Number(clampFinite(res.spectral_centroid, 0, 1, 0).toFixed(3));
+      payload.spectral_rolloff = Number(clampFinite(res.spectral_rolloff, 0, 1, 0).toFixed(3));
+      payload.harmonic_change = Number(clampFinite(res.harmonic_change, 0, 1, 0).toFixed(3));
+      payload.dominant_chroma = Math.max(0, Math.min(11, Math.trunc(clampFinite(res.dominant_chroma, 0, 11, 0))));
+      payload.section_change = Number(clampFinite(res.section_change, 0, 1, 0).toFixed(3));
       payload.is_silent = Boolean(res.is_silent);
-      payload.loudness = Number(res.loudness ?? 0);
+      payload.loudness = Number(clampFinite(res.loudness, 0, 1, 0).toFixed(3));
     }
 
     const request = this._captureRequest;
-    this._hass.connection.sendMessagePromise(payload).catch((err) => {
-      if (err?.code === "unauthorized" && request === this._captureRequest) {
+    this._audioInFlight += 1;
+    this._hass.connection.sendMessagePromise(payload).then(() => {
+      if (request === this._captureRequest) this._audioConsecutiveErrors = 0;
+    }).catch((err) => {
+      if (request !== this._captureRequest) return;
+      if (err?.code === "unauthorized") {
         this._setError("Problem: Audio telemetry rejected. Cause: user lacks permission. Fix: add this user ID to LumenForge 'audio_allowed_users'.");
         this._stopAudioCapture();
+        return;
       }
+      this._audioConsecutiveErrors += 1;
+      if (this._audioConsecutiveErrors >= 10) {
+        this._setError("Problem: Audio telemetry failed repeatedly. Capture stopped.");
+        this._stopAudioCapture();
+      }
+    }).finally(() => {
+      if (request === this._captureRequest && this._audioInFlight > 0) this._audioInFlight -= 1;
     });
   }
 
@@ -1499,7 +1665,9 @@ export class AiMusicLightsCard extends BaseElement {
       if (this._beatTimestamps.length >= 3) {
         const span = this._beatTimestamps[this._beatTimestamps.length - 1] - this._beatTimestamps[0];
         const avgInterval = span / (this._beatTimestamps.length - 1);
-        if (avgInterval > 240 && avgInterval < 1500) this._bpm = Math.round(60000 / avgInterval);
+        if (avgInterval >= 250 && avgInterval <= 1500) {
+          this._bpm = Math.max(40, Math.min(240, Math.round(60000 / avgInterval)));
+        }
       }
     }
 

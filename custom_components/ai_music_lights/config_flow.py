@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -60,10 +61,62 @@ from .matter_native import is_safe_matter_server_url
 
 CONF_CONFIGURE_LAYOUT = "configure_light_layout"
 CONF_GROUP_ORDER_TEXT = "group_order_text"
+_ENTITY_LIGHT_RE = re.compile(r"^light\.[a-z0-9_]{1,96}$")
+_ENTITY_MEDIA_RE = re.compile(r"^(?:media_player|sensor)\.[a-z0-9_]{1,96}$")
+_ENTITY_PREEMPT_RE = re.compile(r"^(?:input_boolean|binary_sensor)\.[a-z0-9_]{1,96}$")
+_OLLAMA_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+_HA_USER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_ENTITIES = 64
+_MAX_GROUPS = 16
+
+
+def _filter_entities(raw: Any, pattern: re.Pattern[str]) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            eid = item.strip()
+            if pattern.match(eid) and eid not in out:
+                out.append(eid)
+        if len(out) >= _MAX_ENTITIES:
+            break
+    return out
+
+
+def _sanitize_audio_users(raw: Any) -> str:
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if isinstance(x, str)]
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",")]
+    else:
+        return ""
+    valid = [p for p in dict.fromkeys(parts) if _HA_USER_ID_RE.match(p)][:16]
+    return ",".join(valid)
+
+
+def _safe_model_name(raw: Any) -> str:
+    if isinstance(raw, str):
+        cand = raw.strip()
+        if _OLLAMA_MODEL_RE.match(cand):
+            return cand
+    return DEFAULT_OLLAMA_MODEL
+
+
+def _safe_int_bound(raw: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
 
 
 def _clean_group_label(raw: Any) -> str:
-    return "".join(ch for ch in str(raw or "") if ord(ch) >= 32 and ord(ch) != 127).strip()[:32]
+    if not isinstance(raw, str):
+        return ""
+    return "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127).strip()[:32]
 
 
 def _normalize_order_list(lights: list[str], raw_order: Any) -> list[str]:
@@ -262,44 +315,44 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         ollama_enabled = bool(raw.get(CONF_OLLAMA_ENABLED, DEFAULT_OLLAMA_ENABLED))
         ollama_url = str(raw.get(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)).strip()
         if not is_safe_local_ollama_url(ollama_url):
+            ollama_enabled = False
             ollama_url = DEFAULT_OLLAMA_URL
-        raw_lights = list(raw.get(CONF_LIGHTS) or DEFAULT_LIGHTS)
+        raw_lights = _filter_entities(raw.get(CONF_LIGHTS) or DEFAULT_LIGHTS, _ENTITY_LIGHT_RE)
         ordered_lights = _normalize_order_list(raw_lights, raw.get(CONF_LIGHT_ORDER))
         groups_map = _normalize_groups_map(ordered_lights, raw.get(CONF_LIGHT_GROUPS))
+        if len(set(groups_map.values())) > _MAX_GROUPS:
+            allowed_grps = set(list(dict.fromkeys(groups_map.values()))[:_MAX_GROUPS])
+            groups_map = {k: v for k, v in groups_map.items() if v in allowed_grps}
         group_order = _normalize_group_order_list(ordered_lights, groups_map, raw.get(CONF_GROUP_ORDER))
         raw_spatial = str(raw.get(CONF_SPATIAL_MODE, DEFAULT_SPATIAL_MODE)).strip().lower()
         spatial_mode = raw_spatial if raw_spatial in SPATIAL_MODES else DEFAULT_SPATIAL_MODE
+        raw_perf = str(raw.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE)).strip().lower()
+        perf_profile = raw_perf if raw_perf in PERF_PROFILES else DEFAULT_PERF_PROFILE
+        raw_transport = str(raw.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)).strip().lower()
+        transport_mode = raw_transport if raw_transport in TRANSPORT_MODES else DEFAULT_TRANSPORT_MODE
+        raw_matter_ws = str(raw.get(CONF_MATTER_WS_URL, "")).strip()
         data = {
             CONF_LIGHTS: ordered_lights,
             CONF_LIGHT_ORDER: ordered_lights,
             CONF_LIGHT_GROUPS: groups_map,
             CONF_GROUP_ORDER: group_order,
             CONF_SPATIAL_MODE: spatial_mode,
-            CONF_MEDIA_ENTITIES: list(raw.get(CONF_MEDIA_ENTITIES) or DEFAULT_MEDIA_ENTITIES),
-            CONF_PREEMPT_ENTITIES: list(raw.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES),
-            CONF_MATTER_BUDGET: int(raw.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET)),
+            CONF_MEDIA_ENTITIES: _filter_entities(raw.get(CONF_MEDIA_ENTITIES) or DEFAULT_MEDIA_ENTITIES, _ENTITY_MEDIA_RE),
+            CONF_PREEMPT_ENTITIES: _filter_entities(raw.get(CONF_PREEMPT_ENTITIES) or DEFAULT_PREEMPT_ENTITIES, _ENTITY_PREEMPT_RE),
+            CONF_MATTER_BUDGET: _safe_int_bound(raw.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET), DEFAULT_MATTER_BUDGET, MIN_MATTER_BUDGET, MAX_MATTER_BUDGET),
             CONF_SECURITY_GUARD: bool(raw.get(CONF_SECURITY_GUARD, True)),
             CONF_RESTORE_SCENE: bool(raw.get(CONF_RESTORE_SCENE, True)),
             CONF_CINEMA_AUTO: bool(raw.get(CONF_CINEMA_AUTO, True)),
             CONF_ALLOW_HARD_BLACKOUT: bool(raw.get(CONF_ALLOW_HARD_BLACKOUT, False)),
             CONF_PHOTOSENSITIVE_GUARD: bool(raw.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD)),
-            CONF_SYNC_OFFSET_MS: int(
-                max(
-                    MIN_SYNC_OFFSET_MS,
-                    min(MAX_SYNC_OFFSET_MS, int(raw.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS))),
-                )
-            ),
-            CONF_AUDIO_ALLOWED_USERS: str(raw.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)).strip(),
+            CONF_SYNC_OFFSET_MS: _safe_int_bound(raw.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS), DEFAULT_SYNC_OFFSET_MS, MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS),
+            CONF_AUDIO_ALLOWED_USERS: _sanitize_audio_users(raw.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)),
             CONF_OLLAMA_ENABLED: ollama_enabled,
             CONF_OLLAMA_URL: ollama_url,
-            CONF_OLLAMA_MODEL: str(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
-            CONF_PERF_PROFILE: str(raw.get(CONF_PERF_PROFILE, DEFAULT_PERF_PROFILE)).strip() or DEFAULT_PERF_PROFILE,
-            CONF_TRANSPORT_MODE: str(raw.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)).strip() or DEFAULT_TRANSPORT_MODE,
-            CONF_MATTER_WS_URL: (
-                str(raw.get(CONF_MATTER_WS_URL, "")).strip()
-                if is_safe_matter_server_url(str(raw.get(CONF_MATTER_WS_URL, "")))
-                else ""
-            ),
+            CONF_OLLAMA_MODEL: _safe_model_name(raw.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)),
+            CONF_PERF_PROFILE: perf_profile,
+            CONF_TRANSPORT_MODE: transport_mode,
+            CONF_MATTER_WS_URL: raw_matter_ws if is_safe_matter_server_url(raw_matter_ws) else "",
         }
         return self.async_create_entry(title="LumenForge", data=data)
 
@@ -317,11 +370,16 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             matter_ws = str(user_input.get(CONF_MATTER_WS_URL, "")).strip()
             if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
-            elif matter_ws and not is_safe_matter_server_url(matter_ws):
+            if matter_ws and not is_safe_matter_server_url(matter_ws):
                 errors[CONF_MATTER_WS_URL] = "invalid_matter_ws_url"
-            else:
+            raw_model = str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip()
+            if raw_model and not _OLLAMA_MODEL_RE.match(raw_model):
+                errors[CONF_OLLAMA_MODEL] = "invalid_ollama_model"
+            if not errors:
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
-                ordered_lights = _normalize_order_list(list(user_input.get(CONF_LIGHTS) or ()), None)
+                ordered_lights = _normalize_order_list(
+                    _filter_entities(user_input.get(CONF_LIGHTS) or (), _ENTITY_LIGHT_RE), None
+                )
                 raw_spatial = str(user_input.get(CONF_SPATIAL_MODE, DEFAULT_SPATIAL_MODE)).strip().lower()
                 spatial_mode = raw_spatial if raw_spatial in SPATIAL_MODES else DEFAULT_SPATIAL_MODE
                 cleaned = {
@@ -330,14 +388,18 @@ class AiMusicLightsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_LIGHT_ORDER: ordered_lights,
                     CONF_LIGHT_GROUPS: {},
                     CONF_GROUP_ORDER: [],
+                    CONF_MEDIA_ENTITIES: _filter_entities(user_input.get(CONF_MEDIA_ENTITIES) or (), _ENTITY_MEDIA_RE),
+                    CONF_PREEMPT_ENTITIES: _filter_entities(user_input.get(CONF_PREEMPT_ENTITIES) or (), _ENTITY_PREEMPT_RE),
+                    CONF_MATTER_BUDGET: _safe_int_bound(user_input.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET), DEFAULT_MATTER_BUDGET, MIN_MATTER_BUDGET, MAX_MATTER_BUDGET),
+                    CONF_SYNC_OFFSET_MS: _safe_int_bound(user_input.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS), DEFAULT_SYNC_OFFSET_MS, MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS),
                     CONF_SPATIAL_MODE: spatial_mode,
-                    CONF_PHOTOSENSITIVE_GUARD: user_input.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD),
-                    CONF_AUDIO_ALLOWED_USERS: str(
+                    CONF_PHOTOSENSITIVE_GUARD: bool(user_input.get(CONF_PHOTOSENSITIVE_GUARD, DEFAULT_PHOTOSENSITIVE_GUARD)),
+                    CONF_AUDIO_ALLOWED_USERS: _sanitize_audio_users(
                         user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
-                    ).strip(),
+                    ),
                     CONF_OLLAMA_ENABLED: ollama_enabled,
                     CONF_OLLAMA_URL: safe_url,
-                    CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                    CONF_OLLAMA_MODEL: _safe_model_name(raw_model),
                     CONF_MATTER_WS_URL: matter_ws,
                 }
                 return self.async_create_entry(title="LumenForge", data=cleaned)
@@ -370,12 +432,15 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
             matter_ws = str(user_input.get(CONF_MATTER_WS_URL, "")).strip()
             if ollama_enabled and not is_safe_local_ollama_url(ollama_url):
                 errors[CONF_OLLAMA_URL] = "invalid_local_ollama_url"
-            elif matter_ws and not is_safe_matter_server_url(matter_ws):
+            if matter_ws and not is_safe_matter_server_url(matter_ws):
                 errors[CONF_MATTER_WS_URL] = "invalid_matter_ws_url"
-            else:
+            raw_model = str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip()
+            if raw_model and not _OLLAMA_MODEL_RE.match(raw_model):
+                errors[CONF_OLLAMA_MODEL] = "invalid_ollama_model"
+            if not errors:
                 safe_url = ollama_url if is_safe_local_ollama_url(ollama_url) else DEFAULT_OLLAMA_URL
                 want_layout = bool(user_input.get(CONF_CONFIGURE_LAYOUT, False))
-                raw_selected = list(user_input.get(CONF_LIGHTS) or ())
+                raw_selected = _filter_entities(user_input.get(CONF_LIGHTS) or (), _ENTITY_LIGHT_RE)
                 ordered_lights = _normalize_order_list(raw_selected, current.get(CONF_LIGHT_ORDER))
                 groups_map = _normalize_groups_map(ordered_lights, current.get(CONF_LIGHT_GROUPS))
                 group_order = _normalize_group_order_list(
@@ -392,16 +457,20 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
                         CONF_LIGHT_ORDER: ordered_lights,
                         CONF_LIGHT_GROUPS: groups_map,
                         CONF_GROUP_ORDER: group_order,
+                        CONF_MEDIA_ENTITIES: _filter_entities(user_input.get(CONF_MEDIA_ENTITIES) or (), _ENTITY_MEDIA_RE),
+                        CONF_PREEMPT_ENTITIES: _filter_entities(user_input.get(CONF_PREEMPT_ENTITIES) or (), _ENTITY_PREEMPT_RE),
+                        CONF_MATTER_BUDGET: _safe_int_bound(user_input.get(CONF_MATTER_BUDGET, DEFAULT_MATTER_BUDGET), DEFAULT_MATTER_BUDGET, MIN_MATTER_BUDGET, MAX_MATTER_BUDGET),
+                        CONF_SYNC_OFFSET_MS: _safe_int_bound(user_input.get(CONF_SYNC_OFFSET_MS, DEFAULT_SYNC_OFFSET_MS), DEFAULT_SYNC_OFFSET_MS, MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS),
                         CONF_SPATIAL_MODE: spatial_mode,
-                        CONF_PHOTOSENSITIVE_GUARD: user_input.get(
+                        CONF_PHOTOSENSITIVE_GUARD: bool(user_input.get(
                             CONF_PHOTOSENSITIVE_GUARD, current[CONF_PHOTOSENSITIVE_GUARD]
-                        ),
-                        CONF_AUDIO_ALLOWED_USERS: str(
+                        )),
+                        CONF_AUDIO_ALLOWED_USERS: _sanitize_audio_users(
                             user_input.get(CONF_AUDIO_ALLOWED_USERS, DEFAULT_AUDIO_ALLOWED_USERS)
-                        ).strip(),
+                        ),
                         CONF_OLLAMA_ENABLED: ollama_enabled,
                         CONF_OLLAMA_URL: safe_url,
-                        CONF_OLLAMA_MODEL: str(user_input.get(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)).strip(),
+                        CONF_OLLAMA_MODEL: _safe_model_name(raw_model),
                         CONF_MATTER_WS_URL: matter_ws,
                     }
                 )
@@ -437,6 +506,8 @@ class AiMusicLightsOptionsFlow(config_entries.OptionsFlow):
                 ranked.append((pos, prior_idx, eid))
                 grp = _clean_group_label(user_input.get(grp_key, ""))
                 if grp:
+                    if grp not in new_groups.values() and len(set(new_groups.values())) >= _MAX_GROUPS:
+                        continue
                     new_groups[eid] = grp
 
             ranked.sort(key=lambda item: (item[0], item[1]))

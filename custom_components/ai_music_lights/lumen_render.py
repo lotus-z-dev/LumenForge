@@ -461,6 +461,56 @@ def _resolve_ordered_groups(
     return [(k, groups_map[k]) for k in ordered_keys]
 
 
+_STRIP_EFFECT_PROFILES: dict[str, tuple[int, int, float | None, float, float, bool | None]] = {
+    # (min_b, max_b, transition_sec_override, sat_scale, hue_shift_deg, is_fast_override)
+    "ai_director": (12, 100, 0.12, 1.05, 0.0, None),
+    "neon_pulse": (1, 100, 0.0, 1.08, 0.0, True),
+    "wave_cascade": (10, 96, 0.14, 1.06, 12.0, False),
+    "contrast_surge": (4, 100, 0.06, 1.10, 180.0, None),
+    "police_laser": (1, 100, 0.0, 1.05, 0.0, True),
+    "lightning_storm": (3, 100, None, 1.00, 0.0, True),
+    "hyper_strobe": (1, 100, 0.0, 1.05, 0.0, True),
+    "concert_drop": (1, 100, None, 1.08, 0.0, True),
+    "cyberpunk_overdrive": (8, 100, 0.06, 1.10, 15.0, True),
+    "christmas_magic": (12, 95, 0.20, 1.05, 0.0, False),
+    "valentine_passion": (14, 88, 0.35, 1.05, 0.0, False),
+    "saint_jean": (12, 98, 0.14, 1.06, 0.0, False),
+    "halloween_haunt": (6, 94, 0.10, 1.08, 0.0, None),
+    "hypnotic_abyss": (6, 78, 0.45, 1.08, 0.0, False),
+    "pendulum_trance": (8, 92, 0.18, 1.05, 0.0, False),
+    "aurora_breath": (10, 86, 0.40, 1.05, 0.0, False),
+    "cinema_ambient": (10, 35, 0.60, 0.90, 0.0, False),
+}
+
+
+def _apply_strip_profiles(
+    targets: list[LightTarget],
+    effect_mode: str,
+    strip_entities: set[str] | frozenset[str] | None,
+) -> list[LightTarget]:
+    """Optimize brightness, chroma, and transition smoothness for Matter light strips."""
+    if not strip_entities:
+        return targets
+    canonical = canonical_effect(effect_mode)
+    prof = _STRIP_EFFECT_PROFILES.get(canonical)
+    if prof is None:
+        return targets
+    min_b, max_b, tr_override, sat_scale, hue_shift, fast_override = prof
+    out: list[LightTarget] = []
+    for t in targets:
+        if t.entity_id not in strip_entities:
+            out.append(t)
+            continue
+        h, s = t.hs_color
+        new_h = (h + hue_shift) % 360.0 if hue_shift else h
+        new_s = max(0.0, min(100.0, s * sat_scale))
+        new_b = max(min_b, min(max_b, t.brightness_pct))
+        new_tr = t.transition_sec if tr_override is None else tr_override
+        new_fast = t.is_fast_effect if fast_override is None else fast_override
+        out.append(LightTarget(t.entity_id, (new_h, new_s), new_b, new_tr, new_fast))
+    return out
+
+
 def render_musical_scene(
     entity_ids: list[str],
     effect_mode: str,
@@ -479,8 +529,49 @@ def render_musical_scene(
     spatial_mode: str = "ha_areas",
     light_groups: dict[str, str] | None = None,
     group_order: list[str] | None = None,
+    strip_entities: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[LightTarget], float, float]:
     """Compute perceptual OKLab/OKLCH light targets synchronized to LumenClock + audio."""
+    targets, interval, hz = _render_musical_scene_core(
+        entity_ids,
+        effect_mode,
+        palette_name,
+        plan,
+        audio,
+        clock_snap=clock_snap,
+        step_idx=step_idx,
+        elapsed_sec=elapsed_sec,
+        intensity_pct=intensity_pct,
+        speed_mult=speed_mult,
+        min_bulb_interval=min_bulb_interval,
+        lead_times=lead_times,
+        room_ids=room_ids,
+        spatial_mode=spatial_mode,
+        light_groups=light_groups,
+        group_order=group_order,
+    )
+    return (_apply_strip_profiles(targets, effect_mode, strip_entities), interval, hz)
+
+
+def _render_musical_scene_core(
+    entity_ids: list[str],
+    effect_mode: str,
+    palette_name: str,
+    plan: ChoreographyPlan,
+    audio: AudioFrame | None,
+    *,
+    clock_snap: ClockSnapshot | None = None,
+    step_idx: int = 0,
+    elapsed_sec: float = 0.0,
+    intensity_pct: float = 95.0,
+    speed_mult: float = 1.0,
+    min_bulb_interval: float = 0.22,
+    lead_times: dict[str, float] | None = None,
+    room_ids: dict[str, str] | None = None,
+    spatial_mode: str = "ha_areas",
+    light_groups: dict[str, str] | None = None,
+    group_order: list[str] | None = None,
+) -> tuple[list[LightTarget], float, float]:
     n = len(entity_ids)
     if n == 0:
         return ([], 0.5, 0.0)
@@ -1181,17 +1272,22 @@ def render_musical_scene(
         return (targets, sub_step, round(1.0 / sub_step, 1))
 
     if effect == "hyper_strobe":
-        # Clean brutalist 0ms strobe: 100% <-> 1% blackout locked to 3 unmistakable phrase colors (White / Magenta / Cyan).
+        # Punchy 0ms strobe without turn_off: interleaved 2-bank multiplier (n >= 3) + dark-phase color pre-staging.
         beat_window = (0.0 < beat_phase < 0.25) and (bass >= 0.45 or energy >= 0.55)
         locked_strobe = ((210.0, 5.0), (328.0, 100.0), (188.0, 100.0))
         phrase_idx = (step_idx // 8) % 3
+        next_phrase_idx = ((step_idx + 1) // 8) % 3
+        active_bank = step_idx % 2
         for i, eid in enumerate(entity_ids):
             bulb_beat = beat_hit or _bulb_anticipated(eid)
-            flash_on = bulb_beat or (beat_window if live_audio else (step_idx % 2 == 0))
-            if palette_name == "ai_auto":
-                hs = locked_strobe[phrase_idx]
+            if n >= 3 and not downbeat_hit:
+                bank_active = (i % 2) == active_bank
+                flash_on = bulb_beat or (bank_active and (beat_window if live_audio else True))
             else:
-                hs = colors[phrase_idx % len(colors)]
+                flash_on = bulb_beat or (beat_window if live_audio else (step_idx % 2 == 0))
+            # Pre-stage next phrase color ONLY while dark (1%) so 1% -> 100% is a single LevelControl command.
+            c_idx = phrase_idx if flash_on else next_phrase_idx
+            hs = locked_strobe[c_idx] if palette_name == "ai_auto" else colors[c_idx % len(colors)]
             b = int(round(100 * scale)) if flash_on else 1
             targets.append(LightTarget(eid, hs, max(1, b), 0.0, True))
         interval = max(0.08, min(0.26, min_bulb_interval / speed))

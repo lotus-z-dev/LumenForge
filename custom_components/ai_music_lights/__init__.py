@@ -73,6 +73,7 @@ from .const import (
     PERF_PROFILES,
     SIGNAL_STATE_UPDATE,
     SPATIAL_MODES,
+    TRANSPORT_MODES,
     VERSION,
     canonical_effect,
 )
@@ -109,7 +110,37 @@ PLATFORMS: list[Platform] = [
 ]
 
 CONFIG_SCHEMA = vol.Schema(
-    {vol.Optional(DOMAIN): vol.Any(None, dict)},
+    {
+        vol.Optional(DOMAIN): vol.Any(
+            None,
+            vol.Schema(
+                {
+                    vol.Optional(CONF_LIGHTS): vol.All([str], vol.Length(max=64)),
+                    vol.Optional(CONF_LIGHT_ORDER): vol.All([str], vol.Length(max=64)),
+                    vol.Optional(CONF_LIGHT_GROUPS): vol.All({str: vol.All(str, vol.Length(max=32))}, vol.Length(max=64)),
+                    vol.Optional(CONF_GROUP_ORDER): vol.All([vol.All(str, vol.Length(max=32))], vol.Length(max=16)),
+                    vol.Optional(CONF_SPATIAL_MODE): vol.In(SPATIAL_MODES),
+                    vol.Optional(CONF_MEDIA_ENTITIES): vol.All([str], vol.Length(max=64)),
+                    vol.Optional(CONF_PREEMPT_ENTITIES): vol.All([str], vol.Length(max=64)),
+                    vol.Optional(CONF_MATTER_BUDGET): vol.All(int, vol.Range(min=MIN_MATTER_BUDGET, max=MAX_MATTER_BUDGET)),
+                    vol.Optional(CONF_SECURITY_GUARD): bool,
+                    vol.Optional(CONF_RESTORE_SCENE): bool,
+                    vol.Optional(CONF_CINEMA_AUTO): bool,
+                    vol.Optional(CONF_ALLOW_HARD_BLACKOUT): bool,
+                    vol.Optional(CONF_PHOTOSENSITIVE_GUARD): bool,
+                    vol.Optional(CONF_SYNC_OFFSET_MS): vol.All(int, vol.Range(min=MIN_SYNC_OFFSET_MS, max=MAX_SYNC_OFFSET_MS)),
+                    vol.Optional(CONF_AUDIO_ALLOWED_USERS): vol.All(str, vol.Length(max=600)),
+                    vol.Optional(CONF_OLLAMA_ENABLED): bool,
+                    vol.Optional(CONF_OLLAMA_URL): vol.All(str, vol.Length(max=256)),
+                    vol.Optional(CONF_OLLAMA_MODEL): vol.All(str, vol.Length(max=64)),
+                    vol.Optional(CONF_PERF_PROFILE): vol.In(PERF_PROFILES),
+                    vol.Optional(CONF_TRANSPORT_MODE): vol.In(TRANSPORT_MODES),
+                    vol.Optional(CONF_MATTER_WS_URL): vol.All(str, vol.Length(max=256)),
+                },
+                extra=vol.PREVENT_EXTRA,
+            ),
+        )
+    },
     extra=vol.ALLOW_EXTRA,
 )
 
@@ -243,14 +274,17 @@ class AiMusicLightsRuntime:
         if self.perf_profile not in PERF_PROFILES:
             self.perf_profile = DEFAULT_PERF_PROFILE
         self.adaptive = LumenAdaptiveGovernor(profile=self.perf_profile)
+        self._matter_ws_url = str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL) or "").strip()
         self.matter_bridge = MatterNativeBridge(
             self.light_entities,
-            ws_url=str(cfg.get(CONF_MATTER_WS_URL, DEFAULT_MATTER_WS_URL)),
+            ws_url=self._matter_ws_url,
             mode=str(cfg.get(CONF_TRANSPORT_MODE, DEFAULT_TRANSPORT_MODE)),
         )
         self.group_manager = MatterGroupManager(server_supports_groupcast_invoke=False)
         self._state_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
+        self._discovery_lock = asyncio.Lock()
+        self._dispatched_targets: set[str] = set()
 
         async def _call_light(service_name: str, payload: dict[str, Any]) -> None:
             eid = str(payload.get("entity_id", ""))
@@ -267,7 +301,7 @@ class AiMusicLightsRuntime:
                 and self.matter_bridge.is_native_ready_for(eid)
             ):
                 tgt = self.matter_bridge.get_target(eid)
-                if tgt is not None:
+                if tgt is not None and tgt.available is True:
                     trans_sec = float(payload.get("transition", 0.0) or 0.0)
                     cmds: list[dict[str, Any]] = []
                     if "brightness_pct" in payload:
@@ -290,6 +324,7 @@ class AiMusicLightsRuntime:
                     if cmds:
                         if trace is not None:
                             trace.record("matter_native", commands=len(cmds))
+                        self._dispatched_targets.add(eid)
                         # A failed or timed-out invoke can already have reached the bulb.
                         # Leave retries to the bulb scheduler and never duplicate the cue via HA.
                         try:
@@ -310,6 +345,7 @@ class AiMusicLightsRuntime:
                     and not self._security_blocked()):
                 if trace is not None:
                     trace.record("universal")
+                self._dispatched_targets.add(eid)
                 await hass.services.async_call("light", service_name, payload, blocking=True)
 
         self.scheduler = MatterHyperScheduler(
@@ -505,7 +541,10 @@ class AiMusicLightsRuntime:
         _LOGGER.warning("LumenForge yielding to a security alert")
         try:
             await self.scheduler.async_preempt_and_fence()
-            await self.matter_bridge.async_stop_all_transitions()
+            targets = set(self._dispatched_targets)
+            self._dispatched_targets.clear()
+            if targets:
+                await self.matter_bridge.async_stop_all_transitions(targets)
         finally:
             await self.preemption.async_end_session(skip_restore=True)
             self._show_active = False
@@ -563,12 +602,16 @@ class AiMusicLightsRuntime:
 
     async def async_discover_matter_targets(self) -> dict[str, Any]:
         """Auto-discover node_id/endpoint/FeatureMap for configured Matter lights (read-only)."""
+        async with self._discovery_lock:
+            return await self._async_discover_matter_targets_locked()
+
+    async def _async_discover_matter_targets_locked(self) -> dict[str, Any]:
         if self._stopping:
             return {"status": "stopping", "mapped": 0}
         if self.matter_bridge.mode_requested == "universal":
             return {"status": "skipped_universal_mode", "mapped": 0}
 
-        if not self.matter_bridge.get_telemetry().get("connected"):
+        if not self._matter_ws_url and not self.matter_bridge.get_telemetry().get("connected"):
             auto_url = discover_matter_ws_url_from_hass(self.hass)
             if auto_url:
                 self.matter_bridge.set_ws_url(auto_url)
@@ -614,18 +657,19 @@ class AiMusicLightsRuntime:
 
         by_node_id: dict[int, dict[str, Any]] = {}
         for node in nodes:
-            if isinstance(node, dict) and node.get("node_id") is not None:
-                try:
-                    by_node_id[int(node["node_id"])] = node
-                except (TypeError, ValueError):
-                    continue
+            if isinstance(node, dict) and type(node.get("node_id")) is int and node["node_id"] > 0:
+                by_node_id[node["node_id"]] = node
 
         targets: list[MatterNodeTarget] = []
         for eid, (nid, pref_ep) in entity_map.items():
             node_rec = by_node_id.get(nid)
             if node_rec is None:
                 continue
-            parsed = parse_matter_node_attributes(node_rec, eid, preferred_endpoint=pref_ep)
+            try:
+                parsed = parse_matter_node_attributes(node_rec, eid, preferred_endpoint=pref_ep)
+            except Exception as exc:
+                _LOGGER.debug("Skipping malformed Matter node %s (%s)", nid, type(exc).__name__)
+                continue
             if parsed is None:
                 continue
             tgt, transport = parsed
@@ -793,21 +837,21 @@ class AiMusicLightsRuntime:
         """Validate, apply live, and persist light numbering/order, custom groups, and spatial mode."""
         allowed = frozenset(self.light_entities)
         if light_order is not None:
-            if not isinstance(light_order, list):
-                raise ValueError("light_order must be a list of configured entity IDs")
+            if not isinstance(light_order, list) or len(light_order) > 64:
+                raise ValueError("Invalid light_order payload")
             for item in light_order:
-                if str(item or "").strip() not in allowed:
-                    raise ValueError(f"Unconfigured light entity in light_order: {item}")
+                if not isinstance(item, str) or item.strip() not in allowed:
+                    raise ValueError("Unconfigured light entity in light_order")
             new_order = normalize_light_order(self.light_entities, light_order)
         else:
             new_order = list(self.light_entities)
 
         if light_groups is not None:
-            if not isinstance(light_groups, dict):
-                raise ValueError("light_groups must be a mapping of entity_id to group name")
+            if not isinstance(light_groups, dict) or len(light_groups) > 64:
+                raise ValueError("Invalid light_groups payload")
             for k in light_groups:
-                if str(k or "").strip() not in allowed:
-                    raise ValueError(f"Unconfigured light entity in light_groups: {k}")
+                if not isinstance(k, str) or k.strip() not in allowed:
+                    raise ValueError("Unconfigured light entity in light_groups")
             new_groups = normalize_light_groups(new_order, light_groups)
             if len(set(new_groups.values())) > 16:
                 raise ValueError("At most 16 distinct light groups are supported")
@@ -822,53 +866,59 @@ class AiMusicLightsRuntime:
 
         new_spatial = self.spatial_mode
         if spatial_mode is not None:
-            cand = str(spatial_mode or "").strip().lower()
+            cand = spatial_mode.strip().lower() if isinstance(spatial_mode, str) else ""
             if cand not in SPATIAL_MODES:
-                raise ValueError(f"Invalid spatial_mode: {spatial_mode}")
+                raise ValueError("Invalid spatial_mode")
             new_spatial = cand
 
-        self.light_entities = new_order
-        self.light_order = list(new_order)
-        self.light_groups = new_groups
-        self.group_order = new_group_order
-        self.spatial_mode = new_spatial
+        async with self._state_lock:
+            self.light_entities = new_order
+            self.light_order = list(new_order)
+            self.light_groups = new_groups
+            self.group_order = new_group_order
+            self.spatial_mode = new_spatial
 
-        self.scheduler.update_entity_order(self.light_entities)
-        self.director.update_lights(self.light_entities)
-        self.predictor.reset()
-        self.scheduler.flush_for_reconfigure()
+            self.scheduler.update_entity_order(self.light_entities)
+            self.director.update_lights(self.light_entities)
+            self.predictor.reset()
+            self.scheduler.flush_for_reconfigure()
 
-        # Persist in ConfigEntry options without triggering a disruptive Matter WS reload.
-        entries_api = getattr(self.hass, "config_entries", None)
-        if entries_api is not None and hasattr(entries_api, "async_update_entry"):
-            merged_options = {
-                **dict(getattr(self.entry, "data", {}) or {}),
-                **dict(getattr(self.entry, "options", {}) or {}),
-                CONF_LIGHTS: list(self.light_entities),
-                CONF_LIGHT_ORDER: list(self.light_order),
-                CONF_LIGHT_GROUPS: dict(self.light_groups),
-                CONF_GROUP_ORDER: list(self.group_order),
-                CONF_SPATIAL_MODE: self.spatial_mode,
-            }
-            self._ignore_next_reload = True
-            try:
-                entries_api.async_update_entry(self.entry, options=merged_options)
-            except Exception:
-                self._ignore_next_reload = False
-                raise
+            # Persist in ConfigEntry options without leaving _ignore_next_reload stuck on no-op writes.
+            entries_api = getattr(self.hass, "config_entries", None)
+            if entries_api is not None and hasattr(entries_api, "async_update_entry"):
+                merged_options = {
+                    **dict(getattr(self.entry, "data", {}) or {}),
+                    **dict(getattr(self.entry, "options", {}) or {}),
+                    CONF_LIGHTS: list(self.light_entities),
+                    CONF_LIGHT_ORDER: list(self.light_order),
+                    CONF_LIGHT_GROUPS: dict(self.light_groups),
+                    CONF_GROUP_ORDER: list(self.group_order),
+                    CONF_SPATIAL_MODE: self.spatial_mode,
+                }
+                self._ignore_next_reload = True
+                try:
+                    updated = entries_api.async_update_entry(self.entry, options=merged_options)
+                    if updated is False:
+                        self._ignore_next_reload = False
+                except Exception:
+                    self._ignore_next_reload = False
+                    raise
 
         self._wakeup.set()
         self._notify_ui(force=True)
         return self.get_light_layout_snapshot()
 
     def get_light_layout_snapshot(self) -> dict[str, Any]:
-        """Return ordered, numbered light layout with friendly names, groups, and live health."""
+        """Return ordered, numbered light layout with sanitized friendly names, groups, and live health."""
         sched_bulbs = {b["entity_id"]: b for b in self.scheduler.get_telemetry().get("bulbs", [])}
         items = []
         for idx, eid in enumerate(self.light_entities, start=1):
             st_obj = self.hass.states.get(eid)
             attrs = getattr(st_obj, "attributes", None) or {}
-            friendly = str(attrs.get("friendly_name") or eid)
+            raw_friendly = attrs.get("friendly_name")
+            friendly = _clean_group_name(raw_friendly) if isinstance(raw_friendly, str) else eid
+            if not friendly:
+                friendly = eid
             bs = sched_bulbs.get(eid, {})
             items.append({
                 "position": idx,
@@ -929,6 +979,7 @@ class AiMusicLightsRuntime:
                 raise HomeAssistantError("Calibration interrupted by security preemption.")
             self._status_label = "calibrating"
             self._notify_ui(force=True)
+            self._dispatched_targets.update(self.light_entities)
             try:
                 res = await self.scheduler.async_calibrate(should_abort_fn=lambda: not self.enabled or self._stopping or self._security_blocked())
                 # Sync empirically measured latencies into local HardwareProfileRegistry
@@ -1016,6 +1067,15 @@ class AiMusicLightsRuntime:
                     self._wakeup.clear()
                     try:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    next_deadline = time.monotonic()
+                    continue
+
+                if self.scheduler.is_calibrating:
+                    self._wakeup.clear()
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=1.0)
                     except asyncio.TimeoutError:
                         pass
                     next_deadline = time.monotonic()
@@ -1122,6 +1182,7 @@ class AiMusicLightsRuntime:
                     spatial_mode=self.spatial_mode,
                     light_groups=self.light_groups,
                     group_order=self.group_order,
+                    strip_entities=self.scheduler.get_strip_entities(),
                 )
                 if adaptive_dec.tick_scale < 1.0:
                     sleep_sec = min(2.0, sleep_sec / max(0.35, adaptive_dec.tick_scale))
@@ -1300,9 +1361,9 @@ class AiMusicLightsRuntime:
 
 
 async def async_require_control_admin(hass: HomeAssistant, context: Any) -> None:
-    """Apply the same authorization to integration services and entity controls."""
-    if context is None or context.user_id is None:
-        return
+    """Fail closed: require an active authenticated administrator context."""
+    if context is None or getattr(context, "user_id", None) is None:
+        raise HomeAssistantError("LumenForge control requires an active administrator account.")
     user = await hass.auth.async_get_user(context.user_id)
     if not user or not user.is_admin or not user.is_active:
         raise HomeAssistantError("LumenForge control requires an active administrator account.")
@@ -1366,10 +1427,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise HomeAssistantError(f"Invalid spatial mode: {mode}")
             rt.set_spatial_mode(mode)
 
-        hass.services.async_register(DOMAIN, "enable", _svc_enable)
-        hass.services.async_register(DOMAIN, "disable", _svc_disable)
-        hass.services.async_register(DOMAIN, "calibrate_lights", _svc_calibrate)
-        hass.services.async_register(DOMAIN, "refresh_matter_nodes", _svc_refresh_matter)
+        hass.services.async_register(DOMAIN, "enable", _svc_enable, schema=vol.Schema({}))
+        hass.services.async_register(DOMAIN, "disable", _svc_disable, schema=vol.Schema({}))
+        hass.services.async_register(DOMAIN, "calibrate_lights", _svc_calibrate, schema=vol.Schema({}))
+        hass.services.async_register(DOMAIN, "refresh_matter_nodes", _svc_refresh_matter, schema=vol.Schema({}))
         hass.services.async_register(
             DOMAIN,
             "set_spatial_mode",
@@ -1405,6 +1466,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up LumenForge from a ConfigEntry."""
     async_register_ws_commands(hass)
+    prev_runtime: AiMusicLightsRuntime | None = hass.data.get(DOMAIN, {}).get("runtime")
+    if prev_runtime is not None:
+        await prev_runtime.async_stop()
     runtime = AiMusicLightsRuntime(hass, entry)
     hass.data.setdefault(DOMAIN, {})["runtime"] = runtime
 

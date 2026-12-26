@@ -7,6 +7,21 @@ from dataclasses import dataclass
 from typing import Any
 
 
+_STRIP_HINTS: tuple[str, ...] = (
+    "strip",
+    "lightstrip",
+    "light_strip",
+    "ruban",
+    "bande",
+    "led_strip",
+    "l900",
+    "l920",
+    "l930",
+    "neon_rope",
+    "rope",
+)
+
+
 @dataclass(frozen=True)
 class LightCapability:
     """Normalized capabilities for a single Home Assistant light entity."""
@@ -19,6 +34,7 @@ class LightCapability:
     is_onoff_only: bool
     supports_color: bool
     supports_brightness: bool
+    device_type: str = "bulb"  # "bulb" | "strip"
 
 
 @dataclass(frozen=True)
@@ -50,8 +66,10 @@ def inspect_light_capability(entity_id: str, state_obj: Any) -> LightCapability:
     modes_raw = attrs.get("supported_color_modes") or []
     modes = {str(m).lower() for m in modes_raw}
 
-    min_k = int(attrs.get("min_color_temp_kelvin") or 2500)
-    max_k = int(attrs.get("max_color_temp_kelvin") or 6500)
+    raw_min_k = attrs.get("min_color_temp_kelvin")
+    raw_max_k = attrs.get("max_color_temp_kelvin")
+    min_k = int(raw_min_k) if type(raw_min_k) is int and 1500 <= raw_min_k <= 10000 else 2500
+    max_k = int(raw_max_k) if type(raw_max_k) is int and 1500 <= raw_max_k <= 10000 else 6500
     if min_k > max_k:
         min_k, max_k = max_k, min_k
 
@@ -74,6 +92,17 @@ def inspect_light_capability(entity_id: str, state_obj: Any) -> LightCapability:
     is_onoff_only = preferred == "onoff"
     supports_color = preferred in ("hs", "rgb", "xy", "color_temp")
     supports_brightness = not is_onoff_only
+    probe_text = " ".join(
+        str(x).lower()
+        for x in (
+            entity_id,
+            attrs.get("friendly_name", ""),
+            attrs.get("model", ""),
+            attrs.get("product", ""),
+        )
+        if x
+    )
+    device_type = "strip" if any(h in probe_text for h in _STRIP_HINTS) else "bulb"
     return LightCapability(
         entity_id=entity_id,
         available=available,
@@ -83,6 +112,7 @@ def inspect_light_capability(entity_id: str, state_obj: Any) -> LightCapability:
         is_onoff_only=is_onoff_only,
         supports_color=supports_color,
         supports_brightness=supports_brightness,
+        device_type=device_type,
     )
 
 
@@ -154,6 +184,7 @@ def build_service_payload(
     force_full: bool = False,
     single_cluster_only: bool = False,
     prefer_color_next: bool = False,
+    hold_color: bool = False,
 ) -> tuple[str, dict[str, Any], SentLightState, bool] | None:
     """Build a minimal Matter service call using Delta Channel Splitting.
 
@@ -192,6 +223,8 @@ def build_service_payload(
     waking_up = prev_state is None or not prev_state.is_on or force_full
     color_changed = color_info is not None and (waking_up or prev_state.color_sig != color_sig)
     brightness_changed = waking_up or prev_state.brightness_pct is None or abs(prev_state.brightness_pct - b_target) >= 2
+    if hold_color and not waking_up and brightness_changed:
+        color_changed = False
 
     if not color_changed and not brightness_changed:
         return None
