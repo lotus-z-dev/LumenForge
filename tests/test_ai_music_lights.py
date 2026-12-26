@@ -1071,7 +1071,10 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             select_pipewire_sink(pw_nodes, explicit_source="mic_in")
 
         # Fail closed when neither pactl/parec nor pw-dump/pw-cat exists
-        with mock.patch("linux_audio_bridge.shutil.which", return_value=None):
+        with (
+            mock.patch("linux_audio_bridge._resolve_trusted_bin", return_value=None),
+            mock.patch("linux_audio_bridge.shutil.which", return_value=None),
+        ):
             with self.assertRaises(RuntimeError):
                 detect_monitor_command()
 

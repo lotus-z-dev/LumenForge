@@ -56,11 +56,7 @@ def _child_env() -> dict[str, str]:
 
 
 def _resolve_trusted_bin(name: str) -> str | None:
-    for prefix in ("/usr/bin", "/bin", "/run/current-system/sw/bin"):
-        cand = os.path.join(prefix, name)
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return shutil.which(name)
+    return shutil.which(name, path="/usr/bin:/bin:/run/current-system/sw/bin")
 
 
 def _load_ha_token() -> str:
