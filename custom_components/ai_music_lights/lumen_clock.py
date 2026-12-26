@@ -83,6 +83,7 @@ class LumenClock:
         self._is_synced = False
         self._late_events_dropped = 0
         self._sync_resets = 0
+        self._last_discontinuity_reset_ts = -10.0
 
         now = time.monotonic()
         self._anchor_time = now
@@ -105,7 +106,15 @@ class LumenClock:
         return self._user_sync_offset_ms
 
     def set_user_sync_offset_ms(self, offset_ms: float) -> float:
-        self._user_sync_offset_ms = self._clamp_user_offset(offset_ms)
+        if isinstance(offset_ms, bool):
+            return self._user_sync_offset_ms
+        try:
+            val = float(offset_ms)
+        except (TypeError, ValueError):
+            return self._user_sync_offset_ms
+        if not math.isfinite(val):
+            return self._user_sync_offset_ms
+        self._user_sync_offset_ms = max(-250.0, min(250.0, val))
         return self._user_sync_offset_ms
 
     def reset(self, *, count_reset: bool = False) -> None:
@@ -130,14 +139,18 @@ class LumenClock:
             self._has_offset = True
             return False
 
-        # Re-establish baseline immediately on sudden sender clock jumps (> 500 ms).
+        # Re-establish baseline on sudden sender clock jumps (> 500 ms), rate-limited to prevent reset floods.
         if abs(raw_offset_ms - self._clock_offset_ms) > self._discontinuity_ms:
-            self._offset_samples.clear()
-            self._offset_samples.append((rx_ms, raw_offset_ms))
-            self._clock_offset_ms = raw_offset_ms
-            self._clock_drift_ppm = 0.0
-            self._sync_resets += 1
-            return True
+            now_sec = rx_ms / 1000.0
+            if (now_sec - self._last_discontinuity_reset_ts) >= 2.0:
+                self._last_discontinuity_reset_ts = now_sec
+                self._offset_samples.clear()
+                self._offset_samples.append((rx_ms, raw_offset_ms))
+                self._clock_offset_ms = raw_offset_ms
+                self._clock_drift_ppm = 0.0
+                self._sync_resets += 1
+                return True
+            return False
 
         self._offset_samples.append((rx_ms, raw_offset_ms))
         n = len(self._offset_samples)

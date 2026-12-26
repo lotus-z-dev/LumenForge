@@ -73,6 +73,10 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
     "number.lumenforge_matter_budget": { state: "28", attributes: {} },
     "number.lumenforge_music_sync_offset": { state: "0", attributes: {} },
     "select.lumenforge_performance_profile": { state: "adaptive", attributes: {} },
+    "sensor.lumenforge_status": {
+      state: "idle",
+      attributes: { ai_mode: "disabled", security_preempted: false },
+    },
     "sensor.custom_music_status": {
       state: "idle",
       attributes: { ai_backend: "deterministic_local", security_preempted: false },
@@ -92,10 +96,13 @@ test("discoverLumenForgeEntities finds entities dynamically including sync_offse
   assert.equal(found.budget_number, "number.lumenforge_matter_budget");
   assert.equal(found.sync_offset_number, "number.lumenforge_music_sync_offset");
   assert.equal(found.perf_profile_select, "select.lumenforge_performance_profile");
-  assert.equal(found.status_sensor, "sensor.custom_music_status");
+  assert.equal(found.status_sensor, "sensor.lumenforge_status");
 
-  const overridden = discoverLumenForgeEntities(states, { master_switch: "switch.my_override" });
-  assert.equal(overridden.master_switch, "switch.my_override");
+  // Non-LumenForge entity override must be rejected (confused-deputy protection).
+  const blocked = discoverLumenForgeEntities(states, { master_switch: "switch.my_override" });
+  assert.equal(blocked.master_switch, "switch.lumenforge_master");
+  const validOverride = discoverLumenForgeEntities(states, { master_switch: "switch.lumenforge_live_show_mode" });
+  assert.equal(validOverride.master_switch, "switch.lumenforge_live_show_mode");
 });
 
 test("LumenStudio i18n, 11-step setup wizard, and anonymized export blob", () => {
@@ -222,4 +229,24 @@ test("LumenDspEngine JS tracks 128 BPM dense commercial-style mix and matches Py
   );
   assert.ok(Math.abs(jsLast.bpm - pyDense.bpm) <= 0.5, `Dense JS=${jsLast.bpm} vs Py=${pyDense.bpm}`);
   assert.ok(Math.abs(jsLast.bpm_confidence - pyDense.conf) <= 0.05);
+});
+
+test("LumenDspEngine sanitizes NaN/Infinity PCM samples and reset() zeroes _ring", () => {
+  const engine = new LumenDspEngine({ sampleRate: 48000, fftSize: 1024, hopSize: 512 });
+  const poisoned = new Float32Array(2048);
+  poisoned[0] = Number.NaN;
+  poisoned[1] = Number.POSITIVE_INFINITY;
+  poisoned[2] = Number.NEGATIVE_INFINITY;
+  for (let i = 3; i < poisoned.length; i++) {
+    poisoned[i] = 0.25 * Math.sin((2.0 * Math.PI * 100.0 * i) / 48000);
+  }
+  const results = engine.processSamples(poisoned);
+  assert.ok(results.length > 0);
+  for (const r of results) {
+    for (const key of ["bass", "mid", "high", "energy", "loudness", "bpm", "bpm_confidence", "next_beat_ms"]) {
+      assert.ok(Number.isFinite(r[key]), `Expected finite ${key}, got ${r[key]}`);
+    }
+  }
+  engine.reset();
+  assert.ok(engine._ring.every((v) => v === 0), "Expected _ring to be zeroed after reset()");
 });

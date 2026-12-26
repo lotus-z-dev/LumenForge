@@ -9,7 +9,9 @@ import time
 
 
 def validate_finite_float(val: object, lo: float, hi: float, name: str) -> float:
-    """Parse and bound a numeric input, rejecting NaN, Inf, and non-numeric values."""
+    """Parse and bound a numeric input, rejecting bool, NaN, Inf, and non-numeric values."""
+    if isinstance(val, bool):
+        raise ValueError(f"Boolean not allowed for {name}")
     try:
         parsed = float(val)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:

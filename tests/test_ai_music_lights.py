@@ -37,7 +37,11 @@ def _install_ha_stubs() -> None:
         vol.Any = lambda *a: a
         vol.In = lambda a: a
         vol.Coerce = lambda t: t
+        vol.All = lambda *a: a
+        vol.Length = lambda **kw: ("Length", tuple(sorted(kw.items())))
+        vol.Range = lambda **kw: ("Range", tuple(sorted(kw.items())))
         vol.ALLOW_EXTRA = "ALLOW_EXTRA"
+        vol.PREVENT_EXTRA = "PREVENT_EXTRA"
         sys.modules["voluptuous"] = vol
 
     if "aiohttp" not in sys.modules:
@@ -684,7 +688,8 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(light_count, sum(domain == "light" for domain, _, _ in hass.service_calls))
             self.assertFalse(runtime.force_show)
             self.assertFalse(any(domain == "scene" and svc == "turn_on" for domain, svc, _ in hass.service_calls))
-            self.assertTrue(any(domain == "scene" and svc == "delete" for domain, svc, _ in hass.service_calls))
+            self.assertFalse(any(domain == "scene" and svc == "create" for domain, svc, _ in hass.service_calls))
+            self.assertFalse(runtime.preemption._snapshot_active)
         finally:
             await runtime.async_stop()
 
@@ -716,11 +721,11 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             runtime._wakeup.set()
             await asyncio.sleep(0.2)
             self.assertFalse(any(p.get("entity_id") == lamp for _, _, p in hass.service_calls[start:]))
-            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "tab"})
+            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "tab", "seq": 1, "session_id": "silent_tab"})
             runtime._wakeup.set()
             await asyncio.sleep(0.1)
             self.assertTrue(runtime._show_active)
-            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "linux"})
+            runtime.audio_store.ingest({"bass": 0, "mid": 0, "high": 0, "is_silent": True, "source": "linux", "seq": 2, "session_id": "silent_linux"})
             runtime._wakeup.set()
             async with asyncio.timeout(1):
                 while runtime._show_active:
@@ -755,12 +760,14 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
         hass.states_map[TEST_SECURITY_ALERT] = FakeState("off")
         hass.service_calls.clear()
         await pm.async_end_session()
-        self.assertFalse(any(d == "scene" and s == "turn_on" for d, s, _ in hass.service_calls))
-        self.assertTrue(any(d == "scene" and s == "delete" for d, s, _ in hass.service_calls))
+        self.assertFalse(any(d == "scene" for d, _, _ in hass.service_calls))
+        self.assertFalse(any(d == "light" for d, _, _ in hass.service_calls))
+        self.assertFalse(pm._snapshot_active)
 
-        # 4. Unconfigured NIX-SOC (empty list) still runs normally
+        # 4. Unconfigured NIX-SOC (empty list) still runs normally with guard_unconfigured reason
         pm_none = PreemptionManager(hass, lambda p: None, preempt_entities=[], security_guard=True)
         self.assertFalse(pm_none.is_preempted())
+        self.assertEqual(pm_none.preemption_reason, "guard_unconfigured")
 
     async def test_security_preemption_lock_prevents_midflight_race(self) -> None:
         hass = FakeHass()
@@ -768,17 +775,23 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             hass.states_map[eid] = FakeState("on", {"supported_color_modes": ["hs"]})
         hass.states_map[TEST_SECURITY_ALERT] = FakeState("off")
 
-        async def _slow_scene_call(domain: str, service: str, data: dict, blocking: bool = False) -> None:
-            hass.service_calls.append((domain, service, dict(data)))
-            if domain == "scene" and service == "create":
-                hass.states_map[TEST_SECURITY_ALERT] = FakeState("on")
-
-        hass.services = types.SimpleNamespace(async_call=_slow_scene_call)
         pm = PreemptionManager(hass, lambda p: None, preempt_entities=[TEST_SECURITY_ALERT], security_guard=True, restore_scene=True)
+        # Simulate invalidation fired during capture: in-memory capture must abort cleanly and never use global scene.*
+        orig_get = hass.states.get
+        injected = False
+
+        def _racing_get(eid: str):
+            nonlocal injected
+            if eid == TEST_LIGHTS[0] and not injected:
+                injected = True
+                pm.invalidate_snapshot()
+            return orig_get(eid)
+
+        hass.states.get = _racing_get
         ok = await pm.async_begin_session(TEST_LIGHTS)
         self.assertFalse(ok)
         self.assertFalse(pm._snapshot_active)
-        self.assertTrue(any(d == "scene" and s == "delete" for d, s, _ in hass.service_calls))
+        self.assertFalse(any(d == "scene" for d, _, _ in hass.service_calls))
 
     async def test_alert_cancels_restore_even_if_it_clears_before_cleanup(self) -> None:
         hass = FakeHass()
@@ -806,7 +819,8 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
         hass.states_map[TEST_SECURITY_ALERT] = FakeState("off")
         await asyncio.wait_for(restore, timeout=1)
         self.assertTrue(cancelled.is_set())
-        self.assertEqual([service for _, service, _ in hass.service_calls], ["create", "turn_on", "delete"])
+        # In-memory restore dispatches light.turn_on directly (zero global scene.create/scene.delete).
+        self.assertEqual([(d, s) for d, s, _ in hass.service_calls], [("light", "turn_on")])
 
     async def test_runtime_alert_fences_active_calibration_without_waiting_for_state_lock(self) -> None:
         hass = FakeHass()
@@ -821,6 +835,7 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
         runtime = AiMusicLightsRuntime(hass, entry)
         probe = asyncio.Event()
         halted = asyncio.Event()
+        stopped_targets: list[set[str] | None] = []
 
         async def call(domain, service, data, blocking=False):
             hass.service_calls.append((domain, service, data))
@@ -828,7 +843,8 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
                 probe.set()
                 await asyncio.Future()
 
-        async def stop_transitions():
+        async def stop_transitions(target_entities=None):
+            stopped_targets.append(target_entities)
             halted.set()
             return 0
 
@@ -846,6 +862,7 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(halted.wait(), timeout=1)
             await asyncio.wait_for(calibration, timeout=1)
             await asyncio.wait_for(fence, timeout=1)
+            self.assertEqual(stopped_targets, [{eid}])
             self.assertEqual([svc for domain, svc, _ in hass.service_calls if domain == "light"], ["turn_on"])
             self.assertFalse(any(domain == "scene" and svc == "turn_on" for domain, svc, _ in hass.service_calls))
         finally:
@@ -864,7 +881,10 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
             await async_require_control_admin(hass, context)
         user.is_active = True
         await async_require_control_admin(hass, context)
-        await async_require_control_admin(hass, types.SimpleNamespace(user_id=None))
+        with self.assertRaisesRegex(Exception, "active administrator"):
+            await async_require_control_admin(hass, types.SimpleNamespace(user_id=None))
+        with self.assertRaisesRegex(Exception, "active administrator"):
+            await async_require_control_admin(hass, None)
 
     def test_audio_replay_across_sessions_and_rate_limited_notifications(self) -> None:
         store = AudioFrameStore()
@@ -965,16 +985,22 @@ class TestPreemptionEntityMatchingAndSecurity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             store.ingest({"bass": 0.3, "mid": 0.3, "high": 0.2, "beat": False, "source": "tab", "seq": 1, "session_id": "s1"}, now=10.0)
         )
-        # Beat arrives 10ms later (>20Hz): rate-dropped for scalar spam, but beat MUST be latched!
+        # Beat arrives 10ms later (>20Hz): rejected BEFORE mutating beat latch (anti-flood Zero Trust rule).
         self.assertFalse(
             store.ingest({"bass": 0.9, "mid": 0.5, "high": 0.2, "beat": True, "source": "tab", "seq": 2, "session_id": "s1"}, now=10.01)
         )
         self.assertEqual(store.rate_dropped_frames, 1)
         active = store.get_active_frame(now=10.02, consume_beat=True)
         self.assertIsNotNone(active)
-        self.assertTrue(active.beat)
-        # Once consumed, beat does not repeat spuriously
-        active2 = store.get_active_frame(now=10.03, consume_beat=True)
+        self.assertFalse(active.beat)
+        # Accepted beat frame after rate window IS latched and cleared after consumption.
+        self.assertTrue(
+            store.ingest({"bass": 0.9, "mid": 0.5, "high": 0.2, "beat": True, "source": "tab", "seq": 3, "session_id": "s1"}, now=10.10)
+        )
+        active_beat = store.get_active_frame(now=10.11, consume_beat=True)
+        self.assertIsNotNone(active_beat)
+        self.assertTrue(active_beat.beat)
+        active2 = store.get_active_frame(now=10.12, consume_beat=True)
         self.assertIsNotNone(active2)
         self.assertFalse(active2.beat)
 
@@ -1472,7 +1498,7 @@ class TestPhase4LumenRenderAndPredict(unittest.TestCase):
 
 class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
     def test_matter_native_ssrf_featuremap_batching_and_least_privilege(self) -> None:
-        self.assertTrue(is_safe_matter_server_url("wss://10.50.41.165:5580/ws"))
+        self.assertTrue(is_safe_matter_server_url("wss://10.0.0.50:5580/ws"))
         self.assertTrue(is_safe_matter_server_url("wss://127.0.0.1:5580/ws"))
         self.assertTrue(is_safe_matter_server_url("ws://localhost:5580/ws"))
         self.assertTrue(is_safe_matter_server_url("ws://[::1]:5580/ws"))
@@ -1480,11 +1506,11 @@ class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
             "ws://10.0.0.25:5580/ws",
             "ws://matter.lan:5580/ws",
             "ws://matter-server:5580/ws",
-            "http://10.50.41.165:5580/ws",
+            "http://10.0.0.50:5580/ws",
             "ws://169.254.169.254:5580/ws",
             "ws://8.8.8.8:5580/ws",
-            "ws://user:pass@10.50.41.165:5580/ws",
-            "wss://10.50.41.165:5580/ws?x=1",
+            "ws://user:pass@10.0.0.50:5580/ws",
+            "wss://10.0.0.50:5580/ws?x=1",
         ):
             self.assertFalse(is_safe_matter_server_url(bad), f"Expected blocked WS URL: {bad}")
 
@@ -1527,7 +1553,7 @@ class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
         with self.assertRaises(PermissionError):
             build_ws_invoke_payload(tapo, [{"cluster_id": CLUSTER_GROUPS, "command_name": "AddGroup", "payload": {}}], message_id="m2")
 
-        bridge = MatterNativeBridge(["light.bulb_1"], ws_url="wss://10.50.41.165:5580/ws", mode="auto")
+        bridge = MatterNativeBridge(["light.bulb_1"], ws_url="wss://10.0.0.50:5580/ws", mode="auto")
         bridge.register_targets([
             tapo,
             MatterNodeTarget(entity_id="light.unconfigured_other", node_id=199),
@@ -1641,10 +1667,10 @@ class TestPhase5To8MatterAndIntelligence(unittest.TestCase):
             self.assertIsNone(res_pub)
         with mock.patch(
             "ai_music_lights.matter_native.socket.getaddrinfo",
-            return_value=[(2, 1, 6, "", ("10.50.41.165", 5580))],
+            return_value=[(2, 1, 6, "", ("10.0.0.50", 5580))],
         ):
             res_ok = asyncio.run(async_verify_matter_host_resolution("wss://matter.lan:5580/ws"))
-            self.assertEqual(res_ok, "10.50.41.165")
+            self.assertEqual(res_ok, "10.0.0.50")
 
         addresses = [(2, 1, 6, "", (address, 5580)) for address in ("127.0.0.1", "10.0.0.25")]
         with mock.patch("ai_music_lights.matter_native.socket.getaddrinfo", return_value=addresses):
@@ -1772,12 +1798,12 @@ class TestV310MatterAutoDiscovery(unittest.IsolatedAsyncioTestCase):
     def test_discover_matter_ws_url_from_hass_ssrf_enforced(self) -> None:
         safe_hass = types.SimpleNamespace(
             config_entries=types.SimpleNamespace(
-                async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.50.41.165:5580/ws"}, options={})]
+                async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.0.0.50:5580/ws"}, options={})]
                 if dom == "matter"
                 else []
             )
         )
-        self.assertEqual(discover_matter_ws_url_from_hass(safe_hass), "wss://10.50.41.165:5580/ws")
+        self.assertEqual(discover_matter_ws_url_from_hass(safe_hass), "wss://10.0.0.50:5580/ws")
 
         unsafe_hass = types.SimpleNamespace(
             config_entries=types.SimpleNamespace(
@@ -1790,7 +1816,7 @@ class TestV310MatterAutoDiscovery(unittest.IsolatedAsyncioTestCase):
         hass = FakeHass()
         hass.states_map["light.bulb_105"] = FakeState("on", {"supported_color_modes": ["hs"]})
         hass.config_entries = types.SimpleNamespace(
-            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.50.41.165:5580/ws"}, options={})]
+            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.0.0.50:5580/ws"}, options={})]
             if dom == "matter"
             else []
         )
@@ -2624,7 +2650,7 @@ class TestV351TapoMatterStability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("code=0", str(rej))
 
         rej_clean = MatterRejectedError(0, "[closed] Channel is closed")
-        self.assertIn("Channel is closed", str(rej_clean))
+        self.assertIn("channel_closed", str(rej_clean))
 
     async def test_per_bulb_rate_cap_and_dual_cluster_universal_debit_prevent_domino(self) -> None:
         # 5 offline bulbs + 1 surviving online bulb with global budget 15 must NOT hammer the survivor.
@@ -2908,7 +2934,7 @@ class TestV360AntiOverloadOrderingGroupsAndPunch(unittest.IsolatedAsyncioTestCas
         from ai_music_lights.matter_native import MatterRejectedError
 
         bulbs = ["light.bath_1", "light.bath_2", "light.bath_3", "light.living_lamp", "light.entry_lamp"]
-        bridge = MatterNativeBridge(bulbs, ws_url="wss://10.50.41.165:5580/ws", mode="auto", timeout_sec=0.05)
+        bridge = MatterNativeBridge(bulbs, ws_url="wss://10.0.0.50:5580/ws", mode="auto", timeout_sec=0.05)
         bridge.register_targets([
             MatterNodeTarget(entity_id=eid, node_id=100 + i, max_paths_per_invoke=1)
             for i, eid in enumerate(bulbs)
@@ -3194,8 +3220,9 @@ class TestV370MatterAttrFixAndCuratedShows(unittest.IsolatedAsyncioTestCase):
         hass.states_map["light.tapo_106"] = FakeState("unavailable")
         hass.service_calls.clear()
         await pm.async_end_session()
-        self.assertFalse(any(d == "scene" and s == "turn_on" for d, s, _ in hass.service_calls))
-        self.assertTrue(any(d == "scene" and s == "delete" for d, s, _ in hass.service_calls))
+        self.assertFalse(any(d == "scene" for d, _, _ in hass.service_calls))
+        self.assertFalse(any(d == "light" for d, _, _ in hass.service_calls))
+        self.assertFalse(pm._snapshot_active)
 
     def test_16_curated_shows_distinct_repeatable_holidays_and_hypnosis(self) -> None:
         from ai_music_lights.const import SHOW_EFFECTS, canonical_effect
@@ -3338,7 +3365,7 @@ class TestV371MatterNodeDeviceAddressFix(unittest.IsolatedAsyncioTestCase):
         hass = FakeHass()
         hass.states_map["light.entry_lamp"] = FakeState("on", {"supported_color_modes": ["hs"]})
         hass.config_entries = types.SimpleNamespace(
-            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.50.41.165:5580/ws"}, options={})]
+            async_entries=lambda dom: [types.SimpleNamespace(data={"url": "wss://10.0.0.50:5580/ws"}, options={})]
             if dom == "matter"
             else []
         )
@@ -3432,6 +3459,95 @@ class TestV371MatterNodeDeviceAddressFix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tgt.endpoint_id, 1)
         self.assertEqual(tgt.max_paths_per_invoke, 1)
         self.assertTrue(tgt.available)
+
+
+class TestZeroTrustHardeningRegressions(unittest.IsolatedAsyncioTestCase):
+    """Dedicated Zero Trust regression tests for Lot 1 + Lot 2 fixes."""
+
+    def test_ipv4_mapped_ipv6_ssrf_and_blocked_matter_ports(self) -> None:
+        self.assertFalse(is_safe_matter_server_url("wss://[::ffff:169.254.169.254]:443/ws"))
+        self.assertFalse(is_safe_matter_server_url("wss://[::ffff:0.0.0.0]:5580/ws"))
+        self.assertFalse(is_safe_matter_server_url("wss://10.0.0.50:8123/ws"))
+        self.assertTrue(is_safe_matter_server_url("wss://10.0.0.50:8443/ws"))
+        self.assertTrue(is_safe_matter_server_url("ws://[::1]:5580/ws"))
+
+    async def test_ignore_next_reload_cleared_when_update_entry_returns_false(self) -> None:
+        hass = FakeHass()
+        hass.states_map["light.entry_lamp"] = FakeState("on", {"friendly_name": "Entry"})
+        entry = types.SimpleNamespace(
+            entry_id="zt_reload",
+            data={"light_entities": ["light.entry_lamp"], "preempt_entities": [TEST_SECURITY_ALERT]},
+            options={},
+        )
+        hass.config_entries = types.SimpleNamespace(async_update_entry=mock.Mock(return_value=False))
+        rt = AiMusicLightsRuntime(hass, entry)
+        await rt.async_update_light_layout(light_order=["light.entry_lamp"])
+        self.assertFalse(rt._ignore_next_reload)
+
+    async def test_unavailable_matter_target_rejected_in_native_and_groupcast(self) -> None:
+        bridge = MatterNativeBridge(["light.l1"], ws_url="wss://10.0.0.50:8443/ws", mode="matter_native")
+        bridge._connected = True
+        tgt = MatterNodeTarget(entity_id="light.l1", node_id=10, available=False)
+        bridge.register_targets([tgt])
+        self.assertFalse(bridge.is_native_ready_for("light.l1"))
+        with self.assertRaises(ConnectionError):
+            await bridge.async_send_commands("light.l1", [build_level_command(50, 0.0)])
+
+        gm = MatterGroupManager(server_supports_groupcast_invoke=True)
+        gm.inspect_targets([MatterNodeTarget(entity_id="light.l1", node_id=10, available=False), MatterNodeTarget(entity_id="light.l2", node_id=11, available=True)])
+        grp = gm.plan_group(1, "room", ["light.l1", "light.l2"], targets={
+            "light.l1": MatterNodeTarget(entity_id="light.l1", node_id=10, available=False),
+            "light.l2": MatterNodeTarget(entity_id="light.l2", node_id=11, available=True),
+        })
+        self.assertEqual(grp.effective_transport, "unicast_fallback")
+        self.assertEqual(grp.fallback_reason, "member_unavailable:light.l1")
+
+    def test_audio_store_requires_session_id_and_positive_seq_and_isolates_users(self) -> None:
+        store = AudioFrameStore()
+        with self.assertRaises(ValueError):
+            store.ingest({"bass": 0.1, "mid": 0.1, "high": 0.1}, now=1.0, user_id="u1")
+        with self.assertRaises(ValueError):
+            store.ingest({"bass": 0.1, "mid": 0.1, "high": 0.1, "seq": 0, "session_id": "s1"}, now=1.0, user_id="u1")
+        # User u2 creating 5 sessions must not evict u1's watermark.
+        store.ingest({"bass": 0.1, "mid": 0.1, "high": 0.1, "seq": 5, "session_id": "u1_s"}, now=1.0, user_id="u1")
+        for idx in range(5):
+            store.ingest({"bass": 0.1, "mid": 0.1, "high": 0.1, "seq": 1, "session_id": f"u2_s{idx}"}, now=2.0 + idx, user_id="u2")
+        with self.assertRaisesRegex(ValueError, "replayed"):
+            store.ingest({"bass": 0.1, "mid": 0.1, "high": 0.1, "seq": 4, "session_id": "u1_s"}, now=8.0, user_id="u1")
+
+    async def test_director_handles_non_dict_tags_and_rejects_bool_nan_energy(self) -> None:
+        resp = mock.AsyncMock()
+        resp.__aenter__.return_value = types.SimpleNamespace(
+            status=200,
+            content=types.SimpleNamespace(read=mock.AsyncMock(return_value=b"[]")),
+        )
+        session = types.SimpleNamespace(get=mock.Mock(return_value=resp))
+        director = AiLightingDirector(session, "http://127.0.0.1:11434", "qwen2.5:3b", ["light.l1"], ollama_enabled=True)
+        self.assertFalse(await director.async_probe_ollama())
+        base = director.get_initial_plan("Song", "Artist", "music")
+        out_bool = director.validate_ai_response({"energy": True, "effect": "unknown_eff"}, base)
+        self.assertEqual(out_bool.energy, base.energy)
+        self.assertEqual(out_bool.recommended_effect, base.recommended_effect)
+        out_nan = director.validate_ai_response({"energy": float("nan")}, base)
+        self.assertEqual(out_nan.energy, base.energy)
+
+    def test_cli_validate_endpoint_url_rejects_plaintext_remote_and_file_scheme(self) -> None:
+        import importlib.util
+        cli_path = pathlib.Path(__file__).resolve().parents[1] / "ai_music_lights.py"
+        if not cli_path.is_file():
+            self.skipTest("optional local ai_music_lights.py is not present in this checkout")
+        spec = importlib.util.spec_from_file_location("lf_cli_mod", str(cli_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.validate_endpoint_url("http://127.0.0.1:8123", name="HA_URL"), "http://127.0.0.1:8123")
+        self.assertEqual(mod.validate_endpoint_url("https://192.0.2.10:8443", name="HA_URL"), "https://192.0.2.10:8443")
+        with self.assertRaises(ValueError):
+            mod.validate_endpoint_url("http://192.0.2.10:8123", name="HA_URL")
+        with self.assertRaises(ValueError):
+            mod.validate_endpoint_url("file:///etc/passwd", name="HA_URL")
+        with self.assertRaises(ValueError):
+            mod.validate_endpoint_url("https://169.254.169.254/latest", name="HA_URL")
 
 
 if __name__ == "__main__":

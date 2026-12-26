@@ -183,6 +183,9 @@ class MatterGroupManager:
                 cap = self._capabilities.get(eid)
                 tgt = targets.get(eid) if targets else None
                 if tgt is not None:
+                    if tgt.available is not True:
+                        reason = f"member_unavailable:{eid}"
+                        break
                     node_ids.append(tgt.node_id)
                 if cap is None:
                     reason = f"missing_capability_profile:{eid}"

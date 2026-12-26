@@ -50,8 +50,10 @@ def inspect_light_capability(entity_id: str, state_obj: Any) -> LightCapability:
     modes_raw = attrs.get("supported_color_modes") or []
     modes = {str(m).lower() for m in modes_raw}
 
-    min_k = int(attrs.get("min_color_temp_kelvin") or 2500)
-    max_k = int(attrs.get("max_color_temp_kelvin") or 6500)
+    raw_min_k = attrs.get("min_color_temp_kelvin")
+    raw_max_k = attrs.get("max_color_temp_kelvin")
+    min_k = int(raw_min_k) if type(raw_min_k) is int and 1500 <= raw_min_k <= 10000 else 2500
+    max_k = int(raw_max_k) if type(raw_max_k) is int and 1500 <= raw_max_k <= 10000 else 6500
     if min_k > max_k:
         min_k, max_k = max_k, min_k
 

@@ -1,4 +1,4 @@
-"""Sensor platform for LumenForge (Low-Churn Status Sensor — Zero Volatile Recorder Writes)."""
+"""Sensor platform for LumenForge (Low-Churn Coarse Status Sensor — Zero Sensitive Leaks)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ async def async_setup_entry(
 
 
 class AiMusicLightsStatusSensor(SensorEntity):
-    """Low-churn coarse status sensor (high-frequency telemetry stays in WebSocket RAM only)."""
+    """Low-churn coarse status sensor (detailed diagnostics stay in admin-only WS RAM)."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -37,32 +37,54 @@ class AiMusicLightsStatusSensor(SensorEntity):
         self._runtime = runtime
         self._attr_device_info = device_info_for_entry(entry_id)
         self._last_published: tuple[str, tuple[tuple[str, Any], ...]] | None = None
+        self._cached_state: str = "idle"
+        self._cached_attrs: dict[str, Any] = {}
+
+    def _build_public_state(self) -> tuple[str, dict[str, Any]]:
+        snap = self._runtime.get_telemetry_snapshot()
+        raw_status = str(snap.get("status", "idle"))
+        # Do not leak internal security-sensor failure modes or raw LLM infra to non-admins.
+        if raw_status == "preempted_by_security":
+            coarse_status = "paused"
+        elif raw_status in ("idle", "active", "paused", "disabled", "calibrating"):
+            coarse_status = raw_status
+        else:
+            coarse_status = "active" if snap.get("enabled") else "disabled"
+
+        ai_backend = str(snap.get("ai_backend", ""))
+        ai_mode = "enabled" if ai_backend.startswith("ollama:") else "disabled"
+        attrs: dict[str, Any] = {
+            "effect": snap["effect"],
+            "palette": snap["palette"],
+            "spatial_mode": snap.get("spatial_mode", "ordered"),
+            "ai_mode": ai_mode,
+            "audio_source": snap["audio_source"],
+            "online_lights": snap["online_lights"],
+            "security_preempted": bool(snap["security_preempted"]),
+        }
+        return coarse_status, attrs
 
     async def async_added_to_hass(self) -> None:
         @callback
         def _refresh() -> None:
-            sig = (self.native_value, tuple(sorted(self.extra_state_attributes.items())))
+            state_val, attrs = self._build_public_state()
+            sig = (state_val, tuple(sorted(attrs.items())))
             if sig != self._last_published:
+                self._cached_state = state_val
+                self._cached_attrs = attrs
                 self._last_published = sig
                 self.async_write_ha_state()
 
+        state_val, attrs = self._build_public_state()
+        self._cached_state = state_val
+        self._cached_attrs = attrs
+        self._last_published = (state_val, tuple(sorted(attrs.items())))
         self.async_on_remove(async_dispatcher_connect(self.hass, SIGNAL_STATE_UPDATE, _refresh))
 
     @property
     def native_value(self) -> str:
-        return str(self._runtime.get_telemetry_snapshot().get("status", "idle"))
+        return self._cached_state
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        snap = self._runtime.get_telemetry_snapshot()
-        return {
-            "effect": snap["effect"],
-            "palette": snap["palette"],
-            "spatial_mode": snap.get("spatial_mode", "ordered"),
-            "mood": snap["mood"],
-            "ai_backend": snap["ai_backend"],
-            "audio_source": snap["audio_source"],
-            "online_lights": snap["online_lights"],
-            "security_preempted": snap["security_preempted"],
-            "preemption_reason": snap["preemption_reason"],
-        }
+        return dict(self._cached_attrs)

@@ -20,18 +20,64 @@ import json
 import math
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import ssl
+import stat
 import struct
 import subprocess
 import sys
 import time
 from urllib.parse import urlparse
-import uuid
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _DEFAULT_SAMPLE_RATE = 44100
+_PULSE_MONITOR_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}\.monitor$")
+_PW_NODE_ID_RE = re.compile(r"^\d{1,10}$")
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._:@()/-]{1,128}$")
+_HTTP_101_RE = re.compile(r"^HTTP/1\.1 101(?:\s|$)")
+_MAX_SEQ = 1_999_000_000
+
+
+def _term_safe(raw: object, max_len: int = 128) -> str:
+    return json.dumps(str(raw or "")[:max_len], ensure_ascii=True)
+
+
+def _child_env() -> dict[str, str]:
+    """Build a minimal environment for audio subprocesses without HA_TOKEN."""
+    env: dict[str, str] = {"PATH": "/usr/bin:/bin"}
+    for key in ("XDG_RUNTIME_DIR", "PULSE_SERVER", "PIPEWIRE_REMOTE", "HOME", "LANG"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _resolve_trusted_bin(name: str) -> str | None:
+    for prefix in ("/usr/bin", "/bin", "/run/current-system/sw/bin"):
+        cand = os.path.join(prefix, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which(name)
+
+
+def _load_ha_token() -> str:
+    token_file = os.environ.get("HA_TOKEN_FILE", "").strip()
+    if token_file:
+        fd = os.open(token_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+                raise ValueError("Invalid HA_TOKEN_FILE")
+            raw = os.read(fd, 4097)
+            if len(raw) > 4096:
+                raise ValueError("HA_TOKEN_FILE too large")
+            return raw.decode("utf-8").strip()
+        finally:
+            os.close(fd)
+    return os.environ.get("HA_TOKEN", "").strip()
 
 
 def _load_lumen_dsp_engine():
@@ -85,21 +131,22 @@ def select_pulse_monitor(
 
     if explicit_source is not None:
         target = explicit_source.strip()
-        if not target.endswith(".monitor"):
+        if not _PULSE_MONITOR_RE.match(target):
             raise RuntimeError(
-                f"Refusing non-monitor audio source '{target}' (microphone capture is forbidden)."
+                f"Refusing invalid or non-monitor audio source {_term_safe(target)} (microphone capture is forbidden)."
             )
         if target not in monitors:
-            raise RuntimeError(f"Requested monitor source '{target}' was not found.")
+            raise RuntimeError(f"Requested monitor source {_term_safe(target)} was not found.")
         return target
 
     if default_sink:
         candidate = f"{default_sink.strip()}.monitor"
-        if candidate in monitors:
+        if _PULSE_MONITOR_RE.match(candidate) and candidate in monitors:
             return candidate
 
-    if monitors:
-        return monitors[0]
+    for mon in monitors:
+        if _PULSE_MONITOR_RE.match(mon):
+            return mon
 
     raise RuntimeError(
         "No verified output .monitor source found via pactl; failing closed to prevent mic capture."
@@ -136,17 +183,17 @@ def select_pipewire_sink(
             input_names.add(node_name)
             if node_id:
                 input_names.add(node_id)
-        elif media_class == "Audio/Sink" and node_id:
+        elif media_class == "Audio/Sink" and _PW_NODE_ID_RE.match(node_id):
             sinks.append((node_id, node_name or node_id))
 
     if explicit_source is not None:
         target = explicit_source.strip()
         if target in input_names:
-            raise RuntimeError(f"Refusing Audio/Source input '{target}' (microphone capture is forbidden).")
+            raise RuntimeError(f"Refusing Audio/Source input {_term_safe(target)} (microphone capture is forbidden).")
         for sid, sname in sinks:
-            if target in (sid, sname):
+            if target in (sid, sname) and _PW_NODE_ID_RE.match(sid):
                 return (sid, sname)
-        raise RuntimeError(f"Requested PipeWire Audio/Sink '{target}' not found.")
+        raise RuntimeError(f"Requested PipeWire Audio/Sink {_term_safe(target)} not found.")
 
     if sinks:
         return sinks[0]
@@ -163,27 +210,32 @@ def detect_monitor_command(
     """Build a verified output-monitor capture command; never falls back to a microphone."""
     rate = max(16000, min(96000, int(sample_rate)))
 
-    if shutil.which("parec") and shutil.which("pactl"):
+    parec_bin = _resolve_trusted_bin("parec")
+    pactl_bin = _resolve_trusted_bin("pactl")
+    child_env = _child_env()
+    if parec_bin and pactl_bin:
         src_proc = subprocess.run(
-            ["pactl", "list", "short", "sources"],
+            [pactl_bin, "list", "short", "sources"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
+            env=child_env,
         )
         if src_proc.returncode == 0:
             sink_proc = subprocess.run(
-                ["pactl", "get-default-sink"],
+                [pactl_bin, "get-default-sink"],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                env=child_env,
             )
             default_sink = sink_proc.stdout.strip() if sink_proc.returncode == 0 else None
             monitor = select_pulse_monitor(src_proc.stdout, default_sink, explicit_source)
             return (
                 [
-                    "parec",
+                    parec_bin,
                     "--format=s16le",
                     "--channels=1",
                     f"--rate={rate}",
@@ -192,19 +244,22 @@ def detect_monitor_command(
                 monitor,
             )
 
-    if shutil.which("pw-cat") and shutil.which("pw-dump"):
+    pw_cat_bin = _resolve_trusted_bin("pw-cat")
+    pw_dump_bin = _resolve_trusted_bin("pw-dump")
+    if pw_cat_bin and pw_dump_bin:
         dump_proc = subprocess.run(
-            ["pw-dump"],
+            [pw_dump_bin],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
+            env=child_env,
         )
         if dump_proc.returncode == 0:
             sink_id, sink_name = select_pipewire_sink(dump_proc.stdout, explicit_source)
             return (
                 [
-                    "pw-cat",
+                    pw_cat_bin,
                     "--record",
                     "--format=s16",
                     "--channels=1",
@@ -332,7 +387,12 @@ class _StdlibWsClient:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        ssl_ctx = ssl.create_default_context() if use_tls else None
+        ssl_ctx = None
+        if use_tls:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.check_hostname = True
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ssl_ctx),
             timeout=self._timeout,
@@ -357,8 +417,10 @@ class _StdlibWsClient:
                 self._reader.readuntil(b"\r\n\r\n"),
                 timeout=self._timeout,
             )
+            if len(raw_hdr) > 8192:
+                raise RuntimeError("WebSocket handshake headers too large")
             lines = raw_hdr.decode("latin-1").split("\r\n")
-            if not lines or " 101 " not in lines[0]:
+            if not lines or not _HTTP_101_RE.match(lines[0]):
                 raise RuntimeError("WebSocket handshake rejected")
 
             headers: dict[str, str] = {}
@@ -460,15 +522,16 @@ async def stream_loopback(
     sample_rate: int = _DEFAULT_SAMPLE_RATE,
 ) -> None:
     """Connect to Home Assistant WebSocket and stream LumenDSP + NeuralBeat frames from a verified monitor."""
+    rate = max(16000, min(96000, int(sample_rate)))
     dsp_cls = _load_lumen_dsp_engine()
-    engine = dsp_cls(sample_rate=sample_rate, fft_size=1024, hop_size=512)
+    engine = dsp_cls(sample_rate=rate, fft_size=1024, hop_size=512)
     ws_url = build_ws_url(ha_url)
-    cmd, chosen_label = detect_monitor_command(explicit_source=explicit_source, sample_rate=sample_rate)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    cmd, chosen_label = detect_monitor_command(explicit_source=explicit_source, sample_rate=rate)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_child_env())
 
     msg_id = 1
     seq = 0
-    session_id = uuid.uuid4().hex[:12]
+    session_id = f"linux_{secrets.token_hex(16)}"
     last_send_ts = 0.0
     min_send_interval = 1.0 / 18.0
     # 512 mono s16le samples per hop (~11.6 ms @ 44.1 kHz)
@@ -483,7 +546,7 @@ async def stream_loopback(
             if auth_resp.get("type") != "auth_ok":
                 raise RuntimeError("Home Assistant WebSocket authentication failed.")
 
-            print(f"Connected to {ws_url}; streaming verified monitor '{chosen_label}' (LumenDSP active, zero microphone).")
+            print(f"Connected to {ws_url}; streaming verified monitor {_term_safe(chosen_label)} (LumenDSP active, zero microphone).")
             while proc.stdout is not None:
                 raw = await asyncio.to_thread(proc.stdout.read, chunk_bytes)
                 if not raw:
@@ -494,6 +557,9 @@ async def stream_loopback(
                     if not (res.beat or res.downbeat or (now - last_send_ts) >= min_send_interval):
                         continue
                     last_send_ts = now
+                    if seq >= _MAX_SEQ:
+                        session_id = f"linux_{secrets.token_hex(16)}"
+                        seq = 0
                     seq += 1
                     await ws.send(
                         json.dumps({
@@ -544,22 +610,29 @@ async def stream_loopback(
 
 def _list_verified_monitors() -> list[str]:
     monitors: list[str] = []
-    if shutil.which("pactl"):
-        res = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, check=False)
+    child_env = _child_env()
+    pactl_bin = _resolve_trusted_bin("pactl")
+    if pactl_bin:
+        res = subprocess.run([pactl_bin, "list", "short", "sources"], capture_output=True, text=True, timeout=5, check=False, env=child_env)
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 parts = line.strip().split()
-                if len(parts) >= 2 and parts[1].endswith(".monitor"):
+                if len(parts) >= 2 and _PULSE_MONITOR_RE.match(parts[1]):
                     monitors.append(f"pulse:{parts[1]}")
-    if shutil.which("pw-dump"):
-        res = subprocess.run(["pw-dump"], capture_output=True, text=True, check=False)
+    pw_dump_bin = _resolve_trusted_bin("pw-dump")
+    if pw_dump_bin:
+        res = subprocess.run([pw_dump_bin], capture_output=True, text=True, timeout=5, check=False, env=child_env)
         if res.returncode == 0:
             try:
                 nodes = json.loads(res.stdout)
                 for obj in nodes if isinstance(nodes, list) else []:
+                    if not isinstance(obj, dict):
+                        continue
                     props = (obj.get("info") or {}).get("props") or {}
-                    if props.get("media.class") == "Audio/Sink":
-                        monitors.append(f"pipewire:{obj.get('id')}:{props.get('node.name', '')}")
+                    nid = str(obj.get("id", "")).strip()
+                    nname = str(props.get("node.name", "")).strip()
+                    if props.get("media.class") == "Audio/Sink" and _PW_NODE_ID_RE.match(nid):
+                        monitors.append(f"pipewire:{nid}:{nname[:64]}")
             except json.JSONDecodeError:
                 pass
     return monitors
@@ -568,26 +641,31 @@ def _list_verified_monitors() -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LumenForge Linux monitor-only DSP bridge")
     parser.add_argument("--source", default=None, help="Explicit verified monitor (.monitor / Audio/Sink)")
-    parser.add_argument("--rate", type=int, default=_DEFAULT_SAMPLE_RATE, help="Sample rate in Hz")
+    parser.add_argument("--rate", type=int, default=_DEFAULT_SAMPLE_RATE, help="Sample rate in Hz (16000..96000)")
     parser.add_argument("--list-monitors", action="store_true", help="List verified output monitors and exit")
     args = parser.parse_args(argv)
+    rate = max(16000, min(96000, int(args.rate)))
 
     if args.list_monitors:
         for item in _list_verified_monitors():
-            print(item)
+            print(_term_safe(item))
         return 0
 
     ha_url = os.environ.get("HA_URL", "").strip()
-    ha_token = os.environ.get("HA_TOKEN", "").strip()
+    try:
+        ha_token = _load_ha_token()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: Failed to load HA token ({type(exc).__name__}).", file=sys.stderr)
+        return 1
     if not ha_url or not ha_token:
-        print("ERROR: HA_URL and HA_TOKEN environment variables are required.", file=sys.stderr)
+        print("ERROR: HA_URL and HA_TOKEN (or HA_TOKEN_FILE) are required.", file=sys.stderr)
         return 1
     try:
-        asyncio.run(stream_loopback(ha_url, ha_token, explicit_source=args.source, sample_rate=args.rate))
+        asyncio.run(stream_loopback(ha_url, ha_token, explicit_source=args.source, sample_rate=rate))
     except KeyboardInterrupt:
         print("Stopped.")
     except (OSError, EOFError, ValueError, RuntimeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_term_safe(str(exc), 200)}", file=sys.stderr)
         return 2
     return 0
 

@@ -8,6 +8,7 @@ from datetime import datetime
 import ipaddress
 import json
 import logging
+import math
 import re
 import socket
 import ssl
@@ -102,11 +103,21 @@ async def _async_verified_endpoint(url: str) -> tuple[str, str, str] | None:
             ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         except ValueError:
             return None
-        if ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            elif ip in _NAT64_NET:
+                return None
+        if ip.is_loopback:
+            addresses.append(str(info[4][0]).split("%", 1)[0])
+            continue
+        if ip.is_multicast or ip.is_unspecified or ip.is_link_local or ip.is_reserved:
             return None
-        if not (ip.is_loopback or (allow_private and ip.is_private)):
+        if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
             return None
-        addresses.append(str(ip))
+        if not (allow_private and ip.is_private):
+            return None
+        addresses.append(str(info[4][0]).split("%", 1)[0])
     if not addresses:
         return None
 
@@ -141,13 +152,23 @@ def is_maintenance_window(now_dt: datetime | None = None) -> bool:
     return start <= cur < end
 
 
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+_MOOD_RE = re.compile(r"^[A-Za-z0-9 _-]{1,24}$")
+_PROMPT_ALLOWED_EFFECTS = frozenset({
+    "spatial_strobe", "hyper_strobe", "bass_reactor", "color_chase",
+    "cyberpunk_overdrive", "aurora_borealis", "inferno_ember",
+    "cinema_ambient", "concert_drop",
+})
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _rgb_to_hs_tuple(rgb: list[Any]) -> tuple[float, float] | None:
     if not isinstance(rgb, list) or len(rgb) != 3:
         return None
-    try:
-        r, g, b = [max(0, min(255, int(v))) / 255.0 for v in rgb]
-    except (TypeError, ValueError):
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in rgb):
         return None
+    r, g, b = [max(0, min(255, int(v))) / 255.0 for v in rgb]
     mx = max(r, g, b)
     mn = min(r, g, b)
     diff = mx - mn
@@ -220,7 +241,11 @@ class AiLightingDirector:
         if urlparse(self._ollama_url).scheme == "https":
             # Keep pooled TLS connections scoped to the director's configured hostname.
             if self._ssl_context is None:
-                self._ssl_context = await asyncio.to_thread(ssl.create_default_context)
+                ctx = await asyncio.to_thread(ssl.create_default_context)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.check_hostname = True
+                ctx.verify_mode = ssl.CERT_REQUIRED
+                self._ssl_context = ctx
             options.update(ssl=self._ssl_context, server_hostname=tls_hostname)
         return options
 
@@ -248,7 +273,11 @@ class AiLightingDirector:
                     self.backend_status = f"deterministic_local (HTTP {resp.status})"
                     return False
                 data = await _read_bounded_json(resp)
-                models = [str(m.get("name", "")) for m in (data.get("models") or []) if m.get("name")]
+                raw_models = data.get("models") if isinstance(data, dict) else None
+                models = [
+                    m["name"] for m in (raw_models if isinstance(raw_models, list) else [])
+                    if isinstance(m, dict) and isinstance(m.get("name"), str) and _MODEL_RE.match(m["name"])
+                ]
                 if not models:
                     self.ollama_available = False
                     self.backend_status = "deterministic_local (no Ollama models)"
@@ -323,16 +352,20 @@ class AiLightingDirector:
                     parsed_hs.append(hs)
         colors_hs = boost_palette_contrast(parsed_hs) if parsed_hs else base_plan.colors_hs
 
-        effect = str(raw_json.get("effect", base_plan.recommended_effect)).strip().lower()
-        if effect not in EFFECTS or effect == "ai_director":
+        raw_eff = raw_json.get("effect", base_plan.recommended_effect)
+        effect = raw_eff.strip().lower() if isinstance(raw_eff, str) else base_plan.recommended_effect
+        if effect not in _PROMPT_ALLOWED_EFFECTS or effect not in EFFECTS:
             effect = base_plan.recommended_effect
 
-        try:
-            energy = max(0.0, min(1.0, float(raw_json.get("energy", base_plan.energy))))
-        except (TypeError, ValueError):
+        raw_energy = raw_json.get("energy", base_plan.energy)
+        if isinstance(raw_energy, bool) or not isinstance(raw_energy, (int, float)) or not math.isfinite(float(raw_energy)):
             energy = base_plan.energy
+        else:
+            energy = max(0.0, min(1.0, float(raw_energy)))
 
-        mood = sanitize_metadata(str(raw_json.get("mood", base_plan.mood)), 24) or base_plan.mood
+        raw_mood = raw_json.get("mood", base_plan.mood)
+        mood_cand = sanitize_metadata(raw_mood, 24) if isinstance(raw_mood, str) else ""
+        mood = mood_cand if (mood_cand and _MOOD_RE.match(mood_cand)) else base_plan.mood
 
         raw_roles = raw_json.get("roles")
         role_override: dict[str, str] = {}
@@ -421,7 +454,7 @@ class AiLightingDirector:
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= LLM_BREAKER_FAILURES:
                     self._breaker_until = time.monotonic() + LLM_BREAKER_COOLDOWN_SEC
-                    _LOGGER.warning("Ollama circuit breaker tripped for %.0fs (%s)", LLM_BREAKER_COOLDOWN_SEC, exc)
+                    _LOGGER.warning("Ollama circuit breaker tripped for %.0fs (%s)", LLM_BREAKER_COOLDOWN_SEC, type(exc).__name__)
                 else:
-                    _LOGGER.debug("Ollama fallback (%s)", exc)
+                    _LOGGER.debug("Ollama fallback (%s)", type(exc).__name__)
                 return base_plan
